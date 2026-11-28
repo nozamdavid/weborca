@@ -121,6 +121,10 @@ function reply(res, status, text) {
   res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' });
   res.end(text);
 }
+function allowedHost(hostHeader) {
+  try { return allowedHosts.has(new URL(`http://${hostHeader || ''}`).hostname); }
+  catch { return false; }
+}
 function validateCloudOrigin(req) {
   // Bind to the configured public authority, including port; ignore forwarded headers.
   if (req.headers.host !== publicOrigin.host ||
@@ -141,8 +145,7 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-cache');
   try {
-    const host = new URL(`http://${req.headers.host || ''}`).hostname;
-    if (!allowedHosts.has(host)) return reply(res, 421, 'Unexpected host');
+    if (!allowedHost(req.headers.host)) return reply(res, 421, 'Unexpected host');
     const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
     if (alpha) {
       if (await alpha.guard(req, res)) return;
@@ -256,6 +259,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 server.on('upgrade', (req, socket, head) => {
+  if (!allowedHost(req.headers.host)) {
+    socket.end('HTTP/1.1 421 Misdirected Request\r\nConnection: close\r\n\r\n');
+    return;
+  }
   if (alpha && !alpha.authorizeUpgrade(req, socket)) {
     socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
     return;

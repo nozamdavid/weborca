@@ -624,7 +624,7 @@ describe('gateway', () => {
       assert.ok(predicate(), what);
     };
 
-    test('connects, asks for a full report, relays reports and publishes to the request topic only', async (t) => {
+    test('writable mode uses the normal Bambu command policy and publishes to the request topic only', async (t) => {
       const { ws, messages } = await bridge(t, false);
       ws.send(JSON.stringify({ type: 'connect', serial: SERIAL, accessCode: '12345678' }));
       await until(() => messages.some((m) => m.type === 'connected'), 'connected');

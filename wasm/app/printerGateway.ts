@@ -445,12 +445,13 @@ function handleBambuMqtt(wss: WebSocketServer, req: http.IncomingMessage, socket
         });
         broker.on('close', () => client.close());
       } else if (message.type === 'publish' && broker?.connected) {
-        if (readOnly && !bambuRequestAllowedInReadOnly(message.payload)) {
-          send({ type: 'error', message: 'Refused by the printer gateway in read-only mode' });
-          return;
-        }
-        if (!bambuRequestAllowed(message.payload)) {
-          send({ type: 'error', message: 'Refused: command not allowed by gateway policy' });
+        const allowed = readOnly ? bambuRequestAllowedInReadOnly(message.payload) : bambuRequestAllowed(message.payload);
+        if (!allowed) {
+          if (readOnly) {
+            send({ type: 'error', message: 'Refused by the printer gateway in read-only mode' });
+          } else {
+            send({ type: 'error', message: 'Refused: command not allowed by gateway policy' });
+          }
           return;
         }
         broker.publish(`device/${serial}/request`, JSON.stringify(message.payload));

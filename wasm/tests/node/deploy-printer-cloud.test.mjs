@@ -75,6 +75,18 @@ async function fixture(env = {}, bundle = true, bambu = false, snapmaker = false
   });
   return {
     listening, stderr: () => stderr, upstreamCalls: () => upstreamCalls,
+    upgrade(route, headers = {}) {
+      return new Promise((resolve, reject) => {
+        const request = net.connect(port, '127.0.0.1', () => {
+          request.write(`GET ${route} HTTP/1.1\r\n${Object.entries({ Host: 'server-1.barbel-hops.ts.net:5070', Connection: 'Upgrade', Upgrade: 'websocket', ...headers })
+            .map(([key, value]) => `${key}: ${value}\r\n`).join('')}\r\n`);
+        });
+        let response = '';
+        request.on('data', chunk => { response += chunk; });
+        request.on('end', () => resolve(response));
+        request.on('error', reject);
+      });
+    },
     call(route, { method = 'GET', body, headers = {} } = {}) {
       return new Promise((resolve, reject) => {
         const requestHeaders = { Host: 'server-1.barbel-hops.ts.net:5070', Origin: origin, ...headers };
@@ -142,6 +154,15 @@ test('real hosted server routes both cloud login POSTs with Orca Cloud independe
         for (const prefix of ['/', '/assets/..%2f']) assert.equal((await f.call(`${prefix}${file}${suffix}`)).status, 404);
       }
     }
+  } finally { await f.close(); }
+});
+
+test('hosted printer monitor upgrades reject an unintended Host before route dispatch', async () => {
+  const f = await fixture({ ORCA_PRINTER_CLOUD: 'snapmaker-cloud' }, true, false, true);
+  try {
+    assert.equal(f.listening, true, f.stderr());
+    const response = await f.upgrade('/_printer/snapmaker-cloud/monitor', { Host: 'evil.example:5070' });
+    assert.match(response, /^HTTP\/1\.1 421 Misdirected Request\r\n/);
   } finally { await f.close(); }
 });
 
