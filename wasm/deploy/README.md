@@ -23,6 +23,10 @@ adapters require explicit opt-in as described below. Slicing runs in browser
 WASM; autosave stores recovery 3MF files in the browser's IndexedDB. The HTTP server sends the
 COOP/COEP headers needed for multithreaded slicing.
 
+## Model thumbnail proxy
+
+MakerWorld thumbnail requests use `/_model-thumbnail/v300?url=...`. MakerWorld's transformed URL returns a bounded WebP, and the server serves that WebP directly. This path must work in the production container without ImageMagick. Non-WebP catalog images still use the ImageMagick `convert` fallback, so deployments that need PNG or JPEG normalization must include `/usr/bin/convert`.
+
 ## Optional alpha access
 
 Alpha access and the sampled bug/engine repairs are retained on CURRENT5070 as `wasm/build/ui-v250-startup-release-20261107`. The [alpha design publication](../build/tests-alpha-design-20261107/report.md) records the preceding alpha design release and guarded rollback to the previous gated alpha release. On the authenticated admin page, **Open slicer** issues a separate app token/cookie without creating an invite. Its deadline is the authorizing admin session's original 8-hour expiry. Admin logout or a server restart (including password rotation) invalidates that access and closes owned connections; ordinary app logout leaves admin management signed in. Password changes require restart. Tester/app tokens cannot authorize admin launch or management.
