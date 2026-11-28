@@ -47,10 +47,7 @@ if (EMSCRIPTEN)
         -sENVIRONMENT=web,worker,node
         -sEXPORTED_RUNTIME_METHODS=FS
         -sALLOW_MEMORY_GROWTH=1
-        # Safari rejects memory maximums above the WebAssembly 32-bit page limit,
-        # including when the engine uses memory64. Keep the advertised ceiling
-        # within 65,536 pages so iPhone and iPad can instantiate the module.
-        -sMAXIMUM_MEMORY=4GB
+        -sMAXIMUM_MEMORY=${ORCA_WASM_MAXIMUM_MEMORY}
         -sMALLOC=mimalloc
         -sSTACK_SIZE=8MB
         -sDEFAULT_PTHREAD_STACK_SIZE=8MB

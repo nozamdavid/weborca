@@ -71,11 +71,11 @@ export async function getEngine(): Promise<OrcaEngine> {
     try {
       const threads = resolveSlicingThreads(usePrefsStore.getState().general.slicingThreads);
 
-      // Using /engine-worker.js, /engine/orca_engine.mjs, and /profiles/ which are
-      // served directly via Vite middleware in dev and copied to dist/ in production.
+      // The engine wrapper selects the compatible runtime under /engine/.
+      // The worker and profiles are served directly via Vite middleware in dev
+      // and copied to dist/ in production.
       const engine = await OrcaEngine.create({
         workerUrl: '/engine-worker.js',
-        moduleUrl: '/engine/orca_engine.mjs',
         profilesUrl: '/profiles/',
         threads,
         signal: controller.signal,

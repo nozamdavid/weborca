@@ -45,6 +45,7 @@ esac
 export WASM_ARCH="${WASM_ARCH:-64}"
 
 export WASM_MEMORY64_FLAG="${WASM_MEMORY64_FLAG:--sMEMORY64=1}"
+export WASM_MAXIMUM_MEMORY="${WASM_MAXIMUM_MEMORY:-4GB}"
 
 if [ "$WASM_ARCH" = "64" ]; then
     export WASM_CFLAGS="${WASM_MEMORY64_FLAG} -pthread -fwasm-exceptions -O2"

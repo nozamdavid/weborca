@@ -1,3 +1,5 @@
+set(ORCA_WASM_MAXIMUM_MEMORY "4GB" CACHE STRING "Maximum WebAssembly linear memory for wasm runtimes")
+
 add_subdirectory(spike)
 add_subdirectory(engine)
 

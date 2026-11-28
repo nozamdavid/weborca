@@ -15,7 +15,8 @@ function files(root, relative = '', sourceOnly = false) {
   if (!fs.existsSync(full)) return result;
   if (sourceOnly && (/\.(?:o|log)$|(?:^|\/)(?:\.DS_Store|\.env(?:\..*)?)$/.test(relative) ||
       (fs.statSync(full).isDirectory() && /(?:^|\/)(?:node_modules|dist|build_[^/]*|install_[^/]*)(?:\/|$)|^deps\/build(?:\/|$)/.test(relative)))) return result;
-  if (fs.lstatSync(full).isSymbolicLink()) throw new Error(`Symlink input is unsupported: ${relative}`);
+  // Dependency prefixes commonly expose linker names as symlinks. Hash the
+  // resolved file contents while retaining the symlink's relative path.
   if (fs.statSync(full).isDirectory()) {
     for (const entry of fs.readdirSync(full).sort()) Object.assign(result, files(root, path.join(relative, entry), sourceOnly));
   } else result[relative.split(path.sep).join('/')] = hash(fs.readFileSync(full));
