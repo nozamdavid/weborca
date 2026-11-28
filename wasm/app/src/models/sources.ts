@@ -4,7 +4,8 @@ export const CATALOG_ENDPOINT = import.meta.env?.VITE_MODEL_CATALOG_API_URL ||
 export function directThumbnail(relay?: string): string | undefined {
   const ua = globalThis.navigator?.userAgent || '';
   const chrome = ua.match(/(?:Chrome|Chromium)\/(\d+)/);
-  if (import.meta.env?.VITE_COEP !== 'credentialless' || !chrome || Number(chrome[1]) < 110 || /EdgiOS|CriOS|Firefox|; wv\)/.test(ua) || !globalThis.crossOriginIsolated || !relay?.startsWith('/_model-thumbnail/v300?url=')) return;
+  const credentiallessBuild = typeof __ORCA_VITE_COEP__ === 'string' && __ORCA_VITE_COEP__ === 'credentialless';
+  if (!credentiallessBuild || !chrome || Number(chrome[1]) < 110 || /EdgiOS|CriOS|Firefox|; wv\)/.test(ua) || !globalThis.crossOriginIsolated || !relay?.startsWith('/_model-thumbnail/v300?url=')) return;
   try {
     if ([...new URL(relay, 'https://localhost').searchParams.keys()].join() !== 'url') return;
     const url = new URL(new URL(relay, 'https://localhost').searchParams.get('url')!);

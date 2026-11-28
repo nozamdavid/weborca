@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "npm run check:locales && tsc --noEmit && vite build",
+    "build": "npm run check:locales && npm run check:coep && tsc --noEmit && vite build",
     "check:locales": "node tools/check-locales.cjs",
+    "check:coep": "node ../tests/node/coep-default.test.mjs",
     "preview": "vite preview",
     "gen:locales": "node tools/gen-locales.cjs"
   },

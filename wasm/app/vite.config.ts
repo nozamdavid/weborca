@@ -1,4 +1,5 @@
 import { printerGatewayPlugin } from './printerGateway';
+import { DEFAULT_COEP } from '../scripts/coep-policy.mjs';
 /**
  * vite.config.ts - OrcaSlicer Web App Configuration
  *
@@ -40,7 +41,7 @@ import { printerGatewayPlugin } from './printerGateway';
 
 import { defineConfig, loadEnv } from 'vite';
 
-const coep = process.env.VITE_COEP || 'require-corp';
+const coep = process.env.VITE_COEP || DEFAULT_COEP;
 function compatibleCoep(server: any) {
   server.middlewares.use((req: any, res: any, next: () => void) => {
     const ua = req.headers['user-agent'] || '';
@@ -486,7 +487,10 @@ export default defineConfig(({ mode }) => {
     res.end(JSON.stringify({ mobileSliceSteps }));
   }); };
   return {
-  define: { 'import.meta.env.VITE_MOBILE_SLICE_STEPS': JSON.stringify(mobileSliceSteps) },
+  define: {
+    __ORCA_VITE_COEP__: JSON.stringify(coep),
+    'import.meta.env.VITE_MOBILE_SLICE_STEPS': JSON.stringify(mobileSliceSteps)
+  },
   plugins: [{ name: 'compatible-coep', enforce: 'pre', configureServer: compatibleCoep, configurePreviewServer: compatibleCoep }, { name: 'alpha-access', enforce: 'pre', configureServer: (server: any) => attachAlpha(server),
     configurePreviewServer: (server: any) => attachAlpha(server, true) },
     react(), orcaAssetsPlugin(), printerGatewayPlugin(), {

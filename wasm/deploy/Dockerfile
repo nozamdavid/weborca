@@ -37,7 +37,7 @@ ARG MOBILE_SLICE_STEPS=layer_height,wall_loops,sparse_infill_density,sparse_infi
 ENV MOBILE_SLICE_STEPS=${MOBILE_SLICE_STEPS}
 ARG VITE_ALPHA_GATE_ENABLED=0
 ENV VITE_ALPHA_GATE_ENABLED=${VITE_ALPHA_GATE_ENABLED}
-ARG VITE_COEP=require-corp
+ARG VITE_COEP=credentialless
 ENV VITE_COEP=${VITE_COEP}
 RUN npm run build
 COPY wasm/deploy/precompress.mjs /workspace/wasm/deploy/precompress.mjs

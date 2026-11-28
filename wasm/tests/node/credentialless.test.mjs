@@ -13,7 +13,7 @@ const printablesImage = 'https://media.printables.com/media/prints/12345/thumbs/
 Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36' } });
 test('credentialless thumbnails require opt-in and isolation and retain exact CDN restrictions', async () => {
   for (const mode of ['require-corp', 'credentialless']) {
-    const result = await build({ entryPoints: [new URL('../../app/src/models/sources.ts', import.meta.url).pathname], bundle: true, format: 'esm', write: false, define: { 'import.meta.env.VITE_COEP': JSON.stringify(mode) } });
+    const result = await build({ entryPoints: [new URL('../../app/src/models/sources.ts', import.meta.url).pathname], bundle: true, format: 'esm', write: false, define: { __ORCA_VITE_COEP__: JSON.stringify(mode) } });
     const { directThumbnail, preloadModelThumbnails } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
     globalThis.crossOriginIsolated = false;
     assert.equal(directThumbnail(relay(image)), undefined);

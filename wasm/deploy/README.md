@@ -9,13 +9,19 @@ the previous frozen server lacks engine pair/cache metadata and the authorized
 engine-only `private, no-cache` exception. Package `engine-assets.js` at root
 and under `web/` with its matching worker. Every startup authorizes/version-checks
 the loader before binary CacheStorage reuse. Preserve HTML/API `no-store`,
-COOP `same-origin` and COEP `require-corp`.
+COOP `same-origin` with credentialless for supported Chromium and require-corp fallback.
 Its accepted build explicitly sets
 `ORCA_ENGINE_DIR`, `ORCA_STEP_MODULE_DIR`, `ORCA_PREVIEW_DIR`,
 `ORCA_PROFILES_DIR` and `ORCA_SETTINGS_DIR` to the matching directories in that
 summary. Defaults in the generic Docker/build examples below do not select
 those isolated v2.5 inputs. Keep the frozen module pairs, merged catalog/layout
 and STEP LGPL notices together; retain the existing gate and COOP/COEP contract.
+
+Production builds default to `VITE_COEP=credentialless`. Supported Chromium browsers can then
+load MakerWorld thumbnails directly from the CDN when the page is cross-origin isolated. Other
+browsers and explicit `VITE_COEP=require-corp` builds use the same-origin thumbnail proxy.
+Keep the Docker build argument and `ORCA_COEP` runtime setting aligned. The default is checked by
+`wasm/tests/node/coep-default.test.mjs`.
 
 By default, one container serves the built web app on port **8080**, accepting `weborca.noz.am`.
 There is no Caddy, TLS service or LAN printer gateway running in the container; hosted cloud
