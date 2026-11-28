@@ -68,8 +68,12 @@ export function createThumbnailHandler(fetchImage = fetch) {
         // The CDN sometimes labels PNG bytes image/jpeg. Serve the actual raster type.
         type = body.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) ? 'image/png' : body[0] === 255 && body[1] === 216 && body[2] === 255 ? 'image/jpeg' : /^GIF8[79]a$/.test(body.toString('ascii', 0, 6)) ? 'image/gif' : body.toString('ascii', 0, 4) === 'RIFF' && body.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp' : undefined;
         if (!type) throw new Error();
-        body = await normalize(body);
-        type = 'image/webp';
+        // MakerWorld already returns a bounded 300px WebP for the transformed
+        // URL. Keep it directly so the deployment does not require ImageMagick.
+        if (type !== 'image/webp') {
+          body = await normalize(body);
+          type = 'image/webp';
+        }
         entry = { body, type, expires: Date.now() + 300000 };
         while (cache.size >= 64 || bytes + body.length > budget) { const key = cache.keys().next().value; bytes -= cache.get(key).body.length; cache.delete(key); }
         cache.set(url, entry); bytes += body.length;
