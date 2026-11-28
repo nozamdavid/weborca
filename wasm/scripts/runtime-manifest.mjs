@@ -62,7 +62,8 @@ const required = {
 function runtimeFiles(dir, kind) {
   if (!required[kind]) throw new Error(`Unknown runtime kind: ${kind}`);
   for (const file of required[kind]) if (!fs.statSync(path.join(dir, file)).size) throw new Error(`Empty runtime: ${file}`);
-  const entries = Object.fromEntries(Object.entries(files(dir)).filter(([name]) => /\.(?:m?js|wasm|txt)$/.test(name) && !(kind === 'engine' && name.startsWith('step/'))));
+  const entries = Object.fromEntries(Object.entries(files(dir)).filter(([name]) => /\.(?:m?js|wasm|txt)$/.test(name)
+    && !(kind === 'engine' && (name.startsWith('step/') || name.startsWith('wasm32/') || name.startsWith('memory64/')))));
   for (const name of Object.keys(entries).filter(name => name.endsWith('.wasm'))) {
     if (!fs.readFileSync(path.join(dir, name)).subarray(0, 8).equals(Buffer.from([0,97,115,109,1,0,0,0]))) throw new Error(`Invalid WASM: ${name}`);
   }

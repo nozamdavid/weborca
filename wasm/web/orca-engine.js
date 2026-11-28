@@ -4,6 +4,32 @@
  * Communicates with engine-worker.js via Web Worker RPC.
  */
 
+export function isAppleMobile(navigatorLike = typeof navigator === 'undefined' ? {} : navigator) {
+  const userAgent = navigatorLike?.userAgent || '';
+  return /iPhone|iPad|iPod/i.test(userAgent)
+    || (/Macintosh/i.test(userAgent) && (navigatorLike?.maxTouchPoints || 0) > 1);
+}
+
+export function supportsMemory64() {
+  try {
+    // Match the shared memory shape emitted by the memory64 Emscripten loader.
+    new WebAssembly.Memory({ initial: 0n, maximum: 1n, shared: true, address: 'i64' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function selectEngineModuleUrls({ navigatorLike, memory64Supported } = {}) {
+  const base = new URL('/engine/', import.meta.url);
+  const useWasm32 = isAppleMobile(navigatorLike) || !(memory64Supported ?? supportsMemory64());
+  if (useWasm32) return [new URL('wasm32/orca_engine.mjs', base).href];
+  return [
+    new URL('memory64/orca_engine.mjs', base).href,
+    new URL('orca_engine.mjs', base).href
+  ];
+}
+
 /**
  * @typedef {Object} CreateEngineOptions
  * @property {string} [workerUrl] - URL to engine-worker.js
@@ -110,34 +136,34 @@ export class OrcaEngine {
 
     const merged = {
       workerUrl: options.workerUrl || new URL('./engine-worker.js', import.meta.url).href,
-      moduleUrl: options.moduleUrl
-        ? new URL(options.moduleUrl, import.meta.url).href
-        : new URL('/wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs', import.meta.url).href,
       profilesUrl: options.profilesUrl
         ? new URL(options.profilesUrl, import.meta.url).href
         : new URL('/wasm/build/web/profiles/', import.meta.url).href,
       threads: typeof options.threads === 'number' ? options.threads : defaultThreads
     };
 
-    const worker = new Worker(merged.workerUrl, { type: 'module' });
-    const engine = new OrcaEngine(worker, merged);
-
-    const abort = () => engine.dispose();
-    options.signal?.addEventListener('abort', abort, { once: true });
-    try {
-      if (options.signal?.aborted) abort();
-      await engine._call('init', {
-        moduleUrl: merged.moduleUrl,
-        profilesUrl: merged.profilesUrl,
-        threads: merged.threads
-      }, { onProgress: options.onProgress });
-      return engine;
-    } catch (error) {
-      engine.dispose();
-      throw error;
-    } finally {
-      options.signal?.removeEventListener('abort', abort);
+    const moduleUrls = options.moduleUrl
+      ? [new URL(options.moduleUrl, import.meta.url).href]
+      : selectEngineModuleUrls();
+    let lastError;
+    for (const moduleUrl of moduleUrls) {
+      const worker = new Worker(merged.workerUrl, { type: 'module' });
+      const engine = new OrcaEngine(worker, { ...merged, moduleUrl });
+      const abort = () => engine.dispose();
+      options.signal?.addEventListener('abort', abort, { once: true });
+      try {
+        if (options.signal?.aborted) abort();
+        await engine._call('init', { moduleUrl, profilesUrl: merged.profilesUrl, threads: merged.threads }, { onProgress: options.onProgress });
+        return engine;
+      } catch (error) {
+        lastError = error;
+        engine.dispose();
+        if (options.signal?.aborted) throw error;
+      } finally {
+        options.signal?.removeEventListener('abort', abort);
+      }
     }
+    throw lastError || new Error('No WebAssembly engine runtime is available');
   }
 
   /**

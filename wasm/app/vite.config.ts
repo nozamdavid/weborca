@@ -67,6 +67,14 @@ const repoRoot = path.resolve(__dirname, '../..');
 const engineBuildDir = process.env.ORCA_ENGINE_DIR
   ? path.resolve(process.env.ORCA_ENGINE_DIR)
   : path.resolve(repoRoot, 'wasm/build/orca-wasm64/wasm/engine');
+const engineVariants = {
+  wasm32: path.resolve(
+    process.env.ORCA_ENGINE_WASM32_DIR || path.resolve(repoRoot, 'wasm/build/orca-wasm32/wasm/engine')
+  ),
+  memory64: path.resolve(
+    process.env.ORCA_ENGINE_MEMORY64_8GB_DIR || path.resolve(repoRoot, 'wasm/build/orca-wasm64-8gb/wasm/engine')
+  )
+};
 const stepModuleBuildDir = process.env.ORCA_STEP_MODULE_DIR
   ? path.resolve(process.env.ORCA_STEP_MODULE_DIR)
   : path.resolve(repoRoot, 'wasm/build/step-module');
@@ -173,6 +181,9 @@ function orcaAssetsPlugin() {
         // Serve engine module at /engine/
         if (url.startsWith('/engine/')) {
           const subPath = url.replace(/^\/engine\//, '');
+          for (const [variant, directory] of Object.entries(engineVariants)) {
+            if (subPath.startsWith(`${variant}/`) && serveStaticFile(subPath.slice(variant.length + 1), directory, res)) return;
+          }
           if (serveStaticFile(subPath, engineBuildDir, res)) return;
         }
 
@@ -249,6 +260,20 @@ function orcaAssetsPlugin() {
         for (const file of fs.readdirSync(engineBuildDir)) {
           if (file.endsWith('.mjs') || file.endsWith('.wasm') || file.endsWith('.txt')) {
             copyRuntimeAsset(path.join(engineBuildDir, file), [path.join(distEngine, file)]);
+          }
+        }
+      }
+      for (const [variant, directory] of Object.entries(engineVariants)) {
+        const manifest = path.join(directory, 'runtime-manifest.json');
+        if (!fs.existsSync(directory) || !fs.existsSync(manifest)) {
+          throw new Error(`Missing ${variant} engine runtime or manifest at ${directory}`);
+        }
+        const destination = path.join(distEngine, variant);
+        fs.mkdirSync(destination, { recursive: true });
+        fs.copyFileSync(manifest, path.join(destination, 'runtime-manifest.json'));
+        for (const file of fs.readdirSync(directory)) {
+          if (file.endsWith('.mjs') || file.endsWith('.wasm') || file.endsWith('.txt')) {
+            copyRuntimeAsset(path.join(directory, file), [path.join(destination, file)]);
           }
         }
       }

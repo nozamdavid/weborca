@@ -8,7 +8,7 @@ import { loadConfigFromFile } from '../../app/node_modules/vite/dist/node/index.
 
 test('explicit native/catalog/layout inputs package identically in gated and static-off modes', async t => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-packaging-'));
-  const keys = ['ORCA_ENGINE_DIR', 'ORCA_STEP_MODULE_DIR', 'ORCA_PREVIEW_DIR', 'ORCA_PROFILES_DIR', 'ORCA_SETTINGS_DIR', 'ORCA_RUNTIME_IDENTITIES', 'WASM_PREFIX', 'OCCT_PREFIX'];
+  const keys = ['ORCA_ENGINE_DIR', 'ORCA_ENGINE_WASM32_DIR', 'ORCA_ENGINE_MEMORY64_8GB_DIR', 'ORCA_STEP_MODULE_DIR', 'ORCA_PREVIEW_DIR', 'ORCA_PROFILES_DIR', 'ORCA_SETTINGS_DIR', 'ORCA_RUNTIME_IDENTITIES', 'WASM_PREFIX', 'OCCT_PREFIX'];
   const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   t.after(() => {
     for (const key of keys) {
@@ -21,6 +21,11 @@ test('explicit native/catalog/layout inputs package identically in gated and sta
     fs.mkdirSync(process.env[key]);
   }
   const wasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+  for (const key of ['ORCA_ENGINE_WASM32_DIR', 'ORCA_ENGINE_MEMORY64_8GB_DIR']) {
+    fs.writeFileSync(path.join(process.env[key], 'runtime-manifest.json'), JSON.stringify({ variant: key }));
+    fs.writeFileSync(path.join(process.env[key], 'orca_engine.mjs'), `export default "${key}"`);
+    fs.writeFileSync(path.join(process.env[key], 'orca_engine.wasm'), wasm);
+  }
   const inputs = [
     ['ORCA_ENGINE_DIR', 'orca_engine.mjs', 'export default "engine fixture"'],
     ['ORCA_ENGINE_DIR', 'orca_engine.wasm', wasm],
@@ -57,5 +62,15 @@ test('explicit native/catalog/layout inputs package identically in gated and sta
     }
     assert.equal(fs.existsSync(path.join(out, 'alpha-public/bootstrap.js')), gated);
     assert.equal(fs.existsSync(path.join(out, 'alpha-bootstrap.html')), gated);
+    for (const variant of ['wasm32', 'memory64']) {
+      assert.deepEqual(
+        fs.readFileSync(path.join(out, 'engine', variant, 'runtime-manifest.json')),
+        fs.readFileSync(path.join(process.env[variant === 'wasm32' ? 'ORCA_ENGINE_WASM32_DIR' : 'ORCA_ENGINE_MEMORY64_8GB_DIR'], 'runtime-manifest.json'))
+      );
+      assert.deepEqual(
+        fs.readFileSync(path.join(out, 'engine', variant, 'orca_engine.wasm')),
+        wasm
+      );
+    }
   }
 });
