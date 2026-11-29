@@ -90,7 +90,6 @@ export const OctoEverywhereConnection: React.FC<{ printer: PhysicalPrinter; onCh
   const valid = isOctoEverywhereConnection(connection);
   const url = safeOctoEverywhereUserUrl(connection?.userFacingUrl);
   return <section className="oe-connection oe-panel" aria-label="OctoEverywhere connection">
-    <h4>OctoEverywhere</h4>
     <p>Optional remote access for {printer.name || 'this printer'}. Local settings are retained.</p>
     {valid && <p>Connected to “{connection.printerName}”.</p>}
     {valid && <div className="oe-actions" role="group" aria-label="Connection transport">
@@ -103,7 +102,7 @@ export const OctoEverywhereConnection: React.FC<{ printer: PhysicalPrinter; onCh
       })}
       {url && <a className="ds-btn" href={url} target="_blank" rel="noopener noreferrer">Open printer</a>}
     </div>}
-    {printer.octoeverywhere?.mode === 'remote' && !valid && <p role="alert">Remote authorization is invalid. Reconnect or choose Local before sending commands.
+    {printer.octoeverywhere?.mode === 'remote' && printer.octoeverywhere.connection && !valid && <p role="alert">Remote authorization is invalid. Reconnect or choose Local before sending commands.
       <button type="button" className="ds-btn" onClick={() => onChange({ ...printer, octoeverywhere: { mode: 'local' } })}>Use Local</button></p>}
     {!config ? <p>Checking remote connection availability…</p> : !config.enabled ? <p>Remote access is disabled on this app server. Ask its administrator to enable OctoEverywhere.</p>
       : !config.portalAvailable ? <p>Connecting requires a production OctoEverywhere App ID. Ask the app administrator to configure ORCA_OCTOEVERYWHERE_APP_ID.</p> : null}

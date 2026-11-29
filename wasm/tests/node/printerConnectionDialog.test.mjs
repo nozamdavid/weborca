@@ -298,8 +298,8 @@ test('new printer can be configured and saved in remote OctoEverywhere mode with
   assert.equal(find(tree, item => item.props?.id === 'pc-validation'), undefined);
   assert.equal(control(tree, 'pc-save').disabled, false, 'remote OE mode must allow saving without print_host or Bambu LAN credentials');
   assert.equal(control(tree, 'pc-gateway-status').children, 'Using OctoEverywhere remote gateway.');
-  const oeDetails = find(tree, item => item.type === 'details' && find(item.props?.children, c => c?.type?.name === 'OctoEverywhereConnection'));
-  assert.equal(oeDetails?.props.open, true);
+  assert.equal(find(tree, item => item.type === 'details' && find(item.props?.children, c => c?.type?.name === 'OctoEverywhereConnection')), undefined,
+    'OctoEverywhere settings must not be wrapped in a collapsible section');
 
   oe = findOe(tree);
   oe.props.onConfig({ enabled: false, portalAvailable: false });

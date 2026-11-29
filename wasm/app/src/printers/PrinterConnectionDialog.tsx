@@ -41,9 +41,10 @@ const blank = (): PhysicalPrinter => ({ id: crypto.randomUUID(), name: '', host_
 const isOctoEverywhereRemote = (p: PhysicalPrinter) =>
   p.octoeverywhere?.mode === 'remote' && isOctoEverywhereConnection(p.octoeverywhere.connection);
 
-function validate(p: PhysicalPrinter): string | undefined {
+function validate(p: PhysicalPrinter, connectionMethod: 'local' | 'octoeverywhere' = 'local'): string | undefined {
   if (!p.name.trim()) return 'Enter a name for the printer.';
-  const oeRemote = isOctoEverywhereRemote(p);
+  const oeRemote = connectionMethod === 'octoeverywhere' && isOctoEverywhereRemote(p);
+  if (connectionMethod === 'octoeverywhere' && !oeRemote) return 'Connect to OctoEverywhere before saving.';
   if (!oeRemote && !p.print_host.trim()) return 'Enter the printer\'s hostname, IP address or URL.';
   try {
     if (p.print_host.trim()) parseHost(p.print_host);
@@ -107,7 +108,7 @@ export const PrinterConnectionDialog: React.FC = () => {
   const [baseline, setBaseline] = useState('');
   const [gateway, setGateway] = useState<GatewayStatus | null | undefined>(undefined);
   const [oeConfig, setOeConfig] = useState<OctoEverywhereConfig | undefined>(undefined);
-  const [oeOpen, setOeOpen] = useState(false);
+  const [connectionMethod, setConnectionMethod] = useState<'local' | 'octoeverywhere'>('local');
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [testing, setTesting] = useState(false);
   const [cloudPassword, setCloudPassword] = useState('');
@@ -144,12 +145,13 @@ export const PrinterConnectionDialog: React.FC = () => {
     setCloudCode('');
     setCloudDevices([]);
     setReusedSession(null);
+    setConnectionMethod('local');
     cloudDrafts.current = [];
     if (!dialogOpen) return;
     const existing = printers.find((p) => p.id === editingId);
     const initial = existing ?? { ...blank(), preset: selectedPreset || undefined, vendor: selectedVendor || undefined };
     setDraft(initial);
-    setOeOpen(initial.octoeverywhere?.mode === 'remote');
+    setConnectionMethod(initial.octoeverywhere?.mode === 'remote' ? 'octoeverywhere' : 'local');
     setBaseline(JSON.stringify(initial));
     setBrand(initial.vendor || selectedVendor);
     setResult(null);
@@ -237,7 +239,7 @@ export const PrinterConnectionDialog: React.FC = () => {
       printhost_user: undefined, serial: undefined, cloud_device_id: undefined, cloud_team_id: undefined } : {}), [key]: value }));
     setResult(null);
   };
-  const error = validate(draft) ?? (!isOctoEverywhereRemote(draft) && draft.host_type === 'snapmaker-cloud' &&
+  const error = validate(draft, connectionMethod) ?? (!isOctoEverywhereRemote(draft) && connectionMethod === 'local' && draft.host_type === 'snapmaker-cloud' &&
     (!snapmakerSelection || snapmakerSelection !== draft.cloud_device_id || sessionStatus !== 'idle') ? 'Choose a printer bound to the cloud account.' : undefined);
   const isBambu = draft.host_type === 'bambu';
   const isFlashforge = draft.host_type === 'flashforge';
@@ -247,6 +249,7 @@ export const PrinterConnectionDialog: React.FC = () => {
   const isCloud = draft.host_type === 'prusaconnect' || draft.host_type === 'bambu-cloud' || isCrealityCloud || isSnapmakerCloud;
   const isBambuCloud = draft.host_type === 'bambu-cloud';
   const isPrusaConnect = draft.host_type === 'prusaconnect';
+  const isUsingOctoEverywhere = connectionMethod === 'octoeverywhere';
 
   const cloudAccount = draft.cloud_account ?? (draft.printhost_user?.startsWith('u_') ? '' : draft.printhost_user ?? '');
   const loginToCloud = async () => {
@@ -377,6 +380,18 @@ export const PrinterConnectionDialog: React.FC = () => {
           </Field>
           </div>
           <div id="pc-connection-step" className="printer-step-fields" hidden={!editingId && step !== 1}>
+          <div className="printer-connection-method" role="radiogroup" aria-label={translate('Connection method')}>
+            <button type="button" id="pc-method-local" className={`ds-btn ${!isUsingOctoEverywhere ? 'ds-btn--primary' : ''}`} role="radio" aria-checked={!isUsingOctoEverywhere}
+              onClick={() => { setConnectionMethod('local'); setDraft(d => d.octoeverywhere?.mode === 'remote' ? { ...d, octoeverywhere: undefined } : d); }}>
+              {translate('Hostname, IP or URL')}
+            </button>
+            <button type="button" id="pc-method-octoeverywhere" className={`ds-btn ${isUsingOctoEverywhere ? 'ds-btn--primary' : ''}`} role="radio" aria-checked={isUsingOctoEverywhere}
+              onClick={() => { setConnectionMethod('octoeverywhere'); setDraft(d => ({ ...d, octoeverywhere: { ...d.octoeverywhere, mode: 'remote' } })); }}>
+              {translate('OctoEverywhere')}
+            </button>
+          </div>
+
+          <div className="printer-connection-method-options" hidden={isUsingOctoEverywhere}>
           {isCrealityCloud || isPrusaConnect || isSnapmakerCloud ? null : isBambuCloud ? (
             <Field label="Cloud Region" hint="Select the cloud region for your account.">
               <MobileSelect id="pc-host" className="ds-input" value={draft.print_host || 'us.mqtt.bambulab.com'} onValueChange={(value) => set('print_host', value)}>
@@ -497,17 +512,16 @@ export const PrinterConnectionDialog: React.FC = () => {
             </>
           )}
 
-          <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: '0.75rem' }}>
+          <label hidden style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: '0.75rem' }}>
             <span>
               {translate("Connect through this app's server (gateway)")}
               <br /><span id="pc-gateway-status" style={{ color: 'var(--text-secondary)', fontSize: '0.6875rem' }}>{translate(gatewayNote)}</span>
             </span>
           </label>
-          <div style={{ color: 'var(--text-secondary)', fontSize: '0.6875rem' }}>
-            {translate('The API key and passwords are stored in this browser only.')}
           </div>
-
-          {(isSaved || step === 1) && <details open={oeOpen} onToggle={e => setOeOpen(e.currentTarget.open)}><summary>OctoEverywhere</summary><OctoEverywhereConnection key={draft.id} printer={draft} onChange={updated => { if (updated.octoeverywhere?.mode === 'remote') setOeOpen(true); setDraft(current => current === draft ? updated : current); }} onConfig={setOeConfig} /></details>}
+          <div hidden={!isUsingOctoEverywhere}>
+            <OctoEverywhereConnection key={draft.id} printer={draft} onChange={updated => { if (updated.octoeverywhere?.mode === 'remote') setConnectionMethod('octoeverywhere'); setDraft(current => current === draft ? updated : current); }} onConfig={setOeConfig} />
+          </div>
           {result && (
             <div id="pc-test-result" data-ok={result.ok} className="printer-result">
               {result.ok ? '✓ ' : '✗ '}{translate(result.text)}

@@ -91,6 +91,10 @@
 .printer-step-fields:not([hidden]) { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .printer-steps { margin: 0; color: var(--text-secondary); font-size: 0.75rem; }
 .printer-step-fields summary { cursor: pointer; padding-block: var(--space-2); font-size: 0.75rem; }
+.printer-connection-method { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+.printer-connection-method .ds-btn { min-height: var(--ctl-h); }
+.printer-connection-method-options { display: flex; flex-direction: column; gap: var(--space-3); }
+.printer-connection-method-options[hidden], .printer-connection [hidden] { display: none !important; }
 .printer-connection .ds-dialog__foot { flex-wrap: wrap; }
 .printer-send .ds-dialog__body { display: flex; flex-direction: column; gap: var(--space-3); }
 .printer-connection-layout { display: flex; gap: var(--space-4); }
