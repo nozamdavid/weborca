@@ -1,0 +1,42 @@
+.welcome-dialog {
+  --dialog-w: 640px;
+}
+
+.welcome-body {
+  color: var(--text-primary);
+  font-size: var(--text-md);
+  line-height: var(--leading-normal);
+}
+
+.welcome-body p {
+  margin: 0;
+}
+
+.welcome-body section {
+  margin-top: var(--space-3);
+}
+
+.dialog-layer .welcome-body h3 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-md);
+}
+
+.welcome-workflow {
+  margin: 0;
+  padding-left: var(--space-5);
+}
+
+.welcome-workflow li + li {
+  margin-top: var(--space-2);
+}
+
+.welcome-body .welcome-development {
+  margin-top: var(--space-3);
+  color: var(--text-secondary);
+}
+
+@media (max-width: 800px), (pointer: coarse) {
+  .welcome-dialog .ds-btn {
+    min-height: 44px;
+  }
+}

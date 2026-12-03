@@ -3,6 +3,8 @@ import { ModelBrowser } from './models/ModelBrowser';
 import { ConfirmHost } from './components/ModalBackdrop';
 import { ComparePresetsDialog } from './settings/ComparePresetsDialog';
 import { WizardDialog } from './wizard';
+import { WelcomeDialog } from './welcome/WelcomeDialog';
+import { shouldShowWelcome } from './welcome/firstVisit';
 import { CloudDialog } from './orcaCloud/CloudDialog';
 import { CloudStartup } from './orcaCloud/CloudStartup';
 import { CloudAutoSync } from './orcaCloud/CloudAutoSync';
@@ -52,6 +54,7 @@ function tabFromPath(): TabId {
 }
 
 export const App: React.FC = () => {
+  const [welcomeOpen, setWelcomeOpen] = useState(shouldShowWelcome);
   const mountGeneration = useRef(0);
   const mobile = useMobile();
   const { t } = useTranslation();
@@ -237,7 +240,8 @@ export const App: React.FC = () => {
       <BambuAccountLifecycle />
       <ComparePresetsDialog />
       <ConfirmHost />
-      <WizardDialog autoOpen={!mobile} />
+      {welcomeOpen && <WelcomeDialog onClose={() => setWelcomeOpen(false)} />}
+      <WizardDialog autoOpen={!mobile && !welcomeOpen} />
       <PreferencesDialog />
       <EditOpsDialogs />
       <ToastContainer />
