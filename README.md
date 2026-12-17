@@ -9,6 +9,8 @@ WebOrca brings OrcaSlicer's 3D printing workflow to the browser. It pairs a web 
 
 WebOrca is under active development. Browser features and printer support vary, and full desktop feature parity is still in progress.
 
+On your first visit, WebOrca introduces the browser workflow and what the project is working toward. Your browser remembers that you’ve seen the welcome message.
+
 The web interface lives in [wasm/app](wasm/app), with the slicing bridge in [wasm/engine](wasm/engine). The inherited slicing engine is in [src/libslic3r](src/libslic3r).
 
 ## Credits
