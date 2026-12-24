@@ -21,6 +21,29 @@ let cloud;
 let printerCloud;
 let octoEverywhere;
 let alpha;
+let catalogProxy;
+let modelCatalogApiUrl;
+function parseHttpsUrl(raw, name) {
+  let url;
+  try { url = new URL(raw); } catch { throw new Error(`${name} must be a valid HTTPS URL.`); }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    throw new Error(`${name} must be a valid HTTPS URL.`);
+  }
+  return raw.replace(/\/+$/, '');
+}
+if (process.env.ORCA_MODEL_CATALOG_PROXY && !['0', '1'].includes(process.env.ORCA_MODEL_CATALOG_PROXY)) {
+  throw new Error('ORCA_MODEL_CATALOG_PROXY must be 0 or 1');
+}
+if (process.env.ORCA_MODEL_CATALOG_API_URL) {
+  const raw = process.env.ORCA_MODEL_CATALOG_API_URL.trim();
+  modelCatalogApiUrl = raw === '/catalog-api' ? raw : parseHttpsUrl(raw, 'ORCA_MODEL_CATALOG_API_URL');
+}
+if (process.env.ORCA_MODEL_CATALOG_PROXY === '1') {
+  const upstream = parseHttpsUrl(process.env.ORCA_MODEL_CATALOG_UPSTREAM || 'https://models.noz.am', 'ORCA_MODEL_CATALOG_UPSTREAM');
+  const { createCatalogProxyHandler } = await import('./catalog-proxy.mjs');
+  catalogProxy = createCatalogProxyHandler(upstream);
+  if (!modelCatalogApiUrl) modelCatalogApiUrl = '/catalog-api';
+}
 if (process.env.ORCA_ALPHA_GATE_ENABLED && !['0', '1'].includes(process.env.ORCA_ALPHA_GATE_ENABLED)) {
   throw new Error('ORCA_ALPHA_GATE_ENABLED must be 0 or 1');
 }
@@ -33,7 +56,7 @@ if (process.env.ORCA_ALPHA_GATE_ENABLED === '1') {
 const printerServices = (process.env.ORCA_PRINTER_CLOUD || '').split(',').map(id => id.trim().toLowerCase())
   .filter(id => id === 'prusa-connect' || id === 'creality-cloud' || id === 'bambu-cloud' || id === 'snapmaker-cloud');
 let publicOrigin;
-if (process.env.ORCA_CLOUD_ENABLED === '1' || printerServices.length > 0 || process.env.ORCA_OCTOEVERYWHERE_ENABLED === '1' || alpha) {
+if (process.env.ORCA_CLOUD_ENABLED === '1' || printerServices.length > 0 || process.env.ORCA_OCTOEVERYWHERE_ENABLED === '1' || alpha || catalogProxy) {
   try {
     publicOrigin = new URL(process.env.ORCA_PUBLIC_ORIGIN);
     if (publicOrigin.href !== `${publicOrigin.origin}/` || publicOrigin.username || publicOrigin.password ||
@@ -138,6 +161,15 @@ function validateCloudOrigin(req) {
   }
   return req.headers.origin === publicOrigin.origin;
 }
+function validateCatalogOrigin(req) {
+  if (req.headers.host !== publicOrigin.host ||
+      (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') ||
+      (req.headers.origin !== undefined && req.headers.origin !== publicOrigin.origin)) return false;
+  if (req.headers.origin === undefined) {
+    return req.method === 'GET' && req.headers['sec-fetch-site'] === 'same-origin';
+  }
+  return req.headers.origin === publicOrigin.origin;
+}
 const server = http.createServer(async (req, res) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Embedder-Policy', embedderPolicy(coep, req.headers['user-agent']));
@@ -189,6 +221,13 @@ const server = http.createServer(async (req, res) => {
       await printerCloud.handle(req, res, pathname);
       return;
     }
+    if (pathname === '/catalog-api' || pathname.startsWith('/catalog-api/')) {
+      if (!catalogProxy) return reply(res, 404, 'Not found');
+      if (!validateCatalogOrigin(req)) {
+        return reply(res, 403, 'Model catalog proxy requires the configured app origin.');
+      }
+      return await catalogProxy(req, res);
+    }
     if (req.method !== 'GET' && req.method !== 'HEAD') return reply(res, 405, 'Method not allowed');
     if (pathname === '/orca-cloud/callback' || pathname === '/octoeverywhere/callback' || pathname.startsWith('/octoeverywhere/callback/')) {
       res.setHeader('Referrer-Policy', 'no-referrer');
@@ -199,9 +238,11 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/app-config.json') {
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Cache-Control', 'no-store');
-      return res.end(req.method === 'HEAD' ? undefined : JSON.stringify({
+      const config = {
         mobileSliceSteps: process.env.MOBILE_SLICE_STEPS ?? 'layer_height,wall_loops,sparse_infill_density,sparse_infill_pattern,enable_support,support_type'
-      }));
+      };
+      if (modelCatalogApiUrl) config.modelCatalogApiUrl = modelCatalogApiUrl;
+      return res.end(req.method === 'HEAD' ? undefined : JSON.stringify(config));
     }
     if (pathname.includes('\0') || pathname.includes('\\')) return reply(res, 400, 'Invalid path');
     let file = path.resolve(root, '.' + pathname);

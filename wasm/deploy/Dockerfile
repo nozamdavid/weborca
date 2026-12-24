@@ -24,6 +24,8 @@ COPY wasm/deps/ /workspace/wasm/deps/
 COPY wasm/scripts/ /workspace/wasm/scripts/
 COPY wasm/build/runtime-identities/ /workspace/wasm/build/runtime-identities/
 COPY wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs wasm/build/orca-wasm64/wasm/engine/orca_engine.wasm /workspace/wasm/build/orca-wasm64/wasm/engine/
+COPY wasm/build/orca-wasm32/wasm/engine/orca_engine.mjs wasm/build/orca-wasm32/wasm/engine/orca_engine.wasm wasm/build/orca-wasm32/wasm/engine/runtime-manifest.json /workspace/wasm/build/orca-wasm32/wasm/engine/
+COPY wasm/build/orca-wasm64-8gb/wasm/engine/orca_engine.mjs wasm/build/orca-wasm64-8gb/wasm/engine/orca_engine.wasm wasm/build/orca-wasm64-8gb/wasm/engine/runtime-manifest.json /workspace/wasm/build/orca-wasm64-8gb/wasm/engine/
 COPY wasm/build/step-module/step_tessellate.mjs wasm/build/step-module/step_tessellate.wasm wasm/build/step-module/*.txt /workspace/wasm/build/step-module/
 COPY wasm/build/orca-wasm64-preview/wasm/preview/orca_preview.js wasm/build/orca-wasm64-preview/wasm/preview/orca_preview.wasm /workspace/wasm/build/orca-wasm64-preview/wasm/preview/
 COPY wasm/build/orca-wasm64/wasm/engine/runtime-manifest.json /workspace/wasm/build/orca-wasm64/wasm/engine/
@@ -39,6 +41,10 @@ ARG VITE_ALPHA_GATE_ENABLED=0
 ENV VITE_ALPHA_GATE_ENABLED=${VITE_ALPHA_GATE_ENABLED}
 ARG VITE_COEP=credentialless
 ENV VITE_COEP=${VITE_COEP}
+ARG VITE_MODEL_CATALOG_API_URL=
+ENV VITE_MODEL_CATALOG_API_URL=${VITE_MODEL_CATALOG_API_URL}
+COPY wasm/tests/node/coep-default.test.mjs /workspace/wasm/tests/node/coep-default.test.mjs
+COPY wasm/deploy/Dockerfile /workspace/wasm/deploy/Dockerfile
 RUN npm run build
 COPY wasm/deploy/precompress.mjs /workspace/wasm/deploy/precompress.mjs
 RUN node /workspace/wasm/deploy/precompress.mjs dist
@@ -67,7 +73,7 @@ ENV NODE_ENV=production ORCA_HOST=weborca.noz.am
 WORKDIR /app
 COPY --from=build --chown=node:node /workspace/wasm/app/dist/ ./dist/
 COPY --chown=node:node wasm/deploy/server.mjs ./server.mjs
-COPY --chown=node:node wasm/deploy/coep.mjs wasm/deploy/model-thumbnail.mjs ./
+COPY --chown=node:node wasm/deploy/coep.mjs wasm/deploy/model-thumbnail.mjs wasm/deploy/catalog-proxy.mjs ./
 USER node
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]

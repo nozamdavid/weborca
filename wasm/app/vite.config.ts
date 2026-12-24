@@ -486,6 +486,19 @@ export default defineConfig(({ mode }) => {
     res.setHeader('Cache-Control', 'no-store');
     res.end(JSON.stringify({ mobileSliceSteps }));
   }); };
+  const catalogProxy = {
+    '/catalog-api': {
+      target: process.env.ORCA_MODEL_CATALOG_UPSTREAM || 'https://models.noz.am',
+      changeOrigin: true,
+      rewrite: (p: string) => p.replace(/^\/catalog-api/, ''),
+      configure: (proxy: any) => {
+        proxy.on('proxyReq', (proxyReq: any) => {
+          proxyReq.removeHeader('origin');
+          proxyReq.removeHeader('cookie');
+        });
+      }
+    }
+  };
   return {
   define: {
     __ORCA_VITE_COEP__: JSON.stringify(coep),
@@ -505,14 +518,16 @@ export default defineConfig(({ mode }) => {
     },
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin'
-    }
+    },
+    proxy: catalogProxy
   },
   preview: {
     port: 5058,
     allowedHosts: ['server-1.barbel-hops.ts.net', 'weborca.noz.am'],
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin'
-    }
+    },
+    proxy: catalogProxy
   }
   };
 });

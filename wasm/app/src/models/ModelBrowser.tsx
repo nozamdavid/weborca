@@ -1,7 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Dialog } from '../components/Dialog';
 import { useTranslation } from '../i18n';
-import { directThumbnail, createCatalogPageLoader, preloadModelThumbnails, fetchStats, fetchModel, type CatalogQuery, type CatalogStats, type Model } from './sources';
+import {
+  CatalogError,
+  directThumbnail,
+  createCatalogPageLoader,
+  preloadModelThumbnails,
+  fetchStats,
+  fetchModel,
+  modelKey,
+  sanitizeSearchQuery,
+  statsForSource,
+  type CatalogQuery,
+  type CatalogStats,
+  type Model,
+} from './sources';
 import './models.css';
 import { renderSafeDescriptionHtml } from './descriptionHtml';
 import { makerWorldDownload, makerWorldFile } from '../printers/bambuCloud';
@@ -11,17 +24,31 @@ import { accountPrinter, useBambuAccount } from '../printers/bambuAccount';
 import { usePrinterConnectionStore } from '../printers/connectionStore';
 
 const platformName = (source: string) => source === 'makerworld' ? 'MakerWorld' : source === 'printables' ? 'Printables' : source;
-const modelKey = (model: Pick<Model, 'source' | 'id'>) => `${model.source}:${model.id}`;
 
 function ModelFacts({ model, compact = false }: { model: Model; compact?: boolean }) {
   const { t } = useTranslation();
   const tags = compact ? model.tags.slice(0, 2) : model.tags;
+  const statItems: string[] = [];
+  if (!compact) {
+    if (model.likes > 0) statItems.push(t('{{count}} likes', { count: model.likes.toLocaleString() }));
+    if (model.downloads > 0) statItems.push(t('{{count}} downloads', { count: model.downloads.toLocaleString() }));
+    if (model.ratingAvg !== undefined) {
+      statItems.push(model.ratingCount !== undefined
+        ? t('{{rating}} rating ({{count}})', { rating: model.ratingAvg.toFixed(1), count: model.ratingCount.toLocaleString() })
+        : t('{{rating}} rating', { rating: model.ratingAvg.toFixed(1) }));
+    }
+    if (model.makesCount !== undefined) statItems.push(t('{{count}} makes', { count: model.makesCount.toLocaleString() }));
+    if (model.filesCount !== undefined) statItems.push(t('{{count}} files', { count: model.filesCount.toLocaleString() }));
+    if (model.remixCount !== undefined) statItems.push(t('{{count}} remixes', { count: model.remixCount.toLocaleString() }));
+    if (model.commentCount !== undefined) statItems.push(t('{{count}} comments', { count: model.commentCount.toLocaleString() }));
+  }
   return <div className="model-facts">
     <p className="model-file-info"><strong>{platformName(model.source)}</strong><span>
       {model.fileFormats.length ? model.fileFormats.map(ext => `.${ext}`).join(', ') : t('No verified file formats')}
     </span></p>
     {model.estimatedFileFormats.length > 0 && <p>{t('Estimated formats: {{formats}}', { formats: model.estimatedFileFormats.map(ext => `.${ext}`).join(', ') })}</p>}
     {(model.author || model.license) && <p>{[model.author, model.license].filter(Boolean).join(' · ')}</p>}
+    {statItems.length > 0 && <p className="model-stats">{statItems.join(' · ')}</p>}
     {tags.length > 0 && <div className="model-tags">{tags.map(tag => <span className="model-tag" key={tag}>{tag}</span>)}</div>}
   </div>;
 }
@@ -39,16 +66,22 @@ function Thumbnail({ url }: { url?: string }) {
 
 export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare: () => void }) {
   const { t } = useTranslation();
-  const [criteria, setCriteria] = useState<CatalogQuery>({ page: 1, pageSize: 24, sort: 'newest' });
+  const [criteria, setCriteria] = useState<CatalogQuery>({ page: 1, pageSize: 24, sort: 'newest', hasThumbnail: true });
+  const sortManual = useRef(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const filterLabels = {
     q: 'Search models', source: 'Provider', category: 'Category', author: 'Author (exact)', license: 'License (exact)', subcategory: 'Subcategory (exact)',
     minLikes: 'Minimum likes', maxLikes: 'Maximum likes', minDownloads: 'Minimum downloads', maxDownloads: 'Maximum downloads',
     uploadedAfter: 'Uploaded after', uploadedBefore: 'Uploaded before', hasThumbnail: 'Thumbnail',
   } as const;
-  const activeFilters = (Object.keys(filterLabels) as (keyof typeof filterLabels)[]).filter(key => criteria[key] !== undefined && criteria[key] !== '');
+  const defaultSort: NonNullable<CatalogQuery['sort']> = sanitizeSearchQuery(criteria.q) ? 'relevance' : 'newest';
+  const activeFilters = (Object.keys(filterLabels) as (keyof typeof filterLabels)[]).filter(key =>
+    key === 'hasThumbnail'
+      ? criteria.hasThumbnail !== true
+      : criteria[key] !== undefined && criteria[key] !== ''
+  );
   const advancedCount = activeFilters.filter(key => key !== 'q' && key !== 'category' && key !== 'source').length + (criteria.formats?.length || 0);
-  const hasFilters = activeFilters.length > 0 || !!criteria.formats?.length || criteria.sort !== 'newest';
+  const hasFilters = activeFilters.length > 0 || !!criteria.formats?.length || criteria.sort !== defaultSort;
   const grid = useRef<HTMLDivElement>(null);
   const browser = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -71,16 +104,44 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
   const [total, setTotal] = useState(0);
   const [pages, setPages] = useState(0);
   const [stats, setStats] = useState<CatalogStats>();
+  const scopedStats = useMemo(() => statsForSource(stats, criteria.source), [stats, criteria.source]);
   const [statsError, setStatsError] = useState(false);
   const [retry, setRetry] = useState(0);
   const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [catalogError, setCatalogError] = useState<CatalogError | null>(null);
   const request = useRef<AbortController>();
   const detailsRequest = useRef<AbortController>();
-  const [details, setDetails] = useState<{ id: string; text: string; html?: string }>();
+  const [details, setDetails] = useState<{ id: string; text: string; html?: string; model?: Model }>();
   const [infoModel, setInfoModel] = useState<Model>();
-  const descriptionHtml = infoModel && details?.id === modelKey(infoModel) ? details?.html : undefined;
-  const renderedDescription = useMemo(() => descriptionHtml ? renderSafeDescriptionHtml(descriptionHtml, infoModel?.url) : null, [descriptionHtml, infoModel?.url]);
-  const change = (patch: Partial<CatalogQuery>) => { setCriteria(current => ({ ...current, ...patch, page: 1 })); setDetails(undefined); detailsRequest.current?.abort(); };
+  const detailModel = infoModel
+    ? (details?.id === modelKey(infoModel) && details.model ? { ...infoModel, ...details.model } : infoModel)
+    : undefined;
+  const descriptionHtml = detailModel && details?.id === modelKey(detailModel) ? details?.html : undefined;
+  const renderedDescription = useMemo(() => descriptionHtml ? renderSafeDescriptionHtml(descriptionHtml, detailModel?.url) : null, [descriptionHtml, detailModel?.url]);
+  const change = (patch: Partial<CatalogQuery>) => {
+    setCriteria(current => {
+      const next: CatalogQuery = { ...current, ...patch, page: 1 };
+      if ('q' in patch && !('sort' in patch)) {
+        const hadQuery = !!sanitizeSearchQuery(current.q);
+        const hasQuery = !!sanitizeSearchQuery(patch.q);
+        if (!hadQuery && hasQuery && !sortManual.current) {
+          next.sort = 'relevance';
+        } else if (hadQuery && !hasQuery && (!sortManual.current || current.sort === 'relevance')) {
+          next.sort = 'newest';
+        }
+      }
+      if ('source' in patch && stats && current.category) {
+        const nextCategories = statsForSource(stats, patch.source)?.categories;
+        if (!nextCategories?.some(choice => choice.name === current.category)) {
+          next.category = undefined;
+          next.subcategory = undefined;
+        }
+      }
+      return next;
+    });
+    setDetails(undefined);
+    detailsRequest.current?.abort();
+  };
   const [downloadStatus, setDownloadStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const [opening, setOpening] = useState<{ id: string; phase: 'preparing' | 'downloading'; percent?: number }>();
@@ -133,38 +194,64 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
       {working ? openingLabel : t('Open in slicer')}{working && opening.percent !== undefined && ` ${opening.percent}%`}
     </button>;
   };
-  useEffect(() => () => { request.current?.abort(); transfer.current?.abort(); detailsRequest.current?.abort(); }, []);
+  const prefetchRef = useRef<{ key: string; controller: AbortController }>();
+  useEffect(() => () => { request.current?.abort(); prefetchRef.current?.controller.abort(); transfer.current?.abort(); detailsRequest.current?.abort(); }, []);
   const statsKey = useRef(-1);
   const loadedKey = useRef('');
   const pageLoader = useRef({ retry, load: createCatalogPageLoader() });
   useEffect(() => {
-    if (!active || statsKey.current === retry) return;
+    if (!active || stats || statsKey.current === retry) return;
     const controller = new AbortController();
     setStatsError(false);
     void fetchStats(controller.signal).then(result => { if (!controller.signal.aborted) { statsKey.current = retry; setStats(result); } }).catch(() => { if (!controller.signal.aborted) setStatsError(true); });
     return () => controller.abort();
-  }, [active, retry]);
+  }, [active, retry, stats]);
   useEffect(() => {
     if (!active) return;
-    const key = JSON.stringify(criteria) + ':' + retry;
+    const criteriaKey = JSON.stringify(criteria);
+    const key = criteriaKey + ':' + retry;
     // Keep the loaded grid across tab switches; refetch only for new criteria or an explicit retry.
     if (loadedKey.current === key) return;
     const controller = new AbortController();
     request.current = controller;
-    if (pageLoader.current.retry !== retry) pageLoader.current = { retry, load: createCatalogPageLoader() };
+    if (pageLoader.current.retry !== retry) {
+      prefetchRef.current?.controller.abort();
+      prefetchRef.current = undefined;
+      pageLoader.current.load.clear();
+      pageLoader.current = { retry, load: createCatalogPageLoader() };
+    } else if (prefetchRef.current && prefetchRef.current.key !== criteriaKey) {
+      prefetchRef.current.controller.abort();
+      prefetchRef.current = undefined;
+    }
     const load = pageLoader.current.load;
-    setModels([]); setStatus('loading'); setDetails(undefined); detailsRequest.current?.abort();
+    setModels([]); setCatalogError(null); setStatus('loading'); setDetails(undefined); detailsRequest.current?.abort();
     const showPage = () => {
-      void load(criteria).then(result => {
+      const foreground = load(criteria, controller.signal);
+      if (prefetchRef.current?.key === criteriaKey) {
+        // Release the prefetch subscriber now that the foreground request owns the shared flight.
+        prefetchRef.current.controller.abort();
+        prefetchRef.current = undefined;
+      }
+      void foreground.then(result => {
         if (!controller.signal.aborted) {
-          loadedKey.current = key; setModels(result.items); setTotal(result.total); setPages(result.pages); setStatus('ready');
+          loadedKey.current = key; setModels(result.items); setTotal(result.total); setPages(result.pages); setCatalogError(null); setStatus('ready');
           if (result.page < result.pages) {
-            void load({ ...criteria, page: result.page + 1, pageSize: result.pageSize }).then(next => {
-              if (!controller.signal.aborted) preloadModelThumbnails(next.items);
+            const nextCriteria = { ...criteria, page: result.page + 1, pageSize: result.pageSize };
+            const nextKey = JSON.stringify(nextCriteria);
+            const prefetchController = new AbortController();
+            prefetchRef.current?.controller.abort();
+            prefetchRef.current = { key: nextKey, controller: prefetchController };
+            void load(nextCriteria, prefetchController.signal).then(next => {
+              if (!prefetchController.signal.aborted) preloadModelThumbnails(next.items);
             }).catch(() => { /* A failed prefetch is retried when the page is opened. */ });
           }
         }
-      }).catch(() => { if (!controller.signal.aborted) setStatus('error'); });
+      }).catch(err => {
+        if (!controller.signal.aborted) {
+          setCatalogError(err instanceof CatalogError ? err : null);
+          setStatus('error');
+        }
+      });
     };
     const timer = load.hasRequest(criteria) ? undefined : setTimeout(showPage, 250);
     if (timer === undefined) showPage();
@@ -178,9 +265,16 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
     try {
       const result = await fetchModel(model.id, controller.signal, model.source);
       if (!controller.signal.aborted) setDetails(result.descriptionHtml?.trim()
-        ? { id: key, text: result.description || '', html: result.descriptionHtml }
-        : { id: key, text: result.description || t('No description available.') });
-    } catch { if (!controller.signal.aborted) setDetails({ id: key, text: t('Could not load description. Try again.') }); }
+        ? { id: key, text: result.description || '', html: result.descriptionHtml, model: result }
+        : { id: key, text: result.description || t('No description available.'), model: result });
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        const message = err instanceof CatalogError && err.status === 429
+          ? t('Rate limit reached. Try again in {{seconds}}s.', { seconds: err.retryAfterSeconds ?? 60 })
+          : t('Could not load description. Try again.');
+        setDetails({ id: key, text: message });
+      }
+    }
   };
   const closeInfo = () => setInfoModel(undefined);
   const openInfo = (model: Model) => {
@@ -199,7 +293,7 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
         <input id="model-search-input" className="ds-input" type="search" placeholder={t('Search models…')} value={criteria.q || ''} onChange={event => change({ q: event.target.value })} />
         {criteria.q && <button type="button" className="model-search-clear" aria-label={t('Clear search')} onClick={() => change({ q: '' })}>×</button>}
       </div>
-      <label>{t('Sort')}<select className="ds-select" value={criteria.sort} onChange={event => change({ sort: event.target.value as CatalogQuery['sort'] })}>
+      <label>{t('Sort')}<select className="ds-select" value={criteria.sort} onChange={event => { sortManual.current = true; change({ sort: event.target.value as CatalogQuery['sort'] }); }}>
         {['newest', 'oldest', 'relevance', 'likes', 'downloads'].map(value => <option key={value} value={value}>{t(value)}</option>)}
       </select></label>
       <label>{t('Provider')}<select className="ds-select" value={criteria.source || ''} onChange={event => change({ source: (event.target.value || undefined) as CatalogQuery['source'] })}>
@@ -208,16 +302,16 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
         <option value="printables">Printables</option>
       </select></label>
       <label>{t('Category')}<select className="ds-select" value={criteria.category || ''} onChange={event => change({ category: event.target.value })}>
-        <option value="">{t('All categories')}</option>{stats?.categories.map(choice => <option key={choice.name}>{choice.name}</option>)}
+        <option value="">{t('All categories')}</option>{scopedStats?.categories.map(choice => <option key={choice.name}>{choice.name}</option>)}
       </select></label>
       <button className="ds-btn model-filter-toggle" type="button" aria-expanded={filtersOpen} aria-controls="model-advanced-panel" onClick={() => setFiltersOpen(value => !value)}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true"><path d="M4 7h7m4 0h5M4 17h3m4 0h9" /><circle cx="13" cy="7" r="2" /><circle cx="9" cy="17" r="2" /></svg>
         {t('Advanced filters')}{advancedCount > 0 && <span className="model-filter-count">{advancedCount}</span>}
       </button>
-      <button className="ds-btn ds-btn--ghost" type="button" disabled={!hasFilters} onClick={() => { setCriteria(current => ({ page: 1, pageSize: current.pageSize, sort: 'newest' })); setDetails(undefined); detailsRequest.current?.abort(); }}>{t('Clear filters')}</button>
+      <button className="ds-btn ds-btn--ghost" type="button" disabled={!hasFilters} onClick={() => { sortManual.current = false; setCriteria(current => ({ page: 1, pageSize: current.pageSize, sort: 'newest', hasThumbnail: true })); setDetails(undefined); detailsRequest.current?.abort(); }}>{t('Clear filters')}</button>
     </form>
     <div id="model-advanced-panel" className="model-advanced" hidden={!filtersOpen}><div className="model-filter-fields">
-      {(['author', 'license', 'subcategory'] as const).map(key => <label key={key}>{t(key === 'author' ? 'Author (exact)' : key === 'license' ? 'License (exact)' : 'Subcategory (exact)')}<input className="ds-input" value={criteria[key] || ''} list={key === 'subcategory' ? undefined : `model-${key}`} onChange={event => change({ [key]: event.target.value })} />{key !== 'subcategory' && <datalist id={`model-${key}`}>{stats?.[key === 'author' ? 'authors' : 'licenses'].map(choice => <option key={choice.name} value={choice.name} />)}</datalist>}</label>)}
+      {(['author', 'license', 'subcategory'] as const).map(key => <label key={key}>{t(key === 'author' ? 'Author (exact)' : key === 'license' ? 'License (exact)' : 'Subcategory (exact)')}<input className="ds-input" value={criteria[key] || ''} list={key === 'subcategory' ? undefined : `model-${key}`} onChange={event => change({ [key]: event.target.value })} />{key !== 'subcategory' && <datalist id={`model-${key}`}>{scopedStats?.[key === 'author' ? 'authors' : 'licenses'].map(choice => <option key={choice.name} value={choice.name} />)}</datalist>}</label>)}
       <label>{t('Thumbnail')}<select className="ds-select" value={criteria.hasThumbnail === undefined ? '' : String(criteria.hasThumbnail)} onChange={event => change({ hasThumbnail: event.target.value === '' ? undefined : event.target.value === 'true' })}><option value="">{t('Any')}</option><option value="true">{t('With thumbnail')}</option><option value="false">{t('Without thumbnail')}</option></select></label>
     </div>
     <div className="model-range-fields">
@@ -227,19 +321,23 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
         ['Upload date', ['uploadedAfter', 'Uploaded after'], ['uploadedBefore', 'Uploaded before']],
       ] as const).map(([label, ...fields]) => <fieldset className="model-range" key={label}><legend>{t(label)}</legend><div>{fields.map(([key, name]) => <label key={key}><span className="ds-visually-hidden">{t(name)}</span><input className="ds-input" type={label === 'Upload date' ? 'date' : 'number'} aria-label={t(name)} placeholder={t(name)} min={label === 'Upload date' ? undefined : '0'} step={label === 'Upload date' ? undefined : '1'} value={criteria[key] ?? ''} onChange={event => change({ [key]: event.target.value === '' ? undefined : label === 'Upload date' ? event.target.value : Number(event.target.value) })} /></label>)}</div></fieldset>)}
     </div>
-    <fieldset className="model-formats"><legend>{t('Verified file formats (match any)')}{!!criteria.formats?.length && <span className="model-filter-count">{criteria.formats.length}</span>}</legend><div className="model-format-list">{stats?.formats.map(choice => <label className="model-format-chip" key={choice.name}><input className="ds-visually-hidden" type="checkbox" checked={criteria.formats?.includes(choice.name) || false} onChange={event => change({ formats: event.target.checked ? [...(criteria.formats || []), choice.name] : criteria.formats?.filter(format => format !== choice.name) })} /><span>.{choice.name}</span></label>)}</div></fieldset></div>
+    <fieldset className="model-formats"><legend>{t('Verified file formats (match any)')}{!!criteria.formats?.length && <span className="model-filter-count">{criteria.formats.length}</span>}</legend><div className="model-format-list">{scopedStats?.formats.map(choice => <label className="model-format-chip" key={choice.name}><input className="ds-visually-hidden" type="checkbox" checked={criteria.formats?.includes(choice.name) || false} onChange={event => change({ formats: event.target.checked ? [...(criteria.formats || []), choice.name] : criteria.formats?.filter(format => format !== choice.name) })} /><span>.{choice.name}</span></label>)}</div></fieldset></div>
     </div>
     <div className="model-results-bar">
     {statsError && <p>{t('Filter choices unavailable. Retry to load them.')} <button className="ds-btn" onClick={() => setRetry(value => value + 1)}>{t('Retry')}</button></p>}
     <div role="status" aria-live="polite">
       {status === 'loading' && t('Loading catalog…')}
-      {status === 'error' && <p>{t('Could not load the catalog. Check your connection and retry.')} <button className="ds-btn" onClick={() => setRetry(value => value + 1)}>{t('Retry')}</button></p>}
+      {status === 'error' && <p>{catalogError?.status === 429
+        ? t('Rate limit reached. Try again in {{seconds}}s.', { seconds: catalogError.retryAfterSeconds ?? 60 })
+        : catalogError?.status === 400
+          ? catalogError.message
+          : t('Could not load the catalog. Check your connection and retry.')} <button className="ds-btn" onClick={() => setRetry(value => value + 1)}>{t('Retry')}</button></p>}
       {status === 'ready' && (total ? t('{{count}} models', { count: total.toLocaleString() }) : t('No models found. Try another search or clear the filters.'))}
     </div>
     {hasFilters && <div className="model-active-filters">
-      {activeFilters.map(key => <button className="model-active-filter" type="button" key={key} onClick={() => change({ [key]: undefined })} aria-label={t('Remove filter: {{filter}}', { filter: t(filterLabels[key]) })}>{t(filterLabels[key])}: {key === 'hasThumbnail' ? t(criteria.hasThumbnail ? 'With thumbnail' : 'Without thumbnail') : key === 'source' ? platformName(String(criteria.source)) : String(criteria[key])}<span aria-hidden="true">×</span></button>)}
+      {activeFilters.map(key => <button className="model-active-filter" type="button" key={key} onClick={() => change({ [key]: key === 'hasThumbnail' ? true : undefined })} aria-label={t('Remove filter: {{filter}}', { filter: t(filterLabels[key]) })}>{t(filterLabels[key])}: {key === 'hasThumbnail' ? t(criteria.hasThumbnail === false ? 'Without thumbnail' : 'Any') : key === 'source' ? platformName(String(criteria.source)) : String(criteria[key])}<span aria-hidden="true">×</span></button>)}
       {criteria.formats?.map(format => <button className="model-active-filter" type="button" key={format} aria-label={t('Remove filter: {{filter}}', { filter: `.${format}` })} onClick={() => change({ formats: criteria.formats?.filter(value => value !== format) })}>.{format}<span aria-hidden="true">×</span></button>)}
-      {criteria.sort !== 'newest' && <button className="model-active-filter" type="button" aria-label={t('Remove filter: {{filter}}', { filter: t('Sort') })} onClick={() => change({ sort: 'newest' })}>{t('Sort')}: {t(criteria.sort || 'newest')}<span aria-hidden="true">×</span></button>}
+      {criteria.sort !== defaultSort && <button className="model-active-filter" type="button" aria-label={t('Remove filter: {{filter}}', { filter: t('Sort') })} onClick={() => { sortManual.current = false; change({ sort: defaultSort }); }}>{t('Sort')}: {t(criteria.sort || defaultSort)}<span aria-hidden="true">×</span></button>}
     </div>}
     {downloadStatus && <p role="status">{t(downloadStatus)}</p>}
     {opening && !infoModel && <span className="ds-visually-hidden" role="status">{openingLabel}</span>}
@@ -262,29 +360,29 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
       setCriteria(current => ({ ...current, page: (current.page || 1) + 1 }));
       if (browser.current) browser.current.scrollTop = 0;
     }}>{t('Next')}</button></nav>}
-    {active && infoModel && <Dialog onClose={closeInfo} aria-labelledby="model-modal-title">
+    {active && detailModel && <Dialog onClose={closeInfo} aria-labelledby="model-modal-title">
       <div className="model-detail">
         <header className="ds-dialog__head">
-          <h2 id="model-modal-title">{infoModel.title}</h2>
+          <h2 id="model-modal-title">{detailModel.title}</h2>
           <button className="ds-btn ds-btn--sm ds-btn--subtle" type="button" onClick={closeInfo}>{t('Close')}</button>
         </header>
         <div className="ds-dialog__body">
-          <div className="model-thumbnail model-detail-thumbnail"><Thumbnail url={infoModel.thumbnail} /></div>
+          <div className="model-thumbnail model-detail-thumbnail"><Thumbnail url={detailModel.thumbnail} /></div>
           <div className="model-detail-copy">
-            <ModelFacts model={infoModel} />
-            {details?.id === modelKey(infoModel) && details.html
+            <ModelFacts model={detailModel} />
+            {details?.id === modelKey(detailModel) && details.html
               ? <div className="model-modal-description model-modal-description--html">{renderedDescription || details.text || t('No description available.')}</div>
-              : details?.id === modelKey(infoModel)
+              : details?.id === modelKey(detailModel)
                 ? <p className="model-modal-description">{details.text}</p>
                 : <p className="model-modal-description" role="status">{t('Loading description…')}</p>}
             {downloadStatus && <p className="model-modal-status" role="status">{t(downloadStatus)}</p>}
           </div>
         </div>
         <footer className="ds-dialog__foot">
-          <a className={`ds-btn ${infoModel.source === 'printables' ? 'ds-btn--primary' : 'ds-btn--subtle'}`} href={infoModel.url} target="_blank" rel="noopener noreferrer">{t('Open in {{platform}}', { platform: platformName(infoModel.source) })}</a>
-          {infoModel.source !== 'printables' && <>
-            <button className="ds-btn" disabled={busy} onClick={() => void download(infoModel)}>{t('Download 3MF')}</button>
-            {openButton(infoModel, 'ds-btn ds-btn--primary')}
+          <a className={`ds-btn ${detailModel.source === 'printables' ? 'ds-btn--primary' : 'ds-btn--subtle'}`} href={detailModel.url} target="_blank" rel="noopener noreferrer">{t('Open in {{platform}}', { platform: platformName(detailModel.source) })}</a>
+          {detailModel.source !== 'printables' && <>
+            <button className="ds-btn" disabled={busy} onClick={() => void download(detailModel)}>{t('Download 3MF')}</button>
+            {openButton(detailModel, 'ds-btn ds-btn--primary')}
           </>}
           {opening && <span className="ds-visually-hidden" role="status">{openingLabel}</span>}
         </footer>
