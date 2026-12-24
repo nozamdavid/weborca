@@ -1,12 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
+import { englishOnly, tempFolder } from './lib/bundles.mjs';
 const values = new Map();
 globalThis.localStorage = { getItem: k => values.get(k) ?? null, setItem: (k,v) => values.set(k,v), removeItem: k => values.delete(k) };
-const result = await build({ stdin: { contents: "export * from './bambuAccount'; export { makerWorldDownload } from './bambuCloud';", resolveDir: new URL('../../app/src/printers', import.meta.url).pathname }, bundle: true, platform: 'node', format: 'esm', write: false });
-const source = result.outputFiles[0].text;
+// Loaded from a file: warnings print the address of the module, and a data: address holds the whole bundle.
+const bundle = `${tempFolder('bambu-account')}/bundle.mjs`;
+await build({ stdin: { contents: "export * from './bambuAccount'; export { makerWorldDownload } from './bambuCloud';", resolveDir: new URL('../../app/src/printers', import.meta.url).pathname }, bundle: true, plugins: [englishOnly], platform: 'node', format: 'esm', outfile: bundle });
 let instance = 0;
-const load = () => import('data:text/javascript;base64,' + Buffer.from(source + `\n//${instance++}`).toString('base64'));
+const load = () => import(`${pathToFileURL(bundle)}?${instance++}`);
 const json = data => new Response(JSON.stringify(data));
 test('restart 502 preserves the same session for reload recovery', async () => {
   values.clear();
