@@ -81,6 +81,15 @@
   font-weight: 600;
   color: var(--text-primary);
 }
+.slicestats-panel__warning {
+  margin: 0 0 10px;
+  padding: var(--space-1-5) var(--space-2);
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-md);
+  background: var(--warning-bg);
+  color: var(--warning-fg);
+  font-size: var(--text-sm);
+}
 .slicestats-panel__flushed {
   font-size: var(--text-sm);
   color: var(--text-secondary);

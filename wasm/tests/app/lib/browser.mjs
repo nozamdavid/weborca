@@ -11,10 +11,6 @@ function prepared(type) {
     browser.newContext = async contextOptions => {
       const context = await newContext(contextOptions);
       await context.addInitScript(() => { try { localStorage.setItem('weborca.welcome-seen', '1'); } catch { /* no storage on this page */ } });
-      // A slice of generic PLA on a 55 °C plate opens the warnings window. slicing-warnings.mjs covers it, here it would only be in the way.
-      if (process.env.APP_TEST_KEEP_WARNINGS !== '1') await context.addInitScript(() => {
-        new MutationObserver(() => document.getElementById('slicing-warnings-close')?.click()).observe(document, { childList: true, subtree: true });
-      });
       context.on('weberror', error => console.error('[page error]', error.error()));
       return context;
     };

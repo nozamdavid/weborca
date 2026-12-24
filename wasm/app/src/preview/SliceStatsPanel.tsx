@@ -12,6 +12,7 @@ import { useAppStore } from '../store/appStore';
 import { usePrinterConnectionStore } from '../printers/connectionStore';
 import { SendToPrinterDialog } from '../printers/SendToPrinterDialog';
 import { exportGcode } from '../shell/exportGcode';
+import { sliceWarningText, SOFTENING_WARNING } from './sliceWarnings';
 import { useTranslation } from "../i18n";
 
 export function formatPrintTime(seconds: number): string {
@@ -156,6 +157,9 @@ export const SliceStatsPanel: React.FC = () => {
       {showStatsPanel && (
         <>
         <div className="slice-stats-panel__body">
+          {sliceResult?.warnings.includes(SOFTENING_WARNING) && (
+            <p id="stat-softening-warning" className="slicestats-panel__warning">{sliceWarningText(SOFTENING_WARNING, t)}</p>
+          )}
           {/* Key Summary Cards Grid */}
           <div
             className="slice-stats-panel__summary"

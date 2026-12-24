@@ -14,7 +14,7 @@ export const useAppStore=create((set)=>({
   rulesState:{fields:{}},settingsMode:'advanced',activePrintPage:'Quality',searchQuery:'',pendingOptions:{},
   vendors:[],printers:[],processes:[],filaments:[],selectedPrinter:'Test printer',selectedProcess:'Test process',selectedFilaments:[],
   userPresets:[],selectedUserPresets:{filaments:[]},modelObjects:[],isEngineReady:true,selectedVendor:'Test',
-  gcodeUrl:'blob:fixture',modelFile:{name:'actual-model.stl'},sliceResult:{plateIndex:0,gcode:new Uint8Array()},
+  gcodeUrl:'blob:fixture',modelFile:{name:'actual-model.stl'},sliceResult:{plateIndex:0,gcode:new Uint8Array(),warnings:[]},
   setActivePrintPage:activePrintPage=>set({activePrintPage}),setSettingsMode:settingsMode=>set({settingsMode}),
   openSavePresetDialog:kind=>calls.push(['save',kind]),applyOptionChange:(...args)=>calls.push(['setting',...args]),
   resetOption:()=>{},startSlice:()=>{},setSearchQuery:searchQuery=>set({searchQuery}),jumpToOption:()=>{}

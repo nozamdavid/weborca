@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
-process.env.APP_TEST_KEEP_WARNINGS = '1'; // The window under test, see lib/browser.mjs.
 const port = Number(process.env.PORT || 5268);
 async function suite(browserType) {
   const browser = await browserType.launch({
@@ -27,19 +26,24 @@ async function suite(browserType) {
       assert.ok(markerInset >= 12, `reserve space for the bullet at ${width}px`);
     }
     const text = await dialog.innerText();
-    assert.doesNotMatch(text, /bed_temperature_too_high_than_filament/);
-    assert.match(text, /bed temperature.*softening temperature/i);
-    assert.match(text, /enclosed printer/i);
+    assert.doesNotMatch(text, /bed_temperature_too_high_than_filament|softening temperature/, 'the statistics show the softening warning');
     assert.doesNotMatch(text, /not_support_traditional_timelapse/);
     assert.equal(await dialog.getByRole('listitem').filter({ hasText: /traditional timelapse photography/ }).count(), 1);
     assert.match(text, /An unknown engine warning\./);
     await page.evaluate(() => window.__prefsStore.getState().setGeneralPref('language', 'es'));
-    await page.getByText(/temperatura de la cama.*ablandamiento/).waitFor();
-    const spanish = await page.locator('[role="dialog"]').innerText();
-    assert.match(spanish, /temperatura de la cama.*ablandamiento/);
-    assert.doesNotMatch(spanish, /bed_temperature_too_high_than_filament/);
+    await page.getByText(/time-?lapse tradicional/i).waitFor();
     await page.click('#slicing-warnings-close');
     await dialog.waitFor({ state: 'detached' });
+
+    // Generic PLA on a 55 °C plate: the statistics say it, no window opens.
+    await page.evaluate(() => window.__prefsStore.getState().setGeneralPref('language', 'en'));
+    await page.setInputFiles('#model-file', 'tests/data/20mm_cube.obj');
+    await page.waitForFunction(() => !document.querySelector('#slice-plate-btn').disabled);
+    await page.click('#slice-plate-btn');
+    await page.locator('#stat-softening-warning').filter({ hasText: /softening temperature/ }).waitFor({ timeout: 90000 });
+    assert.deepEqual(await page.evaluate(() => window.__appStore.getState().sliceResult.warnings), ['bed_temperature_too_high_than_filament']);
+    await page.waitForTimeout(500);
+    assert.equal(await dialog.count(), 0);
     console.log(`${browserType.name()}: engine warning codes show readable explanations; unknown messages preserved`);
   } finally { await browser.close(); }
 }

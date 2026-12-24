@@ -3,6 +3,7 @@ import { useTranslation } from '../i18n';
 import { useAppStore } from '../store/appStore';
 import { usePreviewStore } from '../preview/previewStore';
 import { formatFilamentLength, formatPrintTime, parseFilamentCost, parseFilamentStats } from '../preview/SliceStatsPanel';
+import { sliceWarningText } from '../preview/sliceWarnings';
 import { usePrinterConnectionStore } from '../printers/connectionStore';
 import { usePlatesStore } from '../plates/platesStore';
 
@@ -44,7 +45,7 @@ export function MobileStats() {
       <span>{feature.name}</span><span>{formatPrintTime(feature.timeS)}</span><span>{feature.percent.toFixed(1)}%</span>
     </div>)}</details>
     {!raw && result && <section><h2>{t('Slice settings')}</h2><p>{printer}</p><p>{process}</p>
-      {result.warnings.length ? result.warnings.map((warning, i) => <p key={i}>{warning}</p>) : <p>{t('No slicing warnings')}</p>}
+      {result.warnings.length ? [...new Set(result.warnings)].map(warning => <p key={warning}>{sliceWarningText(warning, t)}</p>) : <p>{t('No slicing warnings')}</p>}
     </section>}
     {!result && <p role="status">{t('Slice result is outdated. Please re-slice.')}</p>}
     <button disabled={!canSend} onClick={openSend}>{t('Send to printer')}</button>

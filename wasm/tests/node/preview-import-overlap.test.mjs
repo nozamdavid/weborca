@@ -387,7 +387,7 @@ test('slicing statistics of an opened G-code list each slot with the filament of
     const footer = '; filament used [mm] = 111.00, 222.00\\n; filament used [g] = 1.00, 2.00\\n';
     export const state = {
       app: { modelFile: null, selectedFilaments: ['Project PLA'], currentConfig: { filament_colour: '#26A69A' },
-        sliceResult: { gcode: new TextEncoder().encode(footer), warnings: [] } },
+        sliceResult: { gcode: new TextEncoder().encode(footer), warnings: ['bed_temperature_too_high_than_filament'] } },
       preview: { showStatsPanel: true, stats: { layers: 1, timeS: 1, filamentMm: 333, filamentG: 3, flushedMm: 44, flushedG: 0.4, features: [],
         fileFilaments: { names: ['File PLA', 'File PETG'], colors: ['#FF0000', '#00FF00'] } } },
     };
@@ -425,6 +425,8 @@ test('slicing statistics of an opened G-code list each slot with the filament of
   assert.match(panel, />Flushed 44 mm</);
   assert.match(panel, />Flushed 0\.40 g</);
   for (const sliced of render('model.stl')) {
+    assert.match(sliced, /softening temperature/);
+    assert.doesNotMatch(sliced, /bed_temperature_too_high_than_filament/);
     assert.match(sliced, /Project PLA/);
     assert.doesNotMatch(sliced, /File PLA|222 mm/);
   }
