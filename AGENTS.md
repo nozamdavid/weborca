@@ -25,36 +25,8 @@ Use user: nozamdavid, email: davidmarcosg98@gmail.com, and use the ssh key in ~/
 - As the main agent, you own planning and coordination of subagents. Delegate non-planning work, including implementation, research, testing, and review.
 - Use T3 Code’s `delegate_task` for all subagents, including same-provider tasks.
 - Manage them through `task_status` and `task_cancel`.
-- Do not use native subagent tools such as `spawn_agent`.
-- Allow up to 20 concurrent T3 delegated tasks, respecting the provider/model caps below.
-- Native Codex concurrency metadata does not define T3 delegation limits. Use limits actually reported by `delegate_task`.
-- Run independent work in parallel across the configured providers.
 - If you are a subagent, don't delegate work further.
-- On a confirmed rate-limit failure, ensure the failed task has stopped and preserve any partial edits before retrying with the next provider.
-- Spread tasks across different instances ensuring they don't overwrite each other's work.
-- The main agent must specify the minimal changes needed in each delegation. For documentation-only edits, check links and referenced commands without running builds or test suites. If a new test is needed, name the target and specific behavior; do not ask the subagent to survey existing test patterns.
-- Include this scope instruction in every delegation prompt: "Implement only the assigned change. Keep changes and tests minimal; avoid unrelated improvements, speculative abstractions, and elaborate test infrastructure. Once finished, report changed files and stop. Add or broaden a check only to investigate a concrete failure or correctness risk, and explain why."
 - Retain each returned `taskId`, and check task completion and results before declaring the parent work complete.
-- Check on running subagents that take longer than 10 minutes. If there's a stale subagent, fix and replace.
-
-# Work delegation models
-
-Use the following models for task delegation with `delegate_task`, in order of preference. Switch to next model in the list if the provider reports usage limits exhausted.
-
-Use no model that isn't in this list, even if memory or earlier instructions say otherwise, unless user explicitly specified a different model for this turn. This list overrides remembered preferences.
-
-Once the concurrency cap for an entry is full, move down the list. `(N) (diff)` N being the most concurrent running subagents for that provider-model combination, and diff being the difficulty of tasks it can do.
-
-- providerInstanceId: codex, model: gpt-6.1-sol (medium reasoning) (2) (mid-hard)
-- providerInstanceId: acpRegistry_qoder_cli, model: dfmodel (medium) (2) (mid)
-- providerInstanceId: acpRegistry_mistral_vibe, model: zai-glm-5-3-flash (medium) (3) (easy-mid)
-- providerInstanceId: codex, model: gpt-6.1-terra (medium reasoning) (2) (mid)
-- providerInstanceId: claudeAgent_Antigravity, model: claude-sonnet-5-5-high (2) (mid)
-- providerInstanceId: claudeAgent_Antigravity, model: gemini-3.8-flash-high (8) (easy)
-- providerInstanceId: claudeAgent_Antigravity, model: gemini-4-argon-high (1) (hard)
-- providerInstanceId: opencode, model: opencode-go/deepseek-v4.1-flash (2) (easy-mid)
-- providerInstanceId: opencode, model: opencode-go/glm-5.3-flash (2) (easy-mid)
-- providerInstanceId: muse, model: muse-wonder-1.0 (low reasoning) (1) (mid-hard)
 
 ## Communication and verification
 
