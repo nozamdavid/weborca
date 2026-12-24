@@ -1,43 +1,48 @@
 #!/usr/bin/env bash
+# Builds one compiled module and the dependencies it needs, unless it already matches the source.
+# wasm/scripts/build_all.sh runs this for every module the app ships.
+#
+# Usage: wasm/scripts/build_orca.sh [MODULE]    engine (default) or another name from runtime-manifest.mjs
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-source "$REPO_ROOT/wasm/scripts/env.sh"
+# The name alone decides architecture, folders and options, whatever the calling shell was set up for.
+unset WASM_ARCH WASM_PREFIX ORCA_RUNTIME_IDENTITIES
+MODULE="${1:-engine}"
+settings="$(source wasm/scripts/env.sh; node wasm/scripts/runtime-manifest.mjs settings "$MODULE")"
+while IFS= read -r setting; do declare "$setting"; done <<< "$settings"
+export WASM_ARCH WASM_PREFIX
+source wasm/scripts/env.sh
 
-cd "$REPO_ROOT"
-export ORCA_BUILD_SOURCE="$(node wasm/scripts/runtime-manifest.mjs fingerprint)"
-node wasm/scripts/runtime-manifest.mjs identity engine
+manifest() { node wasm/scripts/runtime-manifest.mjs "$@"; }
 
-if [ -z "${ORCA_WASM_BUILD_DIR:-}" ]; then
-    _PREFIX_BASE="$(basename "$WASM_PREFIX")"
-    if [ "$_PREFIX_BASE" != "prefix-wasm${WASM_ARCH:-64}" ]; then
-        ORCA_WASM_BUILD_DIR="wasm/build/orca-${_PREFIX_BASE#prefix-}"
-    else
-        ORCA_WASM_BUILD_DIR="wasm/build/orca-wasm64"
-    fi
+# One build at a time in this folder, from the check to the receipt. A second caller waits and finds it finished.
+mkdir -p wasm/build
+exec 8>> "$BUILD_DIR.lock"
+flock 8
+
+if manifest verify "$MODULE" 2>/dev/null; then
+    echo "== $MODULE: already current"
+    exit 0
+fi
+echo "== $MODULE: building"
+
+bash wasm/scripts/build_deps.sh
+if [ "$KIND" = step ]; then
+    WASM_PREFIX="$OCCT_PREFIX" bash wasm/scripts/build_deps.sh occt
+    paths=(-S wasm/step -DBASE_PREFIX="$WASM_PREFIX" -DOCCT_PREFIX="$OCCT_PREFIX" -DSTEP_MODULE_OUT_DIR="$PWD/$OUT_DIR")
+else
+    paths=(-S . -DCMAKE_PREFIX_PATH="$WASM_PREFIX" -DCMAKE_FIND_ROOT_PATH="$WASM_PREFIX")
 fi
 
-emcmake cmake -S . -B "$ORCA_WASM_BUILD_DIR" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DSLIC3R_GUI=OFF \
-    -DSLIC3R_CAD=OFF \
-    -DSLIC3R_PCH=OFF \
-    -DSLIC3R_STATIC=ON \
-    -DSLIC3R_WITH_OCCT=OFF \
-    -DSLIC3R_WITH_OPENCV=OFF \
-    -DSLIC3R_WITH_ASSIMP=OFF \
-    -DSLIC3R_WITH_DRACO=OFF \
-    -DSLIC3R_WITH_OPENSSL=OFF \
-    -DSLIC3R_WITH_FREETYPE=OFF \
-    -DORCA_WASM_SIZE_TIERS=ON \
-    -DORCA_WASM_NOLOG=ON \
-    -DORCA_WASM_MAXIMUM_MEMORY="$WASM_MAXIMUM_MEMORY" \
-    -DCMAKE_PREFIX_PATH="$WASM_PREFIX" \
-    -DCMAKE_FIND_ROOT_PATH="$WASM_PREFIX" \
-    -DCMAKE_C_FLAGS="$WASM_CFLAGS" \
-    -DCMAKE_CXX_FLAGS="$WASM_CFLAGS"
-
-cmake --build "$ORCA_WASM_BUILD_DIR" --target orca_slice_driver --target orca_engine -j "$WASM_JOBS"
-node wasm/scripts/runtime-manifest.mjs create engine "$ORCA_WASM_BUILD_DIR/wasm/engine"
+manifest begin "$MODULE"
+# shellcheck disable=SC2086 # OPTIONS is a list without spaces in its values
+emcmake cmake -G Ninja -B "$BUILD_DIR" "${paths[@]}" $OPTIONS -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS"
+cmake --build "$BUILD_DIR" --target "$TARGET" -j "$WASM_JOBS"
+if [ "$KIND" = step ]; then
+    # OpenCASCADE's LGPL exception notice must ship next to the module that embeds it.
+    cp "$OCCT_PREFIX/share/doc/opencascade/"{LICENSE_LGPL_21,OCCT_LGPL_EXCEPTION}.txt "$OUT_DIR/"
+fi
+manifest create "$MODULE"
+echo "== $MODULE: built in $SECONDS s"

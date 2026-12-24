@@ -8,14 +8,8 @@ source "$REPO_ROOT/wasm/scripts/env.sh"
 
 cd "$REPO_ROOT"
 
-if [ -z "${ORCA_TESTS_BUILD_DIR:-}" ]; then
-    _PREFIX_BASE="$(basename "$WASM_PREFIX")"
-    if [ "$_PREFIX_BASE" != "prefix-wasm${WASM_ARCH:-64}" ]; then
-        ORCA_TESTS_BUILD_DIR="wasm/build/orca-${_PREFIX_BASE#prefix-}-tests"
-    else
-        ORCA_TESTS_BUILD_DIR="wasm/build/orca-wasm64-tests"
-    fi
-fi
+_PREFIX_BASE="$(basename "$WASM_PREFIX")"
+ORCA_TESTS_BUILD_DIR="${ORCA_TESTS_BUILD_DIR:-wasm/build/orca-${_PREFIX_BASE#prefix-}-tests}"
 
 emcmake cmake -S . -B "$ORCA_TESTS_BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \

@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Compiler, flags and folders for every build script. Source it from bash or zsh.
+#   WASM_ARCH=64|32     architecture (default 64)
+#   WASM_PREFIX=<dir>   dependency prefix (default wasm/build/prefix-wasm$WASM_ARCH)
+#   WASM_JOBS=<n>       parallel compile jobs (default 10)
 
 # Resolve script directory and repo root
 if [ -n "${BASH_SOURCE[0]:-}" ]; then
@@ -9,8 +13,7 @@ else
     _ENV_SCRIPT="$0"
 fi
 
-_SCRIPT_DIR="$(cd "$(dirname "$_ENV_SCRIPT")" >/dev/null 2>&1 && pwd)"
-_REPO_ROOT="$(cd "$_SCRIPT_DIR/../.." >/dev/null 2>&1 && pwd)"
+_REPO_ROOT="$(cd "$(dirname "$_ENV_SCRIPT")/../.." >/dev/null 2>&1 && pwd -P)"
 
 # In zsh, enable word splitting on unquoted variables so flags like $WASM_CFLAGS expand properly
 if [ -n "${ZSH_VERSION:-}" ]; then
@@ -41,23 +44,25 @@ case " ${NODE_OPTIONS:-} " in
     *) export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=${NODE_HEAP_MB:-2048}" ;;
 esac
 
-# Target architecture (default 64)
+# Compiler flags and options of the calling shell would end up in the modules without anyone knowing.
+unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS EMCC_CFLAGS EM_CONFIG
+unset CMAKE_TOOLCHAIN_FILE CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
+
 export WASM_ARCH="${WASM_ARCH:-64}"
-
-export WASM_MEMORY64_FLAG="${WASM_MEMORY64_FLAG:--sMEMORY64=1}"
-export WASM_MAXIMUM_MEMORY="${WASM_MAXIMUM_MEMORY:-4GB}"
-
-if [ "$WASM_ARCH" = "64" ]; then
-    export WASM_CFLAGS="${WASM_MEMORY64_FLAG} -pthread -fwasm-exceptions -O2"
-elif [ "$WASM_ARCH" = "32" ]; then
-    export WASM_CFLAGS="-pthread -fwasm-exceptions -O2"
-else
-    export WASM_CFLAGS="${WASM_MEMORY64_FLAG} -pthread -fwasm-exceptions -O2"
-fi
-
 export WASM_PREFIX="${WASM_PREFIX:-${_REPO_ROOT}/wasm/build/prefix-wasm${WASM_ARCH}}"
-mkdir -p "$WASM_PREFIX"
+unset _ENV_SCRIPT _REPO_ROOT
+
+# runtime-manifest.mjs has the same flags and refuses others.
+case "$WASM_ARCH" in
+    64) export WASM_CFLAGS="-sMEMORY64=1 -pthread -fwasm-exceptions -O2" ;;
+    32) export WASM_CFLAGS="-pthread -fwasm-exceptions -O2" ;;
+    *) echo "Error: WASM_ARCH is '$WASM_ARCH', expected 64 or 32" >&2; return 1 ;;
+esac
+case "$WASM_ARCH:$WASM_PREFIX" in
+    64:*/prefix-wasm32 | 32:*/prefix-wasm64)
+        echo "Error: $WASM_PREFIX is not for WASM_ARCH=$WASM_ARCH; unset WASM_PREFIX" >&2; return 1 ;;
+esac
 
 export WASM_JOBS="${WASM_JOBS:-10}"
-
-unset _ENV_SCRIPT _SCRIPT_DIR _REPO_ROOT
+# For every "cmake --build" without its own -j, as in the dependency recipes.
+export CMAKE_BUILD_PARALLEL_LEVEL="$WASM_JOBS"

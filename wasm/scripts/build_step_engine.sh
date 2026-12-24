@@ -1,69 +1,22 @@
 #!/usr/bin/env bash
+# Builds an engine with OpenCASCADE inside, which wasm/tests/node/step-module.test.mjs compares with the
+# separate STEP module: wasm/build/orca-step-runtime/wasm/engine/orca_engine.{mjs,wasm}. The app does not ship it.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+unset WASM_ARCH WASM_PREFIX
+source wasm/scripts/env.sh
 
-source "$REPO_ROOT/wasm/scripts/env.sh"
+BUILD_DIR="$PWD/wasm/build/orca-step-runtime"
+OCCT_PREFIX="$PWD/wasm/build/prefix-occt-step"
+COMBINED_PREFIX="$PWD/wasm/build/prefix-step-combined"
 
-cd "$REPO_ROOT"
+mkdir -p wasm/build
+exec 8>> "$BUILD_DIR.lock"
+flock 8
 
-# Ensure memory cap and job limits
-JOBS="${WASM_JOBS:-4}"
-if [ "$JOBS" -gt 6 ]; then
-    JOBS=6
-fi
-
-ORCA_STEP_BUILD_DIR="${ORCA_STEP_BUILD_DIR:-$REPO_ROOT/wasm/build/orca-step-runtime}"
-OCCT_PREFIX="${OCCT_PREFIX:-$REPO_ROOT/wasm/build/prefix-occt-step}"
-BASE_PREFIX="${BASE_PREFIX:-$REPO_ROOT/wasm/build/prefix-wasm${WASM_ARCH:-64}}"
-COMBINED_PREFIX="${COMBINED_PREFIX:-$REPO_ROOT/wasm/build/prefix-step-combined}"
-
-if [ ! -d "$OCCT_PREFIX" ]; then
-    echo "Error: OCCT prefix directory not found at $OCCT_PREFIX" >&2
-    exit 1
-fi
-
-if [ ! -d "$BASE_PREFIX" ]; then
-    echo "Error: Base wasm prefix directory not found at $BASE_PREFIX" >&2
-    exit 1
-fi
-
-if [ -z "${COMBINED_PREFIX:-}" ]; then
-    echo "Error: COMBINED_PREFIX must not be empty" >&2
-    exit 1
-fi
-
-COMBINED_CANON="$(realpath -m "$COMBINED_PREFIX")"
-BASE_CANON="$(realpath -m "$BASE_PREFIX")"
-OCCT_CANON="$(realpath -m "$OCCT_PREFIX")"
-REPO_CANON="$(realpath -m "$REPO_ROOT")"
-BUILD_CANON="$(realpath -m "$ORCA_STEP_BUILD_DIR")"
-
-if [ "$COMBINED_CANON" = "/" ]; then
-    echo "Error: COMBINED_PREFIX cannot be root filesystem" >&2
-    exit 1
-fi
-
-if [ "$REPO_CANON" = "$COMBINED_CANON" ] || [[ "$REPO_CANON" == "$COMBINED_CANON"/* ]]; then
-    echo "Error: COMBINED_PREFIX cannot be REPO_ROOT or an ancestor of REPO_ROOT: $COMBINED_PREFIX" >&2
-    exit 1
-fi
-
-if [ "$BASE_CANON" = "$COMBINED_CANON" ] || [[ "$BASE_CANON" == "$COMBINED_CANON"/* ]] || [[ "$COMBINED_CANON" == "$BASE_CANON"/* ]]; then
-    echo "Error: COMBINED_PREFIX overlaps with BASE_PREFIX: $COMBINED_PREFIX" >&2
-    exit 1
-fi
-
-if [ "$OCCT_CANON" = "$COMBINED_CANON" ] || [[ "$OCCT_CANON" == "$COMBINED_CANON"/* ]] || [[ "$COMBINED_CANON" == "$OCCT_CANON"/* ]]; then
-    echo "Error: COMBINED_PREFIX overlaps with OCCT_PREFIX: $COMBINED_PREFIX" >&2
-    exit 1
-fi
-
-if [ "$BUILD_CANON" = "$COMBINED_CANON" ] || [[ "$BUILD_CANON" == "$COMBINED_CANON"/* ]] || [[ "$COMBINED_CANON" == "$BUILD_CANON"/* ]]; then
-    echo "Error: COMBINED_PREFIX overlaps with ORCA_STEP_BUILD_DIR: $COMBINED_PREFIX" >&2
-    exit 1
-fi
+bash wasm/scripts/build_deps.sh
+WASM_PREFIX="$OCCT_PREFIX" bash wasm/scripts/build_deps.sh occt
 
 link_merge() {
     local src="$1"
@@ -98,44 +51,15 @@ link_merge() {
 
 echo "Setting up combined dependency prefix at $COMBINED_PREFIX..."
 rm -rf "$COMBINED_PREFIX"
-mkdir -p "$COMBINED_PREFIX/bin" "$COMBINED_PREFIX/include" "$COMBINED_PREFIX/lib/cmake" "$COMBINED_PREFIX/share"
-
-# Symlink bin
-if [ -d "$BASE_PREFIX/bin" ]; then
-    link_merge "$BASE_PREFIX/bin" "$COMBINED_PREFIX/bin"
-fi
-if [ -d "$OCCT_PREFIX/bin" ]; then
-    link_merge "$OCCT_PREFIX/bin" "$COMBINED_PREFIX/bin"
-fi
-
-# Symlink headers
-link_merge "$BASE_PREFIX/include" "$COMBINED_PREFIX/include"
-link_merge "$OCCT_PREFIX/include" "$COMBINED_PREFIX/include"
-
-# Symlink libraries
-for item in "$BASE_PREFIX/lib"/*; do
-    [ -e "$item" ] || continue
-    [ "$(basename "$item")" = "cmake" ] && continue
-    ln -sfn "$item" "$COMBINED_PREFIX/lib/$(basename "$item")"
-done
-for item in "$OCCT_PREFIX/lib"/*; do
-    [ -e "$item" ] || continue
-    [ "$(basename "$item")" = "cmake" ] && continue
-    ln -sfn "$item" "$COMBINED_PREFIX/lib/$(basename "$item")"
+for prefix in "$WASM_PREFIX" "$OCCT_PREFIX"; do
+    for folder in bin include lib share; do
+        if [ -d "$prefix/$folder" ]; then
+            link_merge "$prefix/$folder" "$COMBINED_PREFIX/$folder"
+        fi
+    done
 done
 
-# Symlink cmake package configurations
-link_merge "$BASE_PREFIX/lib/cmake" "$COMBINED_PREFIX/lib/cmake"
-link_merge "$OCCT_PREFIX/lib/cmake" "$COMBINED_PREFIX/lib/cmake"
-
-# Symlink share directories
-link_merge "$BASE_PREFIX/share" "$COMBINED_PREFIX/share"
-if [ -d "$OCCT_PREFIX/share" ]; then
-    link_merge "$OCCT_PREFIX/share" "$COMBINED_PREFIX/share"
-fi
-
-echo "Configuring isolated STEP-enabled engine in $ORCA_STEP_BUILD_DIR..."
-emcmake cmake -S . -B "$ORCA_STEP_BUILD_DIR" -G Ninja \
+emcmake cmake -G Ninja -S . -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DSLIC3R_GUI=OFF \
     -DSLIC3R_CAD=OFF \
@@ -151,10 +75,7 @@ emcmake cmake -S . -B "$ORCA_STEP_BUILD_DIR" -G Ninja \
     -DCMAKE_FIND_ROOT_PATH="$COMBINED_PREFIX" \
     -DCMAKE_C_FLAGS="$WASM_CFLAGS -UOCC_CONVERT_SIGNALS" \
     -DCMAKE_CXX_FLAGS="$WASM_CFLAGS -UOCC_CONVERT_SIGNALS"
-
-echo "Building orca_engine target (jobs: $JOBS)..."
-cmake --build "$ORCA_STEP_BUILD_DIR" --target orca_engine -j "$JOBS"
+cmake --build "$BUILD_DIR" --target orca_engine
 
 # Ship OCCT's license texts next to the engine binary that embeds it.
-OCCT_SRC_DIR="$REPO_ROOT/wasm/build/src/OCCT-8_0_1"
-cp "$OCCT_SRC_DIR/LICENSE_LGPL_21.txt" "$OCCT_SRC_DIR/OCCT_LGPL_EXCEPTION.txt" "$ORCA_STEP_BUILD_DIR/wasm/engine/"
+cp "$OCCT_PREFIX/share/doc/opencascade/"{LICENSE_LGPL_21,OCCT_LGPL_EXCEPTION}.txt "$BUILD_DIR/wasm/engine/"

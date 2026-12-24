@@ -1,0 +1,95 @@
+name: WebOrca source checks
+
+# Everything that can be checked without compiling the engines or starting a browser.
+# wasm.yml builds and tests the rest.
+# The paths are what the app ships and what the suites read. Both lists have to stay the same.
+on:
+  pull_request:
+    paths:
+      - 'wasm/**'
+      - 'src/**'
+      - 'deps/**'
+      - 'deps_src/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'version.inc'
+      - 'resources/calib/**'
+      - 'resources/flush/**'
+      - 'resources/handy_models/**'
+      - 'resources/info/**'
+      - 'resources/profiles/**'
+      - 'resources/textures/**'
+      - 'tests/data/**'
+      - 'compose.staging.yaml'
+      - '.github/workflows/w*.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'wasm/**'
+      - 'src/**'
+      - 'deps/**'
+      - 'deps_src/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'version.inc'
+      - 'resources/calib/**'
+      - 'resources/flush/**'
+      - 'resources/handy_models/**'
+      - 'resources/info/**'
+      - 'resources/profiles/**'
+      - 'resources/textures/**'
+      - 'tests/data/**'
+      - 'compose.staging.yaml'
+      - '.github/workflows/w*.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            wasm/app/package-lock.json
+            wasm/tests/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          npm ci --prefix wasm/app --no-audit --no-fund
+          npm ci --prefix wasm/tests --no-audit --no-fund
+
+      # Ninja runs the build script tests, ImageMagick the model thumbnail suite.
+      - name: Install Ninja and ImageMagick
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build imagemagick
+
+      - name: Install actionlint 1.7.7
+        run: |
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz -o /tmp/actionlint.tar.gz
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  /tmp/actionlint.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/actionlint.tar.gz -C /usr/local/bin actionlint
+
+      - name: Workflow, script and path checks
+        run: bash wasm/ci/check.sh --check
+
+      - name: Translations
+        run: npm --prefix wasm/app run check:locales
+
+      - name: Types
+        run: wasm/app/node_modules/.bin/tsc -p wasm/app --noEmit
+
+      - name: Build script tests
+        run: node --test wasm/ci/*.test.mjs
+
+      - name: Suites that need no engine and no browser
+        run: node wasm/ci/run-node-tests.mjs --source

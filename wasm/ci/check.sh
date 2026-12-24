@@ -2,7 +2,7 @@
 # ==============================================================================
 # wasm/ci/check.sh - Local and CI Validation Entrypoint for OrcaSlicer WebAssembly
 #
-# Validates paths, configuration, artifact pairing, shell syntax, and YAML
+# Validates paths, configuration, runtime packaging, shell syntax, and YAML
 # without running heavy builds or installing new toolchains.
 #
 # Usage:
@@ -16,18 +16,17 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 cd "$REPO_ROOT"
 
-CHECK_MODE=false
-if [ $# -eq 0 ] || [ "${1:-}" = "--check" ]; then
-    CHECK_MODE=true
-elif [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    echo "Usage: bash wasm/ci/check.sh [--check]"
-    echo "  --check   Validate CI configuration, paths, and environment without running builds"
-    exit 0
-else
-    echo "Unknown option: $1" >&2
-    echo "Usage: bash wasm/ci/check.sh [--check]" >&2
-    exit 1
-fi
+case "${1:---check}" in
+    --check) ;;
+    -h | --help)
+        echo "Usage: bash wasm/ci/check.sh [--check]"
+        echo "  --check   Validate CI configuration, paths, and environment without running builds"
+        exit 0 ;;
+    *)
+        echo "Unknown option: $1" >&2
+        echo "Usage: bash wasm/ci/check.sh [--check]" >&2
+        exit 1 ;;
+esac
 
 ERRORS=0
 WARNINGS=0
@@ -45,22 +44,22 @@ log_info "Repository root: $REPO_ROOT"
 # ------------------------------------------------------------------------------
 echo ""
 echo "--- 1. YAML Configuration & Parser / Schema Validation ---"
-CI_WORKFLOW="wasm/ci/wasm.yml"
 TARGET_WORKFLOW=".github/workflows/wasm.yml"
 WORKFLOW_FILES=(.github/workflows/*.yml)
 
-if [ -f "$CI_WORKFLOW" ]; then
-    WORKFLOW_FILES+=("$CI_WORKFLOW")
-    log_ok "Workflow template found: $CI_WORKFLOW"
-else
-    log_error "Workflow template not found: $CI_WORKFLOW"
-fi
+for wf in "$TARGET_WORKFLOW" .github/workflows/weborca-check.yml; do
+    if [ -f "$wf" ]; then
+        log_ok "Workflow found: $wf"
+    else
+        log_error "Workflow not found: $wf"
+    fi
+done
 
-if [ -f "$TARGET_WORKFLOW" ]; then
-    WORKFLOW_FILES+=("$TARGET_WORKFLOW")
-    log_ok "Active GitHub workflow found: $TARGET_WORKFLOW"
+# A tag can be moved to other code later, a commit cannot.
+if grep -nE '^\s*(- )?uses:' "${WORKFLOW_FILES[@]}" | grep -vE '@[0-9a-f]{40} # v[0-9.]+$'; then
+    log_error "The actions above are not pinned to a commit with its version as a comment"
 else
-    log_warn "Active GitHub workflow not found: $TARGET_WORKFLOW"
+    log_ok "Every action is pinned to a commit"
 fi
 
 for wf in "${WORKFLOW_FILES[@]}"; do
@@ -109,10 +108,9 @@ done
 echo ""
 echo "--- 2. Shell Script Syntax Checks (bash -n) ---"
 SHELL_SCRIPTS=(
-    "wasm/ci/check.sh"
-    "wasm/scripts/env.sh"
-    "wasm/scripts/memcap.sh"
-    "wasm/scripts/build_orca.sh"
+    wasm/ci/*.sh
+    wasm/scripts/*.sh
+    wasm/deps/*.sh
     "wasm/tests/data/fetch_models.sh"
     "wasm/tests/parity/make_refs_macos.sh"
 )
@@ -137,7 +135,10 @@ echo "--- 3. Static Path & Precondition Verification ---"
 REQUIRED_PATHS=(
     "wasm/scripts/env.sh"
     "wasm/scripts/memcap.sh"
+    "wasm/scripts/build_all.sh"
+    "wasm/scripts/build_deps.sh"
     "wasm/scripts/build_orca.sh"
+    "wasm/ci/start-user-session.sh"
     "wasm/preview/CMakeLists.txt"
     "wasm/settings/extract_tab_layout.mjs"
     "wasm/web/tools/pack_profiles.mjs"
@@ -193,15 +194,10 @@ for vp in "${VENDOR_PROFILES[@]}"; do
     fi
 done
 
-# Check git tracking status of web app and app smoke tests
-if [ -d "wasm/app" ] && git ls-files --error-unmatch wasm/app/package.json wasm/tests/app/smoke.mjs >/dev/null 2>&1; then
-    log_ok "Web app and smoke test files are tracked in git repository"
-else
-    log_warn "Web app (wasm/app) and smoke tests (wasm/tests/app) are untracked in git"
-fi
-
 # Check dependency build scripts
 DEP_SCRIPTS=(
+    "wasm/deps/common.sh"
+    "wasm/deps/build_occt.sh"
     "wasm/deps/build_zlib.sh"
     "wasm/deps/build_png.sh"
     "wasm/deps/build_jpeg.sh"
@@ -236,67 +232,33 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 4. Artifact Upload / Download Lowest Common Ancestor (LCA) Pairing
+# 4. Runtimes: one table, one workflow job and one image input each
 # ------------------------------------------------------------------------------
 echo ""
-echo "--- 4. Artifact Upload & Download Lowest Common Ancestor (LCA) Verification ---"
+echo "--- 4. Runtimes in the Workflow and the Image Build ---"
 
-# Artifact definitions: [name, producer_job, consumer_jobs, upload_lca, download_path, sample_consumer_file]
-verify_lca_pairing() {
-    local wf="$1"
-    local name="$2"
-    local producer="$3"
-    local consumer="$4"
-    local lca_root="$5"
-    local download_dest="$6"
-    local expected_file="$7"
-
-    if grep -q "name: $name" "$wf"; then
-        log_ok "Artifact '$name' declared (producer: $producer, consumer: $consumer)"
+# The table is in wasm/scripts/runtime-manifest.mjs; vite.config.ts reads it directly.
+RUNTIMES="$(node --input-type=module -e "
+import { runtimes } from './wasm/scripts/runtime-manifest.mjs';
+for (const [name, { dir }] of Object.entries(runtimes)) console.log(name, dir);
+")"
+while read -r runtime dir; do
+    if grep -q "{runtime: $runtime, .*dir: $dir," "$TARGET_WORKFLOW"; then
+        log_ok "$TARGET_WORKFLOW builds $runtime in $dir"
     else
-        log_error "Artifact '$name' not found in $wf"
-        return
+        log_error "$TARGET_WORKFLOW does not build $runtime in $dir"
     fi
-
-    # Verify consumer checks the file produced after LCA extract
-    if grep -q "$expected_file" "$wf"; then
-        log_ok "Artifact '$name' extracts correctly: LCA '$lca_root' -> download to '$download_dest' -> '$expected_file' verified in $wf"
+    if grep -q "^COPY $dir/ /workspace/$dir/" wasm/deploy/Dockerfile && grep -qx "!$dir/runtime-manifest.json" wasm/deploy/Dockerfile.dockerignore; then
+        log_ok "The image build takes $runtime from $dir"
     else
-        log_error "Artifact '$name' verification missing for expected file '$expected_file' in $wf"
+        log_error "wasm/deploy/Dockerfile or its ignore file leaves out $runtime in $dir"
     fi
-}
-
-for wf in "$CI_WORKFLOW" "$TARGET_WORKFLOW"; do
-    echo "Checking LCA artifact consistency in $wf..."
-    # 1. orca-wasm-engine: LCA is wasm/build/orca-wasm64/wasm -> downloaded to wasm/build/orca-wasm64/wasm
-    verify_lca_pairing "$wf" "orca-wasm-engine" "build" "test-node, test-browser" \
-        "wasm/build/orca-wasm64/wasm" "wasm/build/orca-wasm64/wasm" \
-        "wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs"
-
-    # 2. orca-wasm-profiles: LCA is wasm/build -> downloaded to wasm/build
-    verify_lca_pairing "$wf" "orca-wasm-profiles" "build" "test-node, test-browser" \
-        "wasm/build" "wasm/build" \
-        "wasm/build/web/profiles/index.json"
-
-    verify_lca_pairing "$wf" "orca-wasm-profiles" "build" "test-node, test-browser" \
-        "wasm/build" "wasm/build" \
-        "wasm/build/tests-node/profiles/Voron.json"
-
-    # 3. orca-wasm-preview: LCA is wasm/build/orca-wasm64-preview/wasm/preview -> downloaded to wasm/build/orca-wasm64-preview/wasm/preview
-    verify_lca_pairing "$wf" "orca-wasm-preview" "build" "test-browser" \
-        "wasm/build/orca-wasm64-preview/wasm/preview" "wasm/build/orca-wasm64-preview/wasm/preview" \
-        "wasm/build/orca-wasm64-preview/wasm/preview/orca_preview.js"
-
-    # 4. orca-wasm-settings: single file wasm/build/settings/layout.json -> downloaded to wasm/build/settings
-    verify_lca_pairing "$wf" "orca-wasm-settings" "build" "test-browser" \
-        "wasm/build/settings/layout.json" "wasm/build/settings" \
-        "wasm/build/settings/layout.json"
-
-    # 5. orca-wasm-app-dist: directory wasm/app/dist -> downloaded to wasm/app/dist
-    verify_lca_pairing "$wf" "orca-wasm-app-dist" "build" "test-browser" \
-        "wasm/app/dist" "wasm/app/dist" \
-        "wasm/app/dist/index.html"
-done
+done <<< "$RUNTIMES"
+if grep -nE '^!.*/$' wasm/deploy/Dockerfile.dockerignore; then
+    log_error "A line for a folder alone lets everything below it into the image context"
+else
+    log_ok "The image context takes files, never whole folders"
+fi
 
 # ------------------------------------------------------------------------------
 # 5. Environment & Runner Memory Scoping Assessment
@@ -332,49 +294,13 @@ else
     log_warn "systemd-run --user is not currently active in local environment"
 fi
 
-for wf in "$CI_WORKFLOW" "$TARGET_WORKFLOW"; do
-    echo "Checking scoped memory configuration in $wf..."
-
-    # Check that runner provisioning step exists for ubuntu-24.04 jobs
-    if grep -q "Provision scoped memory boundary (systemd-run)" "$wf"; then
-        log_ok "Workflow $wf contains runner systemd session provisioning step"
+# The step that starts the session, and the heavy commands that run under the limit.
+for command in "bash wasm/ci/start-user-session.sh" "wasm/scripts/memcap.sh wasm/scripts/build_all.sh" \
+    "wasm/scripts/memcap.sh npm --prefix wasm/app run build" "wasm/scripts/memcap.sh node wasm/ci/run-node-tests.mjs"; do
+    if grep -q "$command" "$TARGET_WORKFLOW"; then
+        log_ok "$TARGET_WORKFLOW runs $command"
     else
-        log_error "Workflow $wf missing runner scoped memory provisioning step"
-    fi
-
-    # Check that build dependencies and compilation are wrapped via memcap.sh
-    if grep -q "wasm/scripts/memcap.sh bash.*build_orca.sh" "$wf"; then
-        log_ok "Workflow $wf wraps engine build in wasm/scripts/memcap.sh"
-    else
-        log_error "Workflow $wf does not wrap engine build in wasm/scripts/memcap.sh"
-    fi
-
-    # Check that web app build is wrapped via memcap.sh
-    if grep -q "wasm/scripts/memcap.sh npm --prefix wasm/app run build" "$wf"; then
-        log_ok "Workflow $wf wraps web app build in wasm/scripts/memcap.sh"
-    else
-        log_error "Workflow $wf does not wrap web app build in wasm/scripts/memcap.sh"
-    fi
-
-    # Check that Node tests are wrapped via memcap.sh
-    if grep -Eq 'wasm/scripts/memcap.sh node (--test|wasm/ci/run-node-tests.mjs)' "$wf"; then
-        log_ok "Workflow $wf wraps Node test suite in wasm/scripts/memcap.sh"
-    else
-        log_error "Workflow $wf does not wrap Node test suite in wasm/scripts/memcap.sh"
-    fi
-
-    # Verify no arbitrary silent fallback is present in the workflow
-    if grep -q "wasm/scripts/memcap.sh" "$wf" && grep -B1 -A2 "wasm/scripts/memcap.sh" "$wf" | grep -q "else"; then
-        log_error "Workflow $wf contains silent fallback around wasm/scripts/memcap.sh"
-    else
-        log_ok "Workflow $wf enforces scoped execution without silent fallback"
-    fi
-
-    # Verify that macOS reference job does NOT include Linux-only systemd provisioning
-    if sed -n '/refs-macos:/,$p' "$wf" | grep -q "Provision scoped memory boundary"; then
-        log_error "Workflow $wf wrongly adds Linux-only systemd provisioning to macOS job"
-    else
-        log_ok "macOS reference job in $wf correctly omits Linux-only systemd provisioning"
+        log_error "$TARGET_WORKFLOW does not run $command"
     fi
 done
 
@@ -384,53 +310,23 @@ done
 echo ""
 echo "--- 6. Native Parity CLI Flags, Inputs & Reference Distinction ---"
 
-for wf in "$CI_WORKFLOW" "$TARGET_WORKFLOW"; do
-    echo "Checking native parity configuration in $wf..."
-
-    # Check that driver comparison (run_parity.mjs) is not mislabeled as native parity
-    if grep -B2 -A2 "run_parity.mjs" "$wf" | grep -iq "name:.*native parity"; then
-        log_error "Workflow $wf mislabels driver comparison (run_parity.mjs) as native parity"
+# The native parity suite, the engine it tests and the native program it compares with.
+for text in "wasm/scripts/memcap.sh node wasm/tests/parity/native-parity.mjs" "NATIVE_ORCA: /tmp/orca-native/squashfs-root/AppRun" \
+    "ORCA_ENGINE_MODULE: wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs"; do
+    if grep -q "$text" "$TARGET_WORKFLOW"; then
+        log_ok "$TARGET_WORKFLOW has $text"
     else
-        log_ok "Workflow $wf correctly distinguishes driver comparison from native parity"
-    fi
-
-    # Check that real native parity suite is present in the workflow
-    if grep -q "native-parity.mjs" "$wf"; then
-        log_ok "Workflow $wf includes real native Linux parity suite (native-parity.mjs)"
-    else
-        log_error "Workflow $wf missing real native Linux parity suite (native-parity.mjs)"
-    fi
-
-    # Check that ORCA_ENGINE_MODULE is configured to point to downloaded engine artifact
-    if grep -q "ORCA_ENGINE_MODULE: wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs" "$wf"; then
-        log_ok "Workflow $wf sets ORCA_ENGINE_MODULE to downloaded engine artifact for native parity"
-    else
-        log_error "Workflow $wf missing ORCA_ENGINE_MODULE path configuration for native parity"
-    fi
-
-    # Check that NATIVE_ORCA is configured to point to extracted AppRun
-    if grep -q "NATIVE_ORCA: /tmp/orca-native/squashfs-root/AppRun" "$wf"; then
-        log_ok "Workflow $wf sets NATIVE_ORCA to extracted AppRun for native parity"
-    else
-        log_error "Workflow $wf missing NATIVE_ORCA path configuration for native parity"
-    fi
-
-    # Check that native parity step does NOT mask failures (no || true, no continue-on-error)
-    if grep "native-parity.mjs" "$wf" | grep -q "|| true"; then
-        log_error "Workflow $wf masks native parity mismatch with '|| true'"
-    elif grep -B2 -A4 "native-parity.mjs" "$wf" | grep -q "continue-on-error:\s*true"; then
-        log_error "Workflow $wf masks native parity mismatch with 'continue-on-error: true'"
-    else
-        log_ok "Workflow $wf enforces strict non-zero exit on native parity mismatch (no masking, no continue-on-error)"
-    fi
-
-    # Verify that unproven causal diagnosis regarding stdlib differences is NOT asserted in workflow
-    if grep -i "due to toolchain stdlib differences" "$wf" || grep -i "caused by stdlib differences" "$wf"; then
-        log_error "Workflow $wf asserts unproven causal diagnosis attributing mismatches to stdlib differences"
-    else
-        log_ok "Workflow $wf omits unproven causal diagnosis regarding stdlib differences"
+        log_error "$TARGET_WORKFLOW lacks $text"
     fi
 done
+
+# A mismatch with the native slicer must fail the job.
+if grep "native-parity.mjs" "$TARGET_WORKFLOW" | grep -q "|| true" \
+   || grep -B12 -A3 "native-parity.mjs" "$TARGET_WORKFLOW" | grep -q "continue-on-error:\s*true"; then
+    log_error "$TARGET_WORKFLOW hides a native parity mismatch"
+else
+    log_ok "$TARGET_WORKFLOW does not hide a native parity mismatch"
+fi
 
 # Trace native CLI flags in parity runners
 echo "Tracing native CLI flags in parity runners..."

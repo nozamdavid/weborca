@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { execSync } from 'child_process';
+import crypto from 'crypto';
 
 const args = process.argv.slice(2);
 if (args.length < 2) {
@@ -19,13 +19,9 @@ if (!fs.existsSync(tabCppPath)) {
   process.exit(1);
 }
 
-// 1. Get gitBlob hash for Tab.cpp
-let gitBlob = '';
-try {
-  gitBlob = execSync(`git hash-object "${tabCppPath}"`, { encoding: 'utf8' }).trim();
-} catch (e) {
-  gitBlob = 'unknown';
-}
+// 1. Get gitBlob hash for Tab.cpp, as `git hash-object` prints it. The image build has no git.
+const tabCppBytes = fs.readFileSync(tabCppPath);
+const gitBlob = crypto.createHash('sha1').update(`blob ${tabCppBytes.length}\0`).update(tabCppBytes).digest('hex');
 
 // 2. Parse PublishSettings.cpp for printer retraction and z-hop options
 let printerRetractionOptions = [];

@@ -6,12 +6,16 @@ services:
       context: .
       dockerfile: wasm/deploy/Dockerfile
       target: web
+      args:
+        # The app is built for the policy the server sends, so both use ORCA_COEP.
+        VITE_COEP: ${ORCA_COEP:-credentialless}
     restart: unless-stopped
     init: true
     mem_limit: 512m
     memswap_limit: 512m
     environment:
       ORCA_HOST: ${ORCA_HOST:-weborca.noz.am}
+      ORCA_COEP: ${ORCA_COEP:-credentialless}
       MOBILE_SLICE_STEPS: ${MOBILE_SLICE_STEPS-layer_height,wall_loops,sparse_infill_density,sparse_infill_pattern,enable_support,support_type}
     ports:
       - "${ORCA_BIND_ADDRESS:-0.0.0.0}:${ORCA_PORT:-8080}:8080"
