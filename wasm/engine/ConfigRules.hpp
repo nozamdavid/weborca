@@ -66,6 +66,39 @@ struct RuleContext {
     bool no_warn_mixed_sublayer_variable_layer = false;
 };
 
+// True when every cell of a numeric, percent or boolean value parses completely.
+bool valid_numeric_option(const Slic3r::ConfigOption& option, const std::string& value);
+
+// False for a per-extruder process value with more cells than the printer has variants, so a
+// decimal comma is not stored as a second value. `config` is the printer's current config.
+bool fits_variants(const std::string& key, const std::string& value, const Slic3r::DynamicPrintConfig& config);
+
+// A setting stored once stands for every variant. Writes it out, so that one of them can be read
+// or changed.
+void spread_variants(Slic3r::ConfigOption& option, const std::string& key, const Slic3r::DynamicPrintConfig& config);
+
+// The web edits one value per filament slot. The print and a project file take a value per filament
+// variant and `filament_self_index`, as desktop hands them over. `columns` is that form of the
+// selected presets (full_config(false)), `presets` their form with one value per slot (full_config()),
+// and `edited` the latter with the web's changes. Writes the variant settings into `config`. A change
+// goes into the columns that had the slot's preset value, so a variant with its own value keeps it.
+void set_filament_columns(Slic3r::DynamicPrintConfig& config, const Slic3r::DynamicPrintConfig& edited,
+                          const Slic3r::DynamicPrintConfig& presets, const Slic3r::DynamicPrintConfig& columns);
+
+// The errors of `config.validate()` that keep it from being sliced. The desktop slices with values that
+// no field accepts (it only warns on opening a project, Plater.cpp:9466), and presets ship some. Such an
+// error counts only when it was caused here (`edited`), so that neither the selected `presets` nor the
+// opened `project` have it. What no print can be made with, and the spiral vase rules, always count.
+std::map<std::string, std::string> slicing_errors(Slic3r::DynamicPrintConfig& config,
+                                                  const Slic3r::DynamicPrintConfig& edited,
+                                                  const Slic3r::DynamicPrintConfig& presets,
+                                                  const Slic3r::DynamicPrintConfig& project);
+
+// The desktop refuses relative extruder addressing without a reset at each layer (Print::validate), and
+// absolute addressing with one. Adds the reset where a printer with relative addressing has no layer
+// change code.
+void add_missing_extruder_reset(Slic3r::DynamicPrintConfig& config);
+
 // High-level rule evaluation entry points
 RuleResult evaluate_print_rules(const Slic3r::DynamicPrintConfig& full_config, const RuleContext& context = {});
 RuleResult evaluate_printer_rules(const Slic3r::DynamicPrintConfig& full_config, const RuleContext& context = {});

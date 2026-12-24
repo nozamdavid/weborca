@@ -1,4 +1,5 @@
 #include "ObjectOps.hpp"
+#include "ConfigRules.hpp"
 #include "PlateOps.hpp"
 
 #include "libslic3r/libslic3r.h"
@@ -15,6 +16,7 @@
 #include <cstddef>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -219,12 +221,22 @@ json setVolumeTransform(Slic3r::Model& model, const json& args) {
     }
     // Preserve the exact linear matrix for translation-only edits. Assemble all
     // other components together so resetting a mirrored transform is identity.
-    if (args.contains("rotation") || args.contains("scale") || args.contains("mirror"))
+    const bool reshaped = args.contains("rotation") || args.contains("scale") || args.contains("mirror");
+    if (reshaped)
         transform.set_matrix(Slic3r::Geometry::assemble_transform(offset, rotation, scale, mirror));
     else
         transform.set_offset(offset);
+    std::vector<bool> was_sunk;
+    for (const auto* instance : obj->instances)
+        was_sunk.push_back(OrcaEngine::instanceHeight(*obj, *instance).first < Slic3r::SINKING_Z_THRESHOLD);
     vol->set_transformation(transform);
     obj->invalidate_bounding_box();
+    // Desktop's do_rotate and do_scale: turning or resizing a part does not sink an instance that
+    // stood on the bed. Moving one down does.
+    if (reshaped)
+        for (size_t i = 0; i < obj->instances.size(); ++i)
+            if (!was_sunk[i] && OrcaEngine::instanceHeight(*obj, *obj->instances[i]).first < Slic3r::SINKING_Z_THRESHOLD)
+                OrcaEngine::dropInstance(*obj, *obj->instances[i]);
     return getVolume(model, args);
 }
 
@@ -393,7 +405,48 @@ json renameVolume(Slic3r::Model& model, const json& args) {
     return json::object();
 }
 
-json setObjectConfig(Slic3r::Model& model, const json& args) {
+// Stores one override given as JSON, after the same checks as global edits. Returns why it was refused.
+static std::string set_override(Slic3r::ModelConfig& target_config, const std::string& key, const json& val,
+                                const Slic3r::DynamicPrintConfig& config)
+{
+    std::string sval;
+    if (val.is_string()) {
+        sval = val.get<std::string>();
+    } else if (val.is_number_float()) {
+        sval = Slic3r::float_to_string_decimal_point(val.get<double>());
+    } else if (val.is_number()) {
+        sval = val.dump();
+    } else if (val.is_boolean()) {
+        sval = val.get<bool>() ? "1" : "0";
+    } else if (val.is_array()) {
+        const Slic3r::ConfigOptionDef* optdef = Slic3r::print_config_def.get(key);
+        char sep = (optdef && optdef->type == Slic3r::coStrings) ? ';' : ',';
+        std::string joined;
+        for (size_t i = 0; i < val.size(); ++i) {
+            if (i > 0) joined += sep;
+            if (val[i].is_string()) joined += val[i].get<std::string>();
+            else joined += val[i].dump();
+        }
+        sval = joined;
+    } else {
+        return "Unsupported value type";
+    }
+
+    try {
+        // The same checks as global edits.
+        const std::unique_ptr<Slic3r::ConfigOption> empty(Slic3r::print_config_def.get(key)->create_empty_option());
+        if (!OrcaWeb::valid_numeric_option(*empty, sval) || !OrcaWeb::fits_variants(key, sval, config))
+            return "Invalid numeric option value";
+        Slic3r::DynamicPrintConfig tmp;
+        tmp.set_deserialize_strict(key, sval);
+        target_config.apply(tmp);
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return {};
+}
+
+json setObjectConfig(Slic3r::Model& model, const json& args, const Slic3r::DynamicPrintConfig& config) {
     size_t object_id = args.at("objectId").get<size_t>();
     Slic3r::ModelObject* obj = find_object(model, object_id);
     if (!obj) {
@@ -439,39 +492,75 @@ json setObjectConfig(Slic3r::Model& model, const json& args) {
                 }
             }
 
-            std::string sval;
-            if (val.is_string()) {
-                sval = val.get<std::string>();
-            } else if (val.is_number_float()) {
-                sval = Slic3r::float_to_string_decimal_point(val.get<double>());
-            } else if (val.is_number()) {
-                sval = val.dump();
-            } else if (val.is_boolean()) {
-                sval = val.get<bool>() ? "1" : "0";
-            } else if (val.is_array()) {
-                const Slic3r::ConfigOptionDef* optdef = Slic3r::print_config_def.get(key);
-                char sep = (optdef && optdef->type == Slic3r::coStrings) ? ';' : ',';
-                std::string joined;
-                for (size_t i = 0; i < val.size(); ++i) {
-                    if (i > 0) joined += sep;
-                    if (val[i].is_string()) joined += val[i].get<std::string>();
-                    else joined += val[i].dump();
-                }
-                sval = joined;
-            } else {
-                errors_arr.push_back({{"key", key}, {"error", "Unsupported value type"}});
-                continue;
-            }
-
-            try {
-                Slic3r::DynamicPrintConfig tmp;
-                tmp.set_deserialize_strict(key, sval);
-                target_config.apply(tmp);
-            } catch (const std::exception& e) {
-                errors_arr.push_back({{"key", key}, {"error", e.what()}});
-            }
+            if (const std::string error = set_override(target_config, key, val, config); !error.empty())
+                errors_arr.push_back({{"key", key}, {"error", error}});
         }
     }
+
+    return json{{"errors", errors_arr}};
+}
+
+json setLayerRanges(Slic3r::Model& model, const json& args, const Slic3r::DynamicPrintConfig& config) {
+    const size_t object_id = args.at("objectId").get<size_t>();
+    Slic3r::ModelObject* obj = find_object(model, object_id);
+    if (!obj)
+        throw Slic3r::RuntimeError("Object not found: " + std::to_string(object_id));
+    const json& requested = args.at("ranges");
+    if (!requested.is_array())
+        throw Slic3r::RuntimeError("setLayerRanges requires a ranges array");
+
+    static const Slic3r::PrintRegionConfig s_reg_config;
+
+    // Desktop starts every range with a layer height and the default filament
+    // (ObjectList::get_default_layer_config).
+    const double layer_height = obj->config.has("layer_height") ? obj->config.opt_float("layer_height")
+                                                                 : config.opt_float("layer_height");
+    json errors_arr = json::array();
+    Slic3r::t_layer_config_ranges ranges;
+    std::vector<std::pair<Slic3r::t_layer_height_range, size_t>> spans;
+    for (size_t i = 0; i < requested.size(); ++i) {
+        const json& item = requested[i];
+        const auto refuse = [&](const std::string& key, const std::string& error) {
+            errors_arr.push_back({{"range", i}, {"key", key}, {"error", error}});
+        };
+
+        const double min_z = item.at("minZ").get<double>();
+        const double max_z = item.at("maxZ").get<double>();
+        if (min_z < 0.)
+            refuse("minZ", "Start height cannot be negative");
+        if (max_z - min_z < EPSILON)
+            refuse("maxZ", "End height must be above the start height");
+
+        Slic3r::ModelConfig range_config;
+        range_config.set_key_value("layer_height", new Slic3r::ConfigOptionFloat(layer_height));
+        range_config.set_key_value("extruder", new Slic3r::ConfigOptionInt(0));
+        if (item.contains("config")) {
+            for (const auto& [key, val] : item.at("config").items()) {
+                // A range takes what a part takes, plus its layer height and filament.
+                if (!Slic3r::print_config_def.has(key))
+                    refuse(key, "Unknown option key");
+                else if (!s_reg_config.has(key) && key != "layer_height" && key != "extruder")
+                    refuse(key, "Option not allowed for height range scope");
+                else if (const std::string error = set_override(range_config, key, val, config); !error.empty())
+                    refuse(key, error);
+            }
+        }
+        // Slicing never advances over a layer of no height.
+        if (range_config.opt_float("layer_height") < EPSILON)
+            refuse("layer_height", "Invalid numeric option value");
+
+        spans.push_back({ { min_z, max_z }, i });
+        ranges[{ min_z, max_z }] = std::move(range_config);
+    }
+
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 1; i < spans.size(); ++i)
+        if (spans[i].first.first < spans[i - 1].first.second - EPSILON)
+            errors_arr.push_back({{"range", spans[i].second}, {"key", "minZ"}, {"error", "Height ranges overlap"}});
+
+    // The list replaces the old one as a whole, so a refused value changes nothing.
+    if (errors_arr.empty())
+        obj->layer_config_ranges = std::move(ranges);
 
     return json{{"errors", errors_arr}};
 }
@@ -789,6 +878,9 @@ json mergeObjects(Slic3r::Model& model, const json& args, Slic3r::PlateDataPtrs*
     std::vector<std::vector<PlateEntryID>> plate_entries_by_id;
 
     if (plates && !plates->empty()) {
+        // Plates list their instances by index, so any earlier model edit leaves the lists wrong until this runs.
+        if (config)
+            OrcaEngine::assignInstancesToPlates(model, *plates, *config);
         plate_entries_by_id.resize(plates->size());
         for (size_t p_idx = 0; p_idx < plates->size(); ++p_idx) {
             for (const auto& [oi, ii] : (*plates)[p_idx]->objects_and_instances) {
@@ -828,23 +920,9 @@ json mergeObjects(Slic3r::Model& model, const json& args, Slic3r::PlateDataPtrs*
                         Slic3r::BoundingBoxf3 inst_bbox = obj->instance_convex_hull_bounding_box(ii);
                         for (size_t k = 0; k < plates->size(); ++k) {
                             Slic3r::Vec3d origin = OrcaEngine::computePlateOrigin(static_cast<int>(k), plates->size(), bed_width, bed_depth);
-                            Slic3r::BoundingBoxf3 pb(origin, origin + Slic3r::Vec3d(bed_width, bed_depth, bed_height));
-                            if (pb.intersects(inst_bbox)) {
+                            if (OrcaEngine::plateBox(origin, *config).intersects(inst_bbox)) {
                                 assigned_plate = static_cast<int>(k);
                                 break;
-                            }
-                        }
-                        if (assigned_plate < 0) {
-                            Slic3r::Vec3d c = inst_bbox.center();
-                            double min_dist_sq = std::numeric_limits<double>::max();
-                            for (size_t k = 0; k < plates->size(); ++k) {
-                                Slic3r::Vec3d pc = OrcaEngine::computePlateOrigin(static_cast<int>(k), plates->size(), bed_width, bed_depth) +
-                                                   Slic3r::Vec3d(bed_width * 0.5, bed_depth * 0.5, bed_height * 0.5);
-                                double d2 = (c.x() - pc.x()) * (c.x() - pc.x()) + (c.y() - pc.y()) * (c.y() - pc.y());
-                                if (d2 < min_dist_sq) {
-                                    min_dist_sq = d2;
-                                    assigned_plate = static_cast<int>(k);
-                                }
                             }
                         }
                         break;
@@ -869,7 +947,7 @@ json mergeObjects(Slic3r::Model& model, const json& args, Slic3r::PlateDataPtrs*
             }
         }
 
-        target_plate_idx = std::max(0, first_plate);
+        target_plate_idx = first_plate; // -1 keeps a merge of parked objects off every plate
     }
 
     // 8. Validate optional name (string) before mutation
@@ -995,6 +1073,10 @@ json mergeObjects(Slic3r::Model& model, const json& args, Slic3r::PlateDataPtrs*
     for (auto& p : new_object->brim_points) {
         p.set_transform(new_object_inverse_matrix);
     }
+
+    // Desktop seats the merged object if a sunk source left it below the bed.
+    if (new_object->min_z() < Slic3r::SINKING_Z_THRESHOLD)
+        new_object->ensure_on_bed();
 
     for (auto* v : new_object->volumes) v->set_new_unique_id();
     new_object->invalidate_bounding_box();

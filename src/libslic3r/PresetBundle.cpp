@@ -1012,6 +1012,12 @@ VendorType PresetBundle::get_current_vendor_type()
         if (!vendor_name.empty())
             break;
     }
+#ifdef __EMSCRIPTEN__
+    // The web app loads vendor profiles on demand, so a saved project can be open without its
+    // vendor's. Only Bambu names its printer models "Bambu Lab ...".
+    if (vendor_name.empty() && boost::starts_with(printer_model->value, "Bambu Lab "))
+        vendor_name = "BBL";
+#endif
     if (!vendor_name.empty())
     {
         if(vendor_name.compare("BBL") == 0)

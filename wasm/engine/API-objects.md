@@ -193,6 +193,32 @@ Removes configuration overrides from a model object or volume.
 
 ---
 
+### `setLayerRanges`
+Replaces the height ranges (`ModelObject::layer_config_ranges`) of an object. An empty list clears them. Object ids stay the same, the next slice uses the new ranges, `getObjectTree` returns them as `layerRanges` and `saveProject` writes them to `Metadata/layer_config_ranges.xml`.
+
+- As in desktop OrcaSlicer, every range starts with the object's `layer_height` (or the process preset's) and `extruder: 0`, the default filament. `config` overrides them.
+- A range accepts `layer_height`, `extruder` and the `PrintRegionConfig` keys. Values are checked as in `setObjectConfig`, and `layer_height` must be above zero.
+- Ranges need `0 <= minZ < maxZ` and may touch but not overlap.
+- If anything is refused, nothing changes. `range` is the index in the request.
+
+- **Arguments**:
+  ```json
+  {
+    "objectId": 1,
+    "ranges": [
+      { "minZ": 0, "maxZ": 5, "config": { "layer_height": "0.12", "wall_loops": "3" } }
+    ]
+  }
+  ```
+- **Result**:
+  ```json
+  {
+    "errors": [{ "range": 0, "key": "layer_height", "error": "Invalid numeric option value" }]
+  }
+  ```
+
+---
+
 ### `setVolumeExtruder`
 Assigns the extruder number for a specific volume.
 

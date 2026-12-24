@@ -298,18 +298,15 @@ bool compSecondMoment(const ExPolygons& expolys, double& smExpolysX, double& smE
     return true;
 }
 //BBS: config brimwidth by group of volumes
-double configBrimWidthByVolumeGroups(double adhesion, double maxSpeed, const std::vector<ModelVolume*> modelVolumePtrs, const ExPolygons& expolys, double &groupHeight)
+double configBrimWidthByVolumeGroups(double adhesion, double maxSpeed, const std::vector<ModelVolume*> modelVolumePtrs, const ModelInstance &instance, const ExPolygons& expolys, double &groupHeight)
 {
     // height of a group of volumes
     double height = 0;
     BoundingBoxf3 mergedBbx;
     for (const auto& modelVolumePtr : modelVolumePtrs) {
         if (modelVolumePtr->is_model_part()) {
-            Slic3r::Transform3d t;
-            if (modelVolumePtr->get_object()->instances.size() > 0)
-                t = modelVolumePtr->get_object()->instances.front()->get_matrix() * modelVolumePtr->get_matrix();
-            else
-                t = modelVolumePtr->get_matrix();
+            // The instance that is printed: in the web engine the others can have another height.
+            const Slic3r::Transform3d t = instance.get_matrix() * modelVolumePtr->get_matrix();
             auto bbox = modelVolumePtr->mesh().transformed_bounding_box(t);
             mergedBbx.merge(bbox);
         }
@@ -408,7 +405,8 @@ static ExPolygons make_brim_ears(const PrintObject* object)
     ExPolygons efc_outline_storage;
     const ExPolygons* efc_outline = nullptr;
 
-    const Geometry::Transformation& trsf = object->model_object()->instances[0]->get_transformation();
+    // Ears are stored on the object and placed with the turn and size of the instance that is printed.
+    const Geometry::Transformation& trsf = object->instances().front().model_instance->get_transformation();
     Transform3d model_trsf = trsf.get_matrix_no_offset();
     const Point &center_offset = object->center_offset();
     model_trsf = model_trsf.pretranslate(Vec3d(- unscale<double>(center_offset.x()), - unscale<double>(center_offset.y()), 0));
@@ -547,7 +545,7 @@ static ExPolygons outer_inner_brim_area(const Print& print,
                     double groupHeight = 0.;
                     // config brim width in auto-brim mode
                     if (has_brim_auto) {
-                        double brimWidthRaw = configBrimWidthByVolumeGroups(adhesion, maxSpeed, groupVolumePtrs, volumeGroup.slices, groupHeight);
+                        double brimWidthRaw = configBrimWidthByVolumeGroups(adhesion, maxSpeed, groupVolumePtrs, *object->instances().front().model_instance, volumeGroup.slices, groupHeight);
                         brim_width = scale_(floor(brimWidthRaw / flowWidth / 2) * flowWidth * 2);
                     }
                     ExPolygons volume_group_slices_efc;

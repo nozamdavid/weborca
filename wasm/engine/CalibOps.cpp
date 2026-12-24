@@ -30,6 +30,7 @@ static void set_object_config(Slic3r::ModelConfigObject& config, const std::stri
 static void zero_pressure_advance_where_disabled(Slic3r::DynamicPrintConfig& options_override, Slic3r::PresetBundle& preset_bundle)
 {
     Slic3r::DynamicPrintConfig current_config = preset_bundle.full_config();
+    current_config.apply(options_override, true);
     auto enable_pa   = current_config.option<Slic3r::ConfigOptionBools>("enable_pressure_advance");
     auto pa          = current_config.option<Slic3r::ConfigOptionFloats>("pressure_advance");
     auto adaptive_pa = current_config.option<Slic3r::ConfigOptionBools>("adaptive_pressure_advance");
@@ -70,20 +71,20 @@ static void cut_horizontal_local(Slic3r::Model& model, size_t obj_idx, size_t in
         model.add_object(*obj); }
 }
 
-static bool add_model_from_args(Slic3r::Model& model, const json& args, const std::string& drc_name) {
+static void add_model_from_args(Slic3r::Model& model, const json& args, const std::string& drc_name) {
     if (!args.contains("meshes") || !args["meshes"].contains(drc_name))
-        return false;
-    std::string path = args["meshes"][drc_name].get<std::string>();
+        throw Slic3r::RuntimeError("Calibration model is missing: " + drc_name);
+    Slic3r::Model loaded;
     try {
-        Slic3r::Model loaded = Slic3r::Model::read_from_file(path); for (auto obj : loaded.objects) {
-            Slic3r::ModelObject* new_obj = model.add_object(*obj);
-            if (new_obj->instances.empty()) new_obj->add_instance();
-            new_obj->center_around_origin();
-            new_obj->ensure_on_bed(false);
-        }
-        return true;
-    } catch (...) {
-        return false;
+        loaded = Slic3r::Model::read_from_file(args["meshes"][drc_name].get<std::string>());
+    } catch (const std::exception&) {
+        throw Slic3r::RuntimeError("Calibration model could not be read: " + drc_name);
+    }
+    for (auto obj : loaded.objects) {
+        Slic3r::ModelObject* new_obj = model.add_object(*obj);
+        if (new_obj->instances.empty()) new_obj->add_instance();
+        new_obj->center_around_origin();
+        new_obj->ensure_on_bed(false);
     }
 }
 
@@ -110,11 +111,11 @@ static bool has_junction_deviation(const Slic3r::DynamicPrintConfig& current_con
 }
 
 static void calib_pa_line(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_override, Slic3r::PresetBundle& preset_bundle, Slic3r::Calib_Params& params, const json& args) {
-    add_model_from_args(model, args, "pressure_advance_test.drc"); }
+    add_model_from_args(model, args, "pressure_advance_test.drc");
+}
 
 static void _calib_pa_tower(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_override, Slic3r::PresetBundle& preset_bundle, Slic3r::Calib_Params& params, const json& args) {
-    if (!add_model_from_args(model, args, "tower_with_seam.drc"))
-        return;
+    add_model_from_args(model, args, "tower_with_seam.drc");
 
     Slic3r::DynamicPrintConfig current_config = preset_bundle.full_config();
     current_config.apply(options_override, true);
@@ -152,7 +153,7 @@ static void _calib_pa_pattern(Slic3r::Model& model, Slic3r::DynamicPrintConfig& 
     Slic3r::DynamicPrintConfig current_config = preset_bundle.full_config();
     current_config.apply(options_override, true);
     
-    double nozzle_diameter = current_config.option<Slic3r::ConfigOptionFloats>("nozzle_diameter")->get_at(0);
+    double nozzle_diameter = current_config.option<Slic3r::ConfigOptionFloats>("nozzle_diameter")->get_at(params.extruder_id);
 
     options_override.set_deserialize_strict("filament_retract_when_changing_layer", (false) ? "1" : "0");
     options_override.set_deserialize_strict("filament_wipe", (false) ? "1" : "0");
@@ -277,27 +278,31 @@ static void _calib_pa_pattern(Slic3r::Model& model, Slic3r::DynamicPrintConfig& 
     }
 
     model.calib_pa_pattern = std::make_unique<Slic3r::CalibPressureAdvancePattern>(pa_pattern);
-    
-    // Custom GCode Gen
-    std::vector<Slic3r::CustomGCode::Info> mgc;
-    for (auto obj : model.objects) {
-        auto gcode = model.calib_pa_pattern->generate_custom_gcodes(
-                    current_config,
-                                is_bbl_machine,
-                                *obj,
-                                Slic3r::Vec3d::Zero()
-        );
-        mgc.emplace_back(gcode);
-    }
-    
-    auto &pcgc = model.plates_custom_gcodes[0];
-    pcgc = std::move(mgc[0]);
-    mgc.erase(mgc.begin());
-    for (size_t i = 0; i < pcgc.gcodes.size(); i++) {
-        for (auto &gc : mgc) {
-            pcgc.gcodes[i].extra += gc.gcodes[i].extra;
-        }
-    }
+
+    // Each of them is a handle. The engine makes its G-code where it stands.
+    for (auto obj : model.objects)
+        obj->pa_pattern = "[]";
+}
+
+std::string pa_pattern_blocks(const Slic3r::ModelObject& handle, const Slic3r::DynamicPrintConfig& config, bool is_bbl,
+    const Slic3r::Calib_Params& params, const Slic3r::Vec3d& origin)
+{
+    // The pattern reads the first entry of these lists (calib.cpp), whatever filament and nozzle the handle
+    // prints with. Its writer reads them by filament number, so only the first entry is replaced.
+    Slic3r::DynamicPrintConfig own = config;
+    const size_t filament = size_t(handle.volumes.front()->extruder_id() - 1);
+    const size_t nozzle   = size_t(std::max(params.extruder_id, 0));
+    const std::pair<const char*, size_t> lists[] = {{"filament_flow_ratio", filament}, {"filament_diameter", filament},
+                                                    {"nozzle_diameter", nozzle}, {"z_hop", nozzle}};
+    for (const auto& [key, index] : lists)
+        if (auto* list = dynamic_cast<Slic3r::ConfigOptionVectorBase*>(own.option(key)))
+            list->set_at(config.option(key), 0, index);
+
+    Slic3r::CalibPressureAdvancePattern pattern(params, own, is_bbl, handle, origin);
+    json blocks = json::array();
+    for (const auto& item : pattern.generate_custom_gcodes(own, is_bbl, handle, origin).gcodes)
+        blocks.push_back({item.print_z, item.extra});
+    return blocks.dump();
 }
 
 static void calib_pa(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_override, Slic3r::PresetBundle& preset_bundle, Slic3r::Calib_Params& params, const json& args) {
@@ -323,7 +328,7 @@ static void calib_temp(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options
 
     if (params.mode != Slic3r::CalibMode::Calib_Temp_Tower) return;
     
-    if (!add_model_from_args(model, args, "temperature_tower.drc")) return;
+    add_model_from_args(model, args, "temperature_tower.drc");
 
     Slic3r::DynamicPrintConfig current_config = preset_bundle.full_config();
     current_config.apply(options_override, true);
@@ -387,8 +392,7 @@ static void calib_temp(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options
 static void calib_max_vol_speed(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_override, Slic3r::PresetBundle& preset_bundle, Slic3r::Calib_Params& params, const json& args) {
     if (params.mode != Slic3r::CalibMode::Calib_Vol_speed_Tower)
         return;
-    if (!add_model_from_args(model, args, "SpeedTestStructure.drc"))
-        return;
+    add_model_from_args(model, args, "SpeedTestStructure.drc");
 
     Slic3r::DynamicPrintConfig current_config = preset_bundle.full_config();
     current_config.apply(options_override, true);
@@ -402,8 +406,7 @@ static void calib_max_vol_speed(Slic3r::Model& model, Slic3r::DynamicPrintConfig
     if (scale_obj < 1.0)
         obj->scale(scale_obj, 1, 1);
 
-    const Slic3r::ConfigOptionFloats* nozzle_diameter_config = current_config.option<Slic3r::ConfigOptionFloats>("nozzle_diameter");
-    double nozzle_diameter = nozzle_diameter_config->values[0];
+    double nozzle_diameter = current_config.option<Slic3r::ConfigOptionFloats>("nozzle_diameter")->get_at(params.extruder_id);
     double line_width = nozzle_diameter * 1.75;
     double layer_height = nozzle_diameter * 0.8;
 
@@ -454,8 +457,7 @@ static void calib_retraction(Slic3r::Model& model, Slic3r::DynamicPrintConfig& o
     if (params.mode != Slic3r::CalibMode::Calib_Retraction_tower)
         return;
 
-    if (!add_model_from_args(model, args, "retraction_tower.drc"))
-        return;
+    add_model_from_args(model, args, "retraction_tower.drc");
 
     Slic3r::DynamicPrintConfig current_config = preset_bundle.full_config();
     current_config.apply(options_override, true);
@@ -465,7 +467,7 @@ static void calib_retraction(Slic3r::Model& model, Slic3r::DynamicPrintConfig& o
     options_override.set_deserialize_strict("enable_wrapping_detection", (false) ? "1" : "0");
     options_override.set_deserialize_strict("wipe_inward", (false) ? "1" : "0");
 
-    float nozzle_diameter = current_config.option<Slic3r::ConfigOptionFloats>("nozzle_diameter")->get_at(0);
+    float nozzle_diameter = current_config.option<Slic3r::ConfigOptionFloats>("nozzle_diameter")->get_at(params.extruder_id);
     float layer_height;
     if (nozzle_diameter <= 0.1f) {
         layer_height = 0.05f;
@@ -510,8 +512,7 @@ static void calib_VFA(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_
     if (params.mode != Slic3r::CalibMode::Calib_VFA_Tower)
         return;
 
-    if (!add_model_from_args(model, args, "vfa.drc"))
-        return;
+    add_model_from_args(model, args, "vfa.drc");
 
     Slic3r::DynamicPrintConfig current_config = preset_bundle.full_config();
     current_config.apply(options_override, true);
@@ -571,8 +572,7 @@ static void calib_VFA(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_
 
 static void calib_input_shaping(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_override, Slic3r::PresetBundle& preset_bundle, Slic3r::Calib_Params& params, const json& args) {
     std::string model_name = (params.test_model < 1) ? "ringing_tower.drc" : "fast_tower_test.drc";
-    if (!add_model_from_args(model, args, model_name))
-        return;
+    add_model_from_args(model, args, model_name);
 
     Slic3r::DynamicPrintConfig current_config = preset_bundle.full_config();
     current_config.apply(options_override, true);
@@ -629,8 +629,7 @@ static void calib_input_shaping(Slic3r::Model& model, Slic3r::DynamicPrintConfig
 
 static void calib_cornering(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_override, Slic3r::PresetBundle& preset_bundle, Slic3r::Calib_Params& params, const json& args) {
     std::string model_name = (params.test_model == 0) ? "ringing_tower.drc" : ((params.test_model == 1) ? "fast_tower_test.drc" : "SCV-V2.drc");
-    if (!add_model_from_args(model, args, model_name))
-        return;
+    add_model_from_args(model, args, model_name);
 
     Slic3r::DynamicPrintConfig current_config = preset_bundle.full_config();
     current_config.apply(options_override, true);
@@ -682,12 +681,17 @@ static void calib_cornering(Slic3r::Model& model, Slic3r::DynamicPrintConfig& op
     set_object_config(obj_cfg, "brim_object_gap", "0.0");
 }
 
-json setupCalibration(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_override, Slic3r::PresetBundle& preset_bundle, Slic3r::Calib_Params& calib_params, const json& args, const std::string& resources_dir) {
-    // Desktop starts every calibration from new_project(): fresh params and an empty plate,
-    // including any PA pattern G-code left by a previous calibration.
-    calib_params = Slic3r::Calib_Params();
-    model.plates_custom_gcodes.clear();
-    model.calib_pa_pattern.reset();
+json calib_params_to_json(const Slic3r::Calib_Params& params) {
+    return json{{"mode", static_cast<int>(params.mode)}, {"start", params.start}, {"end", params.end}, {"step", params.step},
+        {"print_numbers", params.print_numbers}, {"extruder_id", params.extruder_id},
+        {"nozzle_based_resize", params.nozzle_based_resize}, {"vfa_layer_height", params.vfa_layer_height},
+        {"speeds", params.speeds}, {"accelerations", params.accelerations}, {"test_model", params.test_model},
+        {"freqStartX", params.freqStartX}, {"freqEndX", params.freqEndX}, {"freqStartY", params.freqStartY},
+        {"freqEndY", params.freqEndY}, {"shaper_type", params.shaper_type}};
+}
+
+Slic3r::Calib_Params read_calib_params(const json& args) {
+    Slic3r::Calib_Params calib_params;
     if (args.contains("print_numbers")) calib_params.print_numbers = args["print_numbers"].get<bool>();
     if (args.contains("mode")) {
         calib_params.mode = static_cast<Slic3r::CalibMode>(args["mode"].get<int>());
@@ -714,8 +718,15 @@ json setupCalibration(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_
     if (args.contains("freqStartY")) calib_params.freqStartY = args["freqStartY"].get<double>();
     if (args.contains("freqEndY")) calib_params.freqEndY = args["freqEndY"].get<double>();
     if (args.contains("shaper_type")) calib_params.shaper_type = args["shaper_type"].get<std::string>();
+    return calib_params;
+}
 
-    
+json setupCalibration(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_override, Slic3r::PresetBundle& preset_bundle, Slic3r::Calib_Params& calib_params, const json& args, const std::string& resources_dir) {
+    // Desktop starts every calibration from new_project(): fresh params and an empty plate,
+    // including any PA pattern G-code left by a previous calibration.
+    calib_params = read_calib_params(args);
+    model.plates_custom_gcodes.clear();
+    model.calib_pa_pattern.reset();
     model.clear_objects();
 
     switch (calib_params.mode) {
@@ -745,6 +756,16 @@ json setupCalibration(Slic3r::Model& model, Slic3r::DynamicPrintConfig& options_
             break;
         default:
             break;
+    }
+
+    // Desktop loads a calibration mesh at the centre of the bed. The meshes above sit on the origin,
+    // which is a bed corner on most printers. PA pattern has already placed its own objects.
+    if (calib_params.mode != Slic3r::CalibMode::Calib_PA_Pattern) {
+        Slic3r::DynamicPrintConfig current_config = preset_bundle.full_config();
+        current_config.apply(options_override, true);
+        const Slic3r::Vec2d centre = Slic3r::get_extents(current_config.option<Slic3r::ConfigOptionPoints>("printable_area")->values).center();
+        for (auto* object : model.objects)
+            object->translate_instances(Slic3r::Vec3d(centre.x(), centre.y(), 0.));
     }
 
     json response;

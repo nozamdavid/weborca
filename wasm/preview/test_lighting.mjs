@@ -127,7 +127,9 @@ for (const name of browsers) {
       };
       const equal = (a, b) => a.length === b.length && a.every((value, i) => value === b[i]);
       const metadata = () => JSON.stringify({ moves: preview.getMovesCount(), layers: preview.getLayersCount(),
-        zs: preview.getLayersZs(), range: preview.getMoveRange(), stats: preview.getSliceStatistics(),
+        zs: preview.getLayersZs(), range: preview.getMoveRange(),
+        // The load time differs between two loads of the same file.
+        stats: preview.getSliceStatistics().replace(/,"rendererLoadMs":[\d.]+/, ''),
         move: preview.getMoveInfo(Math.floor(Number(preview.getMovesCount()) / 2)) },
         (_key, value) => typeof value === 'bigint' ? value.toString() : value);
       preview.render(); noError('lighting disabled before loading');

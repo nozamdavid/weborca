@@ -1259,6 +1259,36 @@ static PrintObjectRegions* generate_print_object_regions(
     return out.release();
 }
 
+// The filaments the regions of an object print with, made as apply() makes them for copies transformed like trafo, so
+// that modifiers and height ranges combine as they print. Painted filaments come from append_model_object_extruders().
+// Used by the web engine's prime tower preview, which has no Print.
+void Print::append_region_extruders(const ModelObject &object, const Transform3d &trafo, const PrintConfig &print_config,
+                                    const PrintRegionConfig &default_region_config, float xy_contour_compensation,
+                                    bool has_brim, std::vector<unsigned int> &extruders)
+{
+    std::vector<int> variant_index; // only the filament choices are read
+    const std::unique_ptr<PrintObjectRegions> regions(generate_print_object_regions(nullptr, object.volumes,
+        LayerRanges(object.layer_config_ranges), default_region_config, trafo, print_config.filament_diameter.values.size(),
+        xy_contour_compensation, {}, variant_index, false));
+    for (const std::unique_ptr<PrintRegion> &region : regions->all_regions)
+        PrintRegion::collect_object_printing_extruders(print_config, region->config(), has_brim, extruders);
+}
+
+// The shrinkage compensation apply() gives the copies of a model on the plate that prints. Used by the web engine's
+// prime tower preview, which has no Print.
+Vec3d Print::shrinkage_compensation_of(const Model &model, const DynamicPrintConfig &config, int plate_index)
+{
+    Print print;
+    print.m_config.apply(config, true);
+    print.m_default_object_config.apply(config, true);
+    print.m_default_region_config.apply(config, true);
+    print.m_model = model;
+    print.m_model.curr_plate_index = plate_index;
+    std::vector<int> variant_index; // only the filament choices are read
+    print.update_shrinkage_compensation(print.m_config.filament_diameter.values.size(), variant_index);
+    return print.shrinkage_compensation();
+}
+
 // Orca: The shrinkage compensation is baked into the PrintObject transformations, so it has to be known before apply()
 // creates them. Derive it from the filaments the new model prints with instead of from the existing PrintObjects and
 // their regions, which do not exist yet on the first apply(). Every feature filament of every part, height range and
@@ -1366,7 +1396,9 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // Orca: used_filaments and objects() still describe the previous model. The check after the
     // region update normalizes this copy again by the current ones.
     DynamicPrintConfig unnormalized_config = new_full_config;
-    t_config_option_keys changed_keys = new_full_config.normalize_fdm_2(objects().size(), used_filaments.size());
+    // Orca: the tower rule counts copies, as validate() does: copies transformed alike share one PrintObject and still
+    // print one after another by object.
+    t_config_option_keys changed_keys = new_full_config.normalize_fdm_2(num_object_instances(), used_filaments.size());
     if (changed_keys.size() > 0) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", got changed_keys, size=%1%")%changed_keys.size();
         for (int i = 0; i < changed_keys.size(); i++)
@@ -1945,7 +1977,12 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 
     // 4) Generate PrintObjects from ModelObjects and their instances.
     {
+        // Orca web: decide the shrinkage compensation with the prime tower as it was asked for, as a first apply() does.
+        // m_config has it as the previous model's filaments and copies left it, and a repeated slice would differ.
+        const bool previous_tower = m_config.enable_prime_tower.value;
+        m_config.enable_prime_tower.value = unnormalized_config.opt_bool("enable_prime_tower");
         this->update_shrinkage_compensation(num_extruders, print_variant_index);
+        m_config.enable_prime_tower.value = previous_tower;
         PrintObjectPtrs print_objects_new;
         print_objects_new.reserve(std::max(m_objects.size(), m_model.objects.size()));
         bool new_objects = false;
@@ -2076,20 +2113,13 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // All regions now have distinct settings.
     // Check whether applying the new region config defaults we would get different regions,
     // update regions or create regions from scratch.
-    for (auto it_print_object = m_objects.begin(); it_print_object != m_objects.end();) {
-        // Find the range of PrintObjects sharing the same associated ModelObject.
-        auto                it_print_object_end  = it_print_object;
-        PrintObject        &print_object         = *(*it_print_object);
-        const ModelObject  &model_object         = *print_object.model_object();
-        ModelObjectStatus  &model_object_status  = const_cast<ModelObjectStatus&>(model_object_status_db.reuse(model_object));
-        PrintObjectRegions *print_object_regions = model_object_status.print_object_regions;
-        for (++ it_print_object_end; it_print_object_end != m_objects.end() && (*it_print_object)->model_object() == (*it_print_object_end)->model_object(); ++ it_print_object_end)
-            assert((*it_print_object_end)->m_shared_regions == nullptr || (*it_print_object_end)->m_shared_regions == print_object_regions);
-        if (print_object_regions == nullptr) {
-            print_object_regions = new PrintObjectRegions{};
-            model_object_status.print_object_regions = print_object_regions;
-            print_object_regions->ref_cnt_inc();
-        }
+    // Orca web: each PrintObject has regions of its own, bounded by its own transformation. Upstream shares them among the
+    // PrintObjects of a ModelObject, whose copies desktop keeps alike in scale and tilt. The web app transforms each copy
+    // on its own, and bounds taken from another copy cut off what it prints. The table kept above for a changed object
+    // goes unused, as its new PrintObjects measure themselves.
+    for (PrintObject *object : m_objects) {
+        PrintObject        &print_object         = *object;
+        PrintObjectRegions *print_object_regions = print_object.m_shared_regions;
         std::vector<unsigned int> painting_extruders;
         if (const auto &volumes = print_object.model_object()->volumes;
             num_extruders > 1 &&
@@ -2110,49 +2140,34 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                     painting_extruders.emplace_back(state_idx);
             }
         }
-        if (model_object_status.print_object_regions_status == ModelObjectStatus::PrintObjectRegionsStatus::Valid) {
-            // Verify that the trafo for regions & volume bounding boxes thus for regions is still applicable.
-            auto invalidate = [it_print_object, it_print_object_end, update_apply_status]() {
-                for (auto it = it_print_object; it != it_print_object_end; ++ it)
-                    if ((*it)->m_shared_regions != nullptr)
-                        update_apply_status((*it)->invalidate_all_steps());
-            };
-            if (print_object_regions && ! trafos_differ_in_rotation_by_z_and_mirroring_by_xy_only(print_object_regions->trafo_bboxes, model_object_status.print_instances.front().trafo)) {
-                invalidate();
-                print_object_regions->clear();
-                model_object_status.print_object_regions_status = ModelObjectStatus::PrintObjectRegionsStatus::Invalid;
-                print_regions_reshuffled = true;
-            } else if (print_object_regions &&
-                verify_update_print_object_regions(
+        // A PrintObject that stayed has the volumes, height ranges and transformation its regions were made for.
+        bool regenerate = print_object_regions == nullptr;
+        if (! regenerate) {
+            if (verify_update_print_object_regions(
                     print_object.model_object()->volumes,
                     m_default_region_config,
                     num_extruders,
                     *print_object_regions,
-                    [it_print_object, it_print_object_end, &update_apply_status](const PrintRegionConfig &old_config, const PrintRegionConfig &new_config, const t_config_option_keys &diff_keys) {
-                        for (auto it = it_print_object; it != it_print_object_end; ++it)
-                            if ((*it)->m_shared_regions != nullptr)
-                                update_apply_status((*it)->invalidate_state_by_config_options(old_config, new_config, diff_keys));
+                    [object, &update_apply_status, &print_regions_reshuffled](const PrintRegionConfig &old_config, const PrintRegionConfig &new_config, const t_config_option_keys &diff_keys) {
+                        update_apply_status(object->invalidate_state_by_config_options(old_config, new_config, diff_keys));
+                        // Orca web: the changed region may no longer equal the one it shares its id with, or may now equal another.
+                        print_regions_reshuffled = true;
                     },
                     print_variant_index)) {
                 // Per-part gradient: PrintRegionConfig alone cannot reveal a change in which slots
                 // have per-part enabled, so compare against the snapshot taken when these regions
                 // were generated and regenerate on any difference (slot toggled, per-part moved
                 // between slots, eligibility changed via components / gradient / is_mixed).
-                if (print_object_regions->last_slot_per_part_enabled != slot_per_part_enabled) {
-                    invalidate();
-                    model_object_status.print_object_regions_status = ModelObjectStatus::PrintObjectRegionsStatus::PartiallyValid;
-                    print_regions_reshuffled = true;
-                }
-                // Regions are valid, just keep them.
-            } else {
+                regenerate = print_object_regions->last_slot_per_part_enabled != slot_per_part_enabled;
+            } else
                 // Regions were reshuffled.
-                invalidate();
-                // At least reuse layer ranges and bounding boxes of ModelVolumes.
-                model_object_status.print_object_regions_status = ModelObjectStatus::PrintObjectRegionsStatus::PartiallyValid;
+                regenerate = true;
+            if (regenerate) {
+                update_apply_status(print_object.invalidate_all_steps());
                 print_regions_reshuffled = true;
             }
         }
-        if (print_object_regions == nullptr || model_object_status.print_object_regions_status != ModelObjectStatus::PrintObjectRegionsStatus::Valid) {
+        if (regenerate) {
             // Layer ranges with their associated configurations. Remove overlaps between the ranges
             // and create the regions from scratch.
             print_object_regions = generate_print_object_regions(
@@ -2160,47 +2175,50 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                 print_object.model_object()->volumes,
                 LayerRanges(print_object.model_object()->layer_config_ranges),
                 m_default_region_config,
-                model_object_status.print_instances.front().trafo,
+                print_object.trafo(),
                 num_extruders ,
                 print_object.is_mm_painted() ? 0.f : float(print_object.config().xy_contour_compensation.value),
                 painting_extruders,
                 print_variant_index,
                 print_object.is_fuzzy_skin_painted(),
                 slot_per_part_enabled);
-        }
-        for (auto it = it_print_object; it != it_print_object_end; ++it)
-            if ((*it)->m_shared_regions) {
-                assert((*it)->m_shared_regions == print_object_regions);
-            } else {
-                (*it)->m_shared_regions = print_object_regions;
+            if (print_object.m_shared_regions == nullptr) {
+                print_object.m_shared_regions = print_object_regions;
                 print_object_regions->ref_cnt_inc();
             }
-        it_print_object = it_print_object_end;
+        }
     }
 
     if (print_regions_reshuffled) {
         // Update Print::m_print_regions from objects.
-        struct cmp { bool operator() (const PrintRegion *l, const PrintRegion *r) const { return l->config_hash() == r->config_hash() && l->config() == r->config(); } };
-        std::set<const PrintRegion*, cmp> region_set;
+        // Orca web: equal regions of the PrintObjects of one ModelObject count as one, as with upstream's shared regions.
+        // The G-code header lists the line widths of each.
         m_print_regions.clear();
-        PrintObjectRegions *print_object_regions = nullptr;
-        for (PrintObject *print_object : m_objects)
-            if (print_object_regions != print_object->m_shared_regions) {
-                print_object_regions = print_object->m_shared_regions;
-                for (std::unique_ptr<Slic3r::PrintRegion> &print_region : print_object_regions->all_regions)
-                    if (auto it = region_set.find(print_region.get()); it == region_set.end()) {
-                        int print_region_id = int(m_print_regions.size());
-                        m_print_regions.emplace_back(print_region.get());
-                        print_region->m_print_region_id = print_region_id;
-                    } else {
-                        print_region->m_print_region_id = (*it)->print_region_id();
-                    }
+        const ModelObject        *model_object = nullptr;
+        std::vector<PrintRegion*> of_model_object;
+        for (PrintObject *print_object : m_objects) {
+            if (model_object != print_object->model_object()) {
+                model_object = print_object->model_object();
+                of_model_object.clear();
             }
+            for (std::unique_ptr<Slic3r::PrintRegion> &print_region : print_object->m_shared_regions->all_regions) {
+                const auto equal = [&print_region](const PrintRegion *other) {
+                    return other->config_hash() == print_region->config_hash() && other->gradient_volume_id() == print_region->gradient_volume_id() &&
+                           other->config() == print_region->config();
+                };
+                if (auto it = std::find_if(of_model_object.begin(), of_model_object.end(), equal); it == of_model_object.end()) {
+                    print_region->m_print_region_id = int(m_print_regions.size());
+                    m_print_regions.emplace_back(print_region.get());
+                    of_model_object.emplace_back(print_region.get());
+                } else
+                    print_region->m_print_region_id = (*it)->print_region_id();
+            }
+        }
     }
 
     //BBS: check the config again
     int new_used_filaments = this->extruders(true).size();
-    t_config_option_keys new_changed_keys = unnormalized_config.normalize_fdm_2(objects().size(), new_used_filaments);
+    t_config_option_keys new_changed_keys = unnormalized_config.normalize_fdm_2(num_object_instances(), new_used_filaments);
     // Compare both passes with what was applied above, so a key disabled there can be enabled again.
     append(new_changed_keys, changed_keys);
     new_changed_keys.erase(std::remove_if(new_changed_keys.begin(), new_changed_keys.end(), [&](const std::string &key) {

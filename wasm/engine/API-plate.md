@@ -142,7 +142,7 @@ Reflects an instance along one of the object's own axes, then drops it onto the 
 ---
 
 ### `cloneObject`
-Copies an object, with its volumes, settings, painting and instances, as an independent new object at the same position.
+Copies an object, with its volumes, settings, painting and instances, as an independent new object in free space (see `duplicateInstance`).
 
 - **Arguments**: `{ "objectId": 1 }`
 - **Result**: `{ "objectId": 7, "id": 7 }`
@@ -172,7 +172,9 @@ Moves an object to another position in the object list, which is the order `list
 Args: `{ "objectId": number, "toIndex": number }`; `toIndex` is the position the object ends up at and is clamped to the list. Result: `{ "index": number }`, the position it got. Unknown ids are an error. Object ids do not change.
 
 ### `duplicateInstance`
-Duplicates an existing instance of an object, generating a new unique stable instance ID.
+Duplicates an existing instance of an object, generating a new unique stable instance ID. The copy goes to the free spot on the plate closest to the original, or above the plates when the plate is full (it then belongs to no plate). `cloneObject` and `pasteSelection` place their copies the same way; a paste keeps its requested offset when that spot is free.
+
+A spot is free when the copy keeps 1 mm plus both brims or rafts from every other object (at least the extruder clearance when the plate prints object by object), stays clear of the plate's prime tower and of the printer's excluded regions, and its brim or raft stays on the bed. An automatic brim is not counted, because its width is known only after slicing.
 
 - **Arguments**:
   ```json
@@ -235,6 +237,8 @@ Plates in the engine manage multiple print beds tiled in a 2D grid matching desk
 ### `listPlates`
 Returns all current plates with their index, display name, lock state, world origin, dimensions, instance assignments, per-plate configuration overrides, and filament maps.
 
+Assignment follows position, as on desktop: an instance belongs to the first plate whose build volume (the bed's bounding box, up to the printable height) it touches. An instance that touches none belongs to no plate, is not sliced, and appears in `listObjects` only.
+
 - **Arguments**:
   ```json
   {}
@@ -279,7 +283,7 @@ Adds a new plate to the project. If adding the plate changes the grid column cou
 ---
 
 ### `deletePlate`
-Deletes the specified plate. Cannot delete if only one plate remains. If `deleteObjects` is false (default), objects on the deleted plate move to the adjacent remaining plate. Subsequent plates and their instances shift to updated grid coordinates.
+Deletes the specified plate and its layer events. Cannot delete if only one plate remains. If `deleteObjects` is false (default), objects on the deleted plate move off every plate, to the first free grid slot, as on desktop. Subsequent plates, their instances, layer events and wipe tower positions move down to the updated grid coordinates.
 
 - **Arguments**:
   ```json
@@ -289,7 +293,7 @@ Deletes the specified plate. Cannot delete if only one plate remains. If `delete
   }
   ```
   - `plateIndex`: 0-based plate index.
-  - `deleteObjects`: `true` to delete objects assigned to the plate; `false` to move them to the adjacent plate.
+  - `deleteObjects`: `true` to delete objects assigned to the plate; `false` to park them off the plates.
 - **Result**: Array of remaining plates (same as `listPlates`).
 
 ---

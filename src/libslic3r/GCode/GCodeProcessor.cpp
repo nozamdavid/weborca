@@ -6887,23 +6887,65 @@ void GCodeProcessor::process_M205(const GCodeReader::GCodeLine& line)
     }
 }
 
+// The limits set on a SET_VELOCITY_LIMIT line, upper case. Each is "NAME = number" after whitespace
+// and before whitespace or the end, the number being [+]digits[.digits] or [+].digits with an optional
+// exponent. Scanned by hand: a std::regex here took about a tenth of a Klipper G-code export.
+static std::vector<std::pair<std::string, float>> parse_velocity_limits(const std::string& command)
+{
+    std::vector<std::pair<std::string, float>> parameters;
+    const size_t n = command.size();
+    const auto is_space = [&](size_t i) { return i < n && std::isspace(static_cast<unsigned char>(command[i])) != 0; };
+    const auto skip_spaces = [&](size_t i) { while (is_space(i)) ++i; return i; };
+    const auto skip_digits = [&](size_t i) { while (i < n && command[i] >= '0' && command[i] <= '9') ++i; return i; };
+
+    for (size_t i = 0; i < n; ++i) {
+        if (!is_space(i))
+            continue;
+        size_t end = i + 1;
+        while (end < n && (std::isalpha(static_cast<unsigned char>(command[end])) != 0 || command[end] == '_'))
+            ++end;
+        const std::string name = boost::to_upper_copy(command.substr(i + 1, end - i - 1));
+        if (name != "VELOCITY" && name != "ACCEL" && name != "ACCEL_TO_DECEL" && name != "SQUARE_CORNER_VELOCITY" &&
+            name != "MINIMUM_CRUISE_RATIO")
+            continue;
+        end = skip_spaces(end);
+        if (end >= n || command[end] != '=')
+            continue;
+
+        const size_t start = skip_spaces(end + 1);
+        const size_t first = start < n && command[start] == '+' ? start + 1 : start;
+        end = skip_digits(first);
+        bool has_digits = end > first;
+        if (end < n && command[end] == '.') {
+            const size_t fraction = skip_digits(end + 1);
+            has_digits = has_digits || fraction > end + 1;
+            end = fraction;
+        }
+        if (!has_digits)
+            continue;
+        if (end < n && (command[end] == 'e' || command[end] == 'E')) {
+            const size_t exponent = end + 1 < n && (command[end + 1] == '+' || command[end + 1] == '-') ? end + 2 : end + 1;
+            if (skip_digits(exponent) > exponent)
+                end = skip_digits(exponent);
+        }
+        if (end < n && !is_space(end))
+            continue;
+
+        try {
+            const float value = std::stof(command.substr(start, end - start));
+            if (std::isfinite(value))
+                parameters.emplace_back(name, value);
+        } catch (const std::exception&) {
+            // Out of float range.
+        }
+        i = end - 1;
+    }
+    return parameters;
+}
+
 void GCodeProcessor::process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& line)
 {
-    static const std::regex parameter_pattern(
-        R"(\s(VELOCITY|ACCEL|ACCEL_TO_DECEL|SQUARE_CORNER_VELOCITY|MINIMUM_CRUISE_RATIO)\s*=\s*([+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)(?=\s|;|$))",
-        std::regex::icase);
-    const std::string command = line.raw().substr(0, line.raw().find(';'));
-    std::vector<std::pair<std::string, float>> parameters;
-    for (std::sregex_iterator it(command.begin(), command.end(), parameter_pattern), end; it != end; ++it) {
-        float value;
-        try {
-            value = std::stof((*it)[2].str());
-        } catch (const std::exception&) {
-            continue;
-        }
-        if (std::isfinite(value))
-            parameters.emplace_back(boost::to_upper_copy((*it)[1].str()), value);
-    }
+    const auto parameters = parse_velocity_limits(line.raw().substr(0, line.raw().find(';')));
     // Klipper 0.13 converts ACCEL_TO_DECEL only when the line has no MINIMUM_CRUISE_RATIO, and later
     // releases ignore it, so a line carrying both (as Orca writes) is planned with the cruise ratio.
     const bool has_cruise_ratio = std::any_of(parameters.begin(), parameters.end(),

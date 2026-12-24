@@ -12,7 +12,10 @@ namespace libvgcode {
 
 static const char* Segments_Vertex_Shader_ES =
 "#version 300 es\n"
-"precision lowp usampler2D;\n"
+// ORCA: the data textures hold positions and indices. Samplers default to lowp (and usampler2D has
+// no default), which some GPUs honour by truncating what is read from them.
+"precision highp sampler2D;\n"
+"precision highp usampler2D;\n"
 "#define POINTY_CAPS\n"
 "#define FIX_TWISTING\n"
 "const vec3 UP = vec3(0, 0, 1);\n"
@@ -201,7 +204,8 @@ static const char* Segments_Vertex_Shader_ES =
 // ORCA: realistic view - shadow caster, one light facing ribbon per segment, not instanced as tiny instances are slow.
 static const char* Segments_Shadow_Caster_Vertex_Shader_ES =
 "#version 300 es\n"
-"precision lowp usampler2D;\n"
+"precision highp sampler2D;\n"
+"precision highp usampler2D;\n"
 "const vec3 UP = vec3(0, 0, 1);\n"
 "const int CORNERS[6] = int[](0, 1, 2, 0, 2, 3);\n"
 "uniform mat4 view_matrix;\n"
@@ -289,13 +293,13 @@ static const char* Segments_Fragment_Shader_ES =
 // passes in each mode is decided in GLCanvas3D::_render_gcode, not here.
 "uniform float exposure;\n"
 "uniform float saturation;\n"
-// ORCA: section view - cut faces are ray cast; data samplers stay lowp as in the vertex shader
+// ORCA: section view - cut faces are ray cast; data samplers are highp as in the vertex shader
 "uniform vec4 clipping_plane;\n"
 "uniform mat4 view_matrix;\n"
 "uniform mat4 projection_matrix;\n"
 "uniform vec3 camera_position;\n"
-"uniform lowp sampler2D position_tex;\n"
-"uniform lowp sampler2D height_width_angle_tex;\n"
+"uniform sampler2D position_tex;\n"
+"uniform sampler2D height_width_angle_tex;\n"
 "const vec3 UP = vec3(0, 0, 1);\n"
 "const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);\n"
 "in vec3 color;\n"
@@ -354,7 +358,7 @@ static const char* Segments_Fragment_Shader_ES =
 "  float fill = 0.18 * max(dot(n, vec3(0.6985074, 0.1397015, 0.6985074)), 0.0);\n"
 "  return color * (0.45 + fill + (0.48 * diffuse + specular) * shadow_shade(position, n));\n"
 "}\n"
-"vec4 fetch(lowp sampler2D sampler, int id) {\n"
+"vec4 fetch(sampler2D sampler, int id) {\n"
 "  ivec2 tex_size = textureSize(sampler, 0);\n"
 "  return texelFetch(sampler, (tex_size.y == 1) ? ivec2(id, 0) : ivec2(id % tex_size.x, id / tex_size.x), 0);\n"
 "}\n"
@@ -405,7 +409,8 @@ static const char* Segments_Fragment_Shader_ES =
 
 static const char* Options_Vertex_Shader_ES =
 "#version 300 es\n"
-"precision lowp usampler2D;\n"
+"precision highp sampler2D;\n"
+"precision highp usampler2D;\n"
 "const vec3  light_top_dir = vec3(-0.4574957, 0.4574957, 0.7624929);\n"
 "const float light_top_diffuse = 0.6 * 0.8;\n"
 "const float light_top_specular = 0.6 * 0.125;\n"

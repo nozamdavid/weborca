@@ -24,12 +24,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstddef>
+#include <cstring>
 #include <igl/Hit.h>
 #include <optional>
 #include <cassert>
 #include <functional>
 #include <numeric>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <algorithm>
 #include <limits>
@@ -982,6 +984,102 @@ void process_perimeter_polygon(const Polygon &orig_polygon, float z_coord, const
 
 }
 
+// Visibility raycast by earlier objects and exports. The rays take most of SeamPlacer::init(), and raycast_visibility()
+// depends only on what an Entry holds, as the samples come from the triangles with a fixed seed. The whole input is
+// compared: ModelVolume changes meshes in place, so a mesh pointer would not do.
+class VisibilityCache {
+public:
+  void start_export() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (Entry &entry : m_entries)
+      entry.used = false;
+  }
+
+  // Keeps what this export used.
+  void finish_export() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_entries.erase(std::remove_if(m_entries.begin(), m_entries.end(), [](const Entry &entry) { return !entry.used; }),
+                    m_entries.end());
+  }
+
+  void clear() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_entries.clear();
+  }
+
+  // Empty if there is none, or no memory for the copy.
+  std::vector<float> find(const indexed_triangle_set &triangles, size_t negative_volumes_start_index, SeamPosition seam_position) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (Entry &entry : m_entries)
+      if (entry.negative_volumes_start_index == negative_volumes_start_index
+          && entry.aligned_back == (seam_position == spAlignedBack)
+          && same_bits(entry.indices, triangles.indices) && same_bits(entry.vertices, triangles.vertices)) {
+        entry.used = true;
+        try {
+          return entry.visibility;
+        } catch (const std::bad_alloc &) {
+          break;
+        }
+      }
+    return {};
+  }
+
+  // The cache is optional: what does not fit, or finds no memory, is not kept.
+  void add(const indexed_triangle_set &triangles, size_t negative_volumes_start_index, SeamPosition seam_position,
+           const std::vector<float> &visibility) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    // Every entry counts: a later hit marks an old one used, and a canceled export skips finish_export(). Entries
+    // this export has not used make room, or a full cache of old ones would keep nothing when every object changed.
+    size_t bytes = entry_bytes(triangles.vertices, triangles.indices, visibility);
+    for (const Entry &kept : m_entries)
+      bytes += kept.bytes();
+    for (auto it = m_entries.begin(); bytes > max_bytes && it != m_entries.end();)
+      if (it->used)
+        ++it;
+      else {
+        bytes -= it->bytes();
+        it = m_entries.erase(it);
+      }
+    if (bytes > max_bytes)
+      return;
+    try {
+      m_entries.push_back({ triangles.vertices, triangles.indices, negative_volumes_start_index, seam_position == spAlignedBack, visibility });
+    } catch (const std::bad_alloc &) {
+    }
+  }
+
+private:
+  // All that is kept. About 40 objects: an entry takes 0.4 MB after decimation, 0.7 MB with as many negative volume
+  // triangles.
+  static constexpr size_t max_bytes = 16 * 1024 * 1024;
+
+  static size_t entry_bytes(const std::vector<stl_vertex> &vertices, const std::vector<stl_triangle_vertex_indices> &indices,
+                            const std::vector<float> &visibility) {
+    return vertices.size() * sizeof(vertices[0]) + indices.size() * sizeof(indices[0]) + visibility.size() * sizeof(visibility[0]);
+  }
+
+  struct Entry {
+    std::vector<stl_vertex> vertices;
+    std::vector<stl_triangle_vertex_indices> indices;
+    size_t negative_volumes_start_index;
+    bool aligned_back; // all that raycast_visibility() reads of the seam position
+    std::vector<float> visibility;
+    bool used = true;
+
+    size_t bytes() const { return entry_bytes(vertices, indices, visibility); }
+  };
+
+  // Bitwise, as the sign of a zero can change a ray's result.
+  template<typename T> static bool same_bits(const std::vector<T> &a, const std::vector<T> &b) {
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+  }
+
+  std::mutex m_mutex;
+  std::vector<Entry> m_entries;
+};
+
+static VisibilityCache visibility_cache;
+
 // Computes all global model info - transforms object, performs raycasting
 void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
                               std::function<void(void)> throw_if_canceled,
@@ -1058,16 +1156,20 @@ void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: Mesh sample raidus: " << result.mesh_samples_radius;
 
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: build AABB tree: start";
-  auto raycasting_tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(triangle_set.vertices,
-                                                                                     triangle_set.indices);
+  result.mesh_samples_visibility = visibility_cache.find(triangle_set, negative_volumes_start_index, seam_position);
+  if (result.mesh_samples_visibility.empty()) {
+    BOOST_LOG_TRIVIAL(debug)
+        << "SeamPlacer: build AABB tree: start";
+    auto raycasting_tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(triangle_set.vertices,
+                                                                                       triangle_set.indices);
 
-  throw_if_canceled();
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: build AABB tree: end";
-  result.mesh_samples_visibility = raycast_visibility(raycasting_tree, triangle_set, result.mesh_samples,
-                                                      negative_volumes_start_index, seam_position);
+    throw_if_canceled();
+    BOOST_LOG_TRIVIAL(debug)
+        << "SeamPlacer: build AABB tree: end";
+    result.mesh_samples_visibility = raycast_visibility(raycasting_tree, triangle_set, result.mesh_samples,
+                                                        negative_volumes_start_index, seam_position);
+    visibility_cache.add(triangle_set, negative_volumes_start_index, seam_position, result.mesh_samples_visibility);
+  }
   throw_if_canceled();
 #ifdef DEBUG_FILES
   result.debug_export(triangle_set);
@@ -2112,10 +2214,13 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
 
 }
 
+void SeamPlacer::clear_visibility_cache() { SeamPlacerImpl::visibility_cache.clear(); }
+
 void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_canceled_func) {
   using namespace SeamPlacerImpl;
   m_seam_per_object.clear();
   m_precise_seam_warning.clear();
+  visibility_cache.start_export();
 
   // Warning flags for Precise Seam processing — shared across all objects
   PreciseSeam::PreciseSeamWarnings precise_seam_warnings;
@@ -2211,6 +2316,7 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
     debug_export_points(m_seam_per_object[po].layers, po->bounding_box(), comparator);
 #endif
   }
+  visibility_cache.finish_export();
 
   // Prepare one combined Precise Seam warning; G-code export issues it. Keep it single: separate
   // warnings would each re-push all warnings and duplicate text in the notification.

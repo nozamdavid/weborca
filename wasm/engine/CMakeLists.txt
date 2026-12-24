@@ -54,6 +54,7 @@ if (EMSCRIPTEN)
         -sEXIT_RUNTIME=0
         # Extra wasm-opt -O3 passes until the module stops shrinking: +20 s and about 1.6 GB at link time.
         -sBINARYEN_EXTRA_PASSES=--converge
-        "-sPTHREAD_POOL_SIZE=Math.min(navigator.hardwareConcurrency,8)+2"
+        # Workers for the "auto" thread count of app/src/prefs/slicingThreads.ts. More start when needed.
+        "-sPTHREAD_POOL_SIZE=Math.min((navigator.hardwareConcurrency||4),(navigator.hardwareConcurrency||4)<12?8:12)+2"
     )
 endif ()

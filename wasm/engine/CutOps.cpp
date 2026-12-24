@@ -289,6 +289,11 @@ json cutObject(
 
         Slic3r::ModelObject* added_obj = model.add_object(*cut_obj);
         added_obj->invalidate_bounding_box();
+        // Desktop seats cut results. A flipped or placed-on-cut half can end below the bed,
+        // and slicing clips whatever is left down there.
+        // Only those here: a half that floats is seated after the job, and its reply still says where it was cut.
+        if (added_obj->min_z() < Slic3r::SINKING_Z_THRESHOLD)
+            OrcaEngine::dropToBed(*added_obj);
 
         double total_vol = 0.0;
         int total_open_edges = 0;

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,168 @@ void layer_height_limits(const DynamicPrintConfig& config, const RuleContext& co
 }
 
 } // namespace
+
+// Some legacy numeric deserializers accept incomplete input. Validate browser
+// edits before invoking them, without changing desktop profile compatibility.
+bool valid_numeric_option(const ConfigOption& option, const std::string& value)
+{
+    const int scalar_type = int(option.type()) & ~int(coVectorType);
+    const bool integer = scalar_type == coInt;
+    const bool percent = scalar_type == coPercent || scalar_type == coFloatOrPercent;
+    const bool boolean = scalar_type == coBool;
+    if (!integer && !percent && !boolean && scalar_type != coFloat)
+        return true;
+    if (value.empty() || value.back() == ',' ||
+        (!(int(option.type()) & int(coVectorType)) && value.find(',') != std::string::npos)) return false;
+    std::istringstream cells(value);
+    std::string cell;
+    while (std::getline(cells, cell, ',')) {
+        const auto first = cell.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return false;
+        cell = cell.substr(first, cell.find_last_not_of(" \t\r\n") - first + 1);
+        if (option.nullable() && cell == "nil") continue;
+        if (boolean) {
+            if (cell != "0" && cell != "1") return false;
+            continue;
+        }
+        if (percent && cell.back() == '%') cell.pop_back();
+        std::istringstream number(cell);
+        if (integer) {
+            int parsed = 0;
+            if (!(number >> parsed)) return false;
+        } else {
+            double parsed = 0.;
+            if (!(number >> parsed) || !std::isfinite(parsed)) return false;
+        }
+        number >> std::ws;
+        if (!number.eof()) return false;
+    }
+    return true;
+}
+
+// The number of values the printer takes for a setting with one per nozzle variant, 1 for others.
+static size_t variant_count(const std::string& key, const DynamicPrintConfig& config)
+{
+    const bool   print  = print_options_with_variant.count(key) > 0;
+    const size_t stride = printer_options_with_variant_2.count(key) ? 2 :
+        print || printer_options_with_variant_1.count(key) ? 1 : 0;
+    if (stride == 0)
+        return 1;
+    const auto* variants = config.opt<ConfigOptionStrings>(print ? "print_extruder_variant" : "printer_extruder_variant");
+    const auto* nozzles  = config.opt<ConfigOptionFloats>("nozzle_diameter");
+    return stride * std::max<size_t>({1, variants ? variants->values.size() : 0, nozzles ? nozzles->values.size() : 0});
+}
+
+bool fits_variants(const std::string& key, const std::string& value, const DynamicPrintConfig& config)
+{
+    if (!print_options_with_variant.count(key))
+        return true;
+    // Counted from the printer, not from the stored value: one value for all extruders may
+    // be stored, and two must still be accepted afterwards.
+    return static_cast<size_t>(std::count(value.begin(), value.end(), ',')) < variant_count(key, config);
+}
+
+void spread_variants(ConfigOption& option, const std::string& key, const DynamicPrintConfig& config)
+{
+    if (auto* vector = dynamic_cast<ConfigOptionVectorBase*>(&option); vector && vector->size() == 1)
+        vector->resize(variant_count(key, config));
+}
+
+static std::vector<std::string> cells(const DynamicPrintConfig& config, const std::string& key)
+{
+    const ConfigOption* option = config.option(key);
+    if (const auto* vector = dynamic_cast<const ConfigOptionVectorBase*>(option))
+        return vector->vserialize();
+    return option ? std::vector<std::string>{option->serialize()} : std::vector<std::string>{};
+}
+
+// Whether the setting that validate() reports as `key` keeps the print from being sliced.
+// `own` says that the presets or the opened project have this error on their own.
+static bool refused(const std::string& key, const DynamicPrintConfig& config, const DynamicPrintConfig& edited,
+                    const DynamicPrintConfig& presets, const DynamicPrintConfig& project, bool own)
+{
+    // With these the engine would crash or never finish, or would scale the print out of shape.
+    static const std::set<std::string> needed = {"layer_height", "initial_layer_print_height", "nozzle_diameter",
+        "filament_diameter", "filament_flow_ratio", "bridge_flow", "internal_bridge_flow",
+        "filament_shrink", "filament_shrinkage_compensation_z"};
+    if (needed.count(key) || key.find("_mixed") != std::string::npos)
+        return true;
+
+    const ConfigOptionDef& def = *print_config_def.get(key);
+    const auto wrong = [&def](const std::string& cell) {
+        return cell != "nil" && !def.is_value_valid(std::atof(cell.c_str()));
+    };
+    // Negative counts, widths and the like.
+    for (const std::string& cell : cells(config, key))
+        if (wrong(cell) && cell.front() == '-')
+            return true;
+
+    // A value set here that no field accepts.
+    const std::vector<std::string> set = cells(edited, key), preset = cells(presets, key), loaded = cells(project, key);
+    for (size_t i = 0; i < set.size(); ++i)
+        if (wrong(set[i]) && (i >= preset.size() || set[i] != preset[i]) && (i >= loaded.size() || set[i] != loaded[i]))
+            return true;
+
+    // A rule over several settings, such as firmware retraction with wiping, broken here.
+    return !own;
+}
+
+std::map<std::string, std::string> slicing_errors(DynamicPrintConfig& config, const DynamicPrintConfig& edited,
+                                                  const DynamicPrintConfig& presets, const DynamicPrintConfig& project)
+{
+    std::map<std::string, std::string> errors = config.validate(true);
+    // Without the spiral vase rules, which the desktop's settings enforce.
+    const std::map<std::string, std::string> others = config.validate(false);
+    // What the presets and the opened project have wrong on their own.
+    std::set<std::string> own;
+    for (DynamicPrintConfig values : {presets, project}) {
+        values.normalize_fdm();
+        for (const auto& [key, message] : values.validate(false))
+            own.insert(key);
+    }
+    for (auto it = errors.begin(); it != errors.end();)
+        if (others.count(it->first) && !refused(it->first, config, edited, presets, project, own.count(it->first) > 0))
+            it = errors.erase(it);
+        else
+            ++it;
+    return errors;
+}
+
+void add_missing_extruder_reset(DynamicPrintConfig& config)
+{
+    if (config.opt_bool("use_relative_e_distances") && config.opt_string("before_layer_change_gcode").empty() &&
+        config.opt_string("layer_change_gcode").empty())
+        config.set_key_value("before_layer_change_gcode", new ConfigOptionString("G92 E0"));
+}
+
+void set_filament_columns(DynamicPrintConfig& config, const DynamicPrintConfig& edited,
+                          const DynamicPrintConfig& presets, const DynamicPrintConfig& columns)
+{
+    const std::vector<int> slots = columns.option<ConfigOptionInts>("filament_self_index")->values;
+    for (const std::string& key : filament_options_with_variant) {
+        const auto* all    = dynamic_cast<const ConfigOptionVectorBase*>(columns.option(key));
+        const auto* wanted = dynamic_cast<const ConfigOptionVectorBase*>(edited.option(key));
+        const auto* preset = dynamic_cast<const ConfigOptionVectorBase*>(presets.option(key));
+        if (!all || !wanted || !preset || all->empty() || wanted->empty() || preset->empty())
+            continue;
+        const std::vector<std::string> column_text = all->vserialize(), preset_text = preset->vserialize();
+        std::unique_ptr<ConfigOption> result(all->clone());
+        auto* values = static_cast<ConfigOptionVectorBase*>(result.get());
+        values->resize(slots.size());
+        for (size_t column = 0; column < slots.size(); ++column) {
+            const size_t slot = size_t(slots[column] - 1);
+            // As get_at(), a shorter list stands for every slot with its first value.
+            const bool own = column < column_text.size() &&
+                             column_text[column] != preset_text[slot < preset_text.size() ? slot : 0];
+            if (own)
+                values->set_at(all, column, column);
+            else
+                values->set_at(wanted, column, slot < wanted->size() ? slot : 0);
+        }
+        config.set_key_value(key, result.release());
+    }
+    config.set_key_value("filament_self_index", new ConfigOptionInts(slots));
+}
 
 // ConfigManipulation.cpp:91
 void check_nozzle_recommended_temperature_range(const DynamicPrintConfig& config, const RuleContext& context, RuleResult& result)

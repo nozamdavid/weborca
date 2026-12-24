@@ -602,7 +602,8 @@ void adjust_layer_height_profile(
     size_t idx = 0;
     while (idx < layer_height_profile.size() && layer_height_profile[idx] < lo)
         idx += 2;
-    idx -= 2;
+    // With a raft the band may start at the first point, where stepping back would underflow.
+    idx = idx < 2 ? 0 : idx - 2;
 
     std::vector<double> profile_new;
     profile_new.reserve(layer_height_profile.size());

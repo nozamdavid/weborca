@@ -87,10 +87,11 @@ DistanceField::DistanceField(const coord_t& radius, const Polygons& current_outl
     for (const UnsupportedCell &cell : m_unsupported_points)
         m_unsupported_points_bbox.merge(cell.loc);
     std::stable_sort(m_unsupported_points.begin(), m_unsupported_points.end(), [&radius](const UnsupportedCell &a, const UnsupportedCell &b) {
-        constexpr coord_t prime_for_hash = 191;
+        // PointHash returns size_t, so its remainder would order points differently on 32-bit builds.
+        auto tie_break = [](const Point &p) { return uint64_t((89 * 31 + int64_t(p.x())) * 31 + p.y()) % 191; };
         return std::abs(b.dist_to_boundary - a.dist_to_boundary) > radius ?
                a.dist_to_boundary < b.dist_to_boundary :
-               (PointHash{}(a.loc) % prime_for_hash) < (PointHash{}(b.loc) % prime_for_hash);
+               tie_break(a.loc) < tie_break(b.loc);
         });
 
     m_unsupported_points_erased.resize(m_unsupported_points.size());

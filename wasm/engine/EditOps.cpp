@@ -1,5 +1,6 @@
 #include "EditOps.hpp"
 #include "Engine.hpp"
+#include "PlateOps.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Orient.hpp"
 #include "libslic3r/LayOnFace.hpp"
@@ -51,7 +52,7 @@ json autoOrient(Slic3r::Model& model, const json& args) {
                 instance->rotate(m.rotation_matrix);
                 instance->rotate(m.rotation_matrix_vertical);
                 instance->get_object()->invalidate_bounding_box();
-                instance->get_object()->ensure_on_bed();
+                OrcaEngine::dropInstance(*instance->get_object(), *instance);
                 
                 // Construct the combined 3x3 rotation matrix
                 Slic3r::Matrix3d mat = m.rotation_matrix_vertical * m.rotation_matrix;
@@ -177,8 +178,13 @@ json splitObject(Slic3r::Model& model, const json& args) {
     candidate.delete_object(candidate_obj);
     
     std::vector<size_t> new_ids;
-    for (auto* obj : new_objects) new_ids.push_back(obj->id().id);
-    
+    for (auto* obj : new_objects) {
+        new_ids.push_back(obj->id().id);
+        // Desktop seats split results.
+        if (obj->min_z() < Slic3r::SINKING_Z_THRESHOLD)
+            OrcaEngine::dropToBed(*obj);
+    }
+
     model = std::move(candidate);
     
     return json{{"success", true}, {"newObjectIds", new_ids}};
@@ -311,8 +317,8 @@ json simplifyVolume(Slic3r::Model& model, const json& args) {
     vol->invalidate_convex_hull_2d();
     vol->set_new_unique_id();
     vol->get_object()->invalidate_bounding_box();
-    vol->get_object()->ensure_on_bed();
-    
+    OrcaEngine::dropSunk(*vol->get_object());
+
     return json{
         {"success", true},
         {"triangleCountBefore", before_count},
@@ -382,7 +388,7 @@ json textureDisplace(Slic3r::Model& model, const json& args) {
     vol->invalidate_convex_hull_2d();
     vol->set_new_unique_id();
     obj->invalidate_bounding_box();
-    obj->ensure_on_bed();
+    OrcaEngine::dropSunk(*obj);
     return {{"success", true}, {"triangleCountAfter", vol->mesh().facets_count()}};
 }
 

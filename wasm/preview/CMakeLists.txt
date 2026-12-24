@@ -29,6 +29,13 @@ target_link_libraries(orca_preview PRIVATE
 set_target_properties(orca_preview PROPERTIES SUFFIX ".js")
 
 if (EMSCRIPTEN)
+    # The wasm32 build serves iOS and browsers without memory64. Safari reserves a shared memory's
+    # whole maximum, and the engine and two preview modules each hold one, so it stays at 2GB.
+    if (CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(ORCA_PREVIEW_MAXIMUM_MEMORY 8GB)
+    else ()
+        set(ORCA_PREVIEW_MAXIMUM_MEMORY 2GB)
+    endif ()
     target_link_options(orca_preview PRIVATE
         -sMAX_WEBGL_VERSION=2
         -sMIN_WEBGL_VERSION=2
@@ -38,9 +45,10 @@ if (EMSCRIPTEN)
         -sEXPORT_NAME=createOrcaPreview
         -sENVIRONMENT=web,worker
         -sALLOW_MEMORY_GROWTH=1
-        -sMAXIMUM_MEMORY=8GB
+        -sMAXIMUM_MEMORY=${ORCA_PREVIEW_MAXIMUM_MEMORY}
         -sMALLOC=dlmalloc
-        -sEXPORTED_RUNTIME_METHODS=FS
+        # PThread lets the app end the pool thread when it releases the module.
+        -sEXPORTED_RUNTIME_METHODS=FS,PThread
         -sSTACK_SIZE=8MB
         -sDEFAULT_PTHREAD_STACK_SIZE=8MB
         -sEXIT_RUNTIME=0
@@ -48,13 +56,15 @@ if (EMSCRIPTEN)
         -sPTHREAD_POOL_SIZE=1
     )
 
-    add_custom_command(TARGET orca_preview POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_SOURCE_DIR}/demo
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_FILE_DIR:orca_preview>/orca_preview.js
-            ${CMAKE_CURRENT_SOURCE_DIR}/demo/orca_preview.js
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_FILE_DIR:orca_preview>/orca_preview.wasm
-            ${CMAKE_CURRENT_SOURCE_DIR}/demo/orca_preview.wasm
-    )
+    if (CMAKE_SIZEOF_VOID_P EQUAL 8)
+        add_custom_command(TARGET orca_preview POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_SOURCE_DIR}/demo
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE_DIR:orca_preview>/orca_preview.js
+                ${CMAKE_CURRENT_SOURCE_DIR}/demo/orca_preview.js
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE_DIR:orca_preview>/orca_preview.wasm
+                ${CMAKE_CURRENT_SOURCE_DIR}/demo/orca_preview.wasm
+        )
+    endif ()
 endif ()

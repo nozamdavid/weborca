@@ -1,5 +1,6 @@
 #include "SvgOps.hpp"
 #include "Engine.hpp"
+#include "PlateOps.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Emboss.hpp"
 #include "libslic3r/EmbossShape.hpp"
@@ -201,6 +202,9 @@ json addSvg(Slic3r::Model& model, const json& args) {
         }
 
         target_obj->invalidate_bounding_box();
+        // Desktop's create_volume seats the object when a new part reaches below the bed.
+        if (mv_type == Slic3r::ModelVolumeType::MODEL_PART)
+            OrcaEngine::dropSunk(*target_obj);
         return json{
             {"objectId", target_obj->id().id},
             {"volumeId", new_vol->id().id},

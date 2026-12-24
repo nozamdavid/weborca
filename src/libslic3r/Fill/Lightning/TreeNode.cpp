@@ -363,7 +363,7 @@ void Node::convertToPolylines(Polylines &output, const coord_t line_overlap) con
     // Orca: the layers are filled in parallel, so they would consume a shared generator in a
     // different order every run, and a model would not slice the same way twice. Each tree seeds
     // its own from where it is rooted; one constant seed would start them all on the same pick.
-    std::mt19937_64 rng { uint64_t(PointHash{}(m_p)) };
+    std::mt19937_64 rng { uint64_t((89 * 31 + int64_t(m_p.x())) * 31 + m_p.y()) };
     convertToPolylines(0, result, rng);
     removeJunctionOverlap(result, line_overlap);
     append(output, std::move(result));

@@ -148,8 +148,24 @@ PrintObject::PrintObject(Print* print, ModelObject* model_object, const Transfor
     Vec3d 		   bbox_center = bbox.center();
 
 	// We may need to rotate the bbox / bbox_center from the original instance to the current instance.
-	double z_diff = Geometry::rotation_diff_z(model_object->instances.front()->get_rotation(), instances.front().model_instance->get_rotation());
-	if (std::abs(z_diff) > EPSILON) {
+    // The web engine scales, tilts and mirrors each instance on its own. rotation_diff_z() takes rotations
+    // that are apart by a turn around Z only; the box of the first instance does not fit another pair, so
+    // measure an instance this object prints.
+    const ModelInstance &first = *model_object->instances.front();
+    const ModelInstance &own   = *instances.front().model_instance;
+    const Eigen::AngleAxisd turn(Geometry::rotation_xyz_diff(first.get_rotation(), own.get_rotation()));
+    double z_diff = 0.;
+    // The same bounds as the assertion in rotation_diff_z(). No turn has an arbitrary axis.
+    bool   turned_only = std::abs(turn.angle()) <= 1e-8 || (std::abs(turn.axis().x()) < 1e-8 && std::abs(turn.axis().y()) < 1e-8);
+    if (turned_only) {
+        z_diff = Geometry::rotation_diff_z(first.get_rotation(), own.get_rotation());
+        turned_only = own.get_transformation().get_matrix_no_offset().isApprox(
+            Transform3d(Eigen::AngleAxisd(z_diff, Vec3d::UnitZ())) * first.get_transformation().get_matrix_no_offset());
+    }
+    if (!turned_only) {
+        bbox        = model_object->instance_bounding_box(own, true);
+        bbox_center = bbox.center();
+    } else if (std::abs(z_diff) > EPSILON) {
 		auto z_rot  = Eigen::AngleAxisd(z_diff, Vec3d::UnitZ());
 		bbox 		= bbox.transformed(Transform3d(z_rot));
 		bbox_center = (z_rot * bbox_center).eval();
@@ -159,7 +175,7 @@ PrintObject::PrintObject(Print* print, ModelObject* model_object, const Transfor
     m_center_offset = Point::new_scale(bbox_center.x(), bbox_center.y());
     // Size of the transformed mesh. This bounding may not be snug in XY plane, but it is snug in Z.
     m_size = (bbox.size() * (1. / SCALING_FACTOR)).cast<coord_t>();
-    m_max_z = scaled(model_object->instance_bounding_box(0).max(2));
+    m_max_z = scaled(model_object->instance_bounding_box(own).max(2));
 
     this->set_instances(std::move(instances));
 }
@@ -1261,14 +1277,12 @@ FillAdaptive::RegionOctrees PrintObject::prepare_adaptive_infill_data(
 
 FillLightning::GeneratorPtr PrintObject::prepare_lightning_infill_data()
 {
-    bool has_lightning_infill = false;
+    // The trees take their settings from the first region that prints them: another region may have no infill at all.
     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++region_id)
-        if (const PrintRegionConfig& config = this->printing_region(region_id).config(); config.sparse_infill_density > 0 && config.sparse_infill_pattern == ipLightning) {
-            has_lightning_infill = true;
-            break;
-        }
+        if (const PrintRegionConfig& config = this->printing_region(region_id).config(); config.sparse_infill_density > 0 && config.sparse_infill_pattern == ipLightning)
+            return FillLightning::build_generator(std::as_const(*this), config, [this]() -> void { this->throw_if_canceled(); });
 
-    return has_lightning_infill ? FillLightning::build_generator(std::as_const(*this), [this]() -> void { this->throw_if_canceled(); }) : FillLightning::GeneratorPtr();
+    return FillLightning::GeneratorPtr();
 }
 
 AdaptiveInfillFields PrintObject::prepare_adaptive_infill_fields() const
@@ -1449,6 +1463,17 @@ SupportLayer* PrintObject::add_support_layer(int id, int interface_id, coordf_t 
 SupportLayerPtrs::iterator PrintObject::insert_support_layer(SupportLayerPtrs::iterator pos, size_t id, size_t interface_id, coordf_t height, coordf_t print_z, coordf_t slice_z)
 {
     return m_support_layers.insert(pos, new SupportLayer(id, interface_id, this, height, print_z, slice_z));
+}
+
+void PrintObject::clear_wipe_tower_layers()
+{
+    if (m_shared_object) return; // the layers belong to the object they are shared from
+    m_support_layers.erase(std::remove_if(m_support_layers.begin(), m_support_layers.end(), [](SupportLayer *layer) {
+        if (layer->id() != size_t(-1))
+            return false;
+        delete layer;
+        return true;
+    }), m_support_layers.end());
 }
 
 // Called by Print::apply().
@@ -4595,7 +4620,9 @@ void PrintObject::update_slicing_parameters()
 {
     // Orca: updated function call for XYZ shrinkage compensation
     if (!m_slicing_params.valid) {
-          coordf_t object_height = this->model_object()->max_z();
+          // The height of an instance this object prints. The web engine moves, scales and tilts each instance on its
+          // own, and ModelObject::max_z() answers for the first one or for all of them, by what was read before.
+          coordf_t object_height = this->model_object()->instance_min_max_z(*m_instances.front().model_instance).second;
           BeltTransformPipeline::BeltFloorParams belt_floor;
           const auto &pcfg = this->print()->config();
           const Vec3d shrinkage_compensation = this->print()->shrinkage_compensation();

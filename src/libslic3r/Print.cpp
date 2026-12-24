@@ -245,6 +245,10 @@ void Print::clear()
 	m_objects.clear();
     m_print_regions.clear();
     m_model.clear_objects();
+    // A print kept for reuse would otherwise hold the last project's prime tower and tool order.
+    m_wipe_tower_data.clear();
+    m_tool_ordering = ToolOrdering();
+    m_sequential_dynamic_orderings.clear(); // keyed by the deleted objects
     m_statistics_by_extruder_count.clear();
     m_same_shrinkage_compensations = false;
     m_shrinkage_compensation = Vec3d::Ones();
@@ -1579,8 +1583,8 @@ static Polygon estimated_wipe_tower_footprint(const Print &print)
 
     double width, depth, brim;
     Vec2d  local_min;
-    if (wtd.bbx.size().x() > EPSILON && wtd.bbx.size().y() > EPSILON) {
-        // The tower has already been generated once, so use its real box (brim included) instead of
+    if (print.is_step_done(psWipeTower) && wtd.bbx.size().x() > EPSILON && wtd.bbx.size().y() > EPSILON) {
+        // The tower is generated for these settings, so use its real box (brim included) instead of
         // re-estimating. Same frame first_layer_wipe_tower_corners() works in.
         width     = wtd.bbx.size().x();
         depth     = wtd.bbx.size().y();
@@ -2573,7 +2577,8 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
         bool   have_height           = false;
 
         if (belt_printer) {
-            const double raw_z = print_object.model_object()->max_z();
+            // PrintObject's own height: ModelObject::max_z() measures the first instance.
+            const double raw_z = unscaled<double>(print_object.max_z());
             effective_max_z = raw_z;
             have_height     = raw_z > 0;
         } else {
@@ -3546,6 +3551,11 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         //    return false;
         if (model_obj1->layer_height_profile.get() != model_obj2->layer_height_profile.get())
             return false;
+        // Orca web: a clone keeps its height ranges when one of them is edited.
+        if (!std::equal(model_obj1->layer_config_ranges.begin(), model_obj1->layer_config_ranges.end(),
+                        model_obj2->layer_config_ranges.begin(), model_obj2->layer_config_ranges.end(),
+                        [](const auto &range1, const auto &range2) { return range1.first == range2.first && range1.second.get() == range2.second.get(); }))
+            return false;
         if (model_obj1->config.get() != model_obj2->config.get())
             return false;
         return true;
@@ -3778,6 +3788,12 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             }
         }
     }
+
+    // _make_wipe_tower() inserts empty support layers (id -1) into the first object. Editing only
+    // tower settings keeps that object's supports, so drop them before the tower is rebuilt.
+    if (!this->is_step_done(psWipeTower))
+        for (PrintObject *obj : need_slicing_objects)
+            obj->clear_wipe_tower_layers();
 
     for (PrintObject *obj : m_objects)
     {

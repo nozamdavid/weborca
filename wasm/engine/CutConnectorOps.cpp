@@ -561,6 +561,9 @@ static json cut_candidate(
 
         Slic3r::ModelObject* added_obj = model.add_object(*cut_obj);
         added_obj->invalidate_bounding_box();
+        // As for a plain cut: desktop seats the results.
+        if (added_obj->min_z() < Slic3r::SINKING_Z_THRESHOLD)
+            OrcaEngine::dropToBed(*added_obj);
 
         double total_vol = 0.0;
         int total_open_edges = 0;

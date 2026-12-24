@@ -23,6 +23,8 @@
 
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/BuildVolume.hpp"
+#include "libslic3r/Layer.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/ModelArrange.hpp"
@@ -36,16 +38,19 @@
 #include "libslic3r/Thread.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/GCode/SeamPlacer.hpp"
 #include "libslic3r/GCode/WipeTowerEstimate.hpp"
 #include "libslic3r/Format/STL.hpp"
 #include "libslic3r/Format/3mf.hpp"
 
+#include <tbb/global_control.h>
 #include <tbb/task_arena.h>
 
 #include <boost/log/core.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/log/expressions.hpp>
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/format.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -64,6 +69,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -74,45 +80,10 @@
 #include <vector>
 
 using json = nlohmann::json;
+using OrcaWeb::valid_numeric_option;
+using OrcaWeb::fits_variants;
 
 namespace {
-
-// Some legacy numeric deserializers accept incomplete input. Validate browser
-// edits before invoking them, without changing desktop profile compatibility.
-bool valid_numeric_option(const Slic3r::ConfigOption& option, const std::string& value) {
-    const int scalar_type = int(option.type()) & ~int(Slic3r::coVectorType);
-    const bool integer = scalar_type == Slic3r::coInt;
-    const bool percent = scalar_type == Slic3r::coPercent || scalar_type == Slic3r::coFloatOrPercent;
-    const bool boolean = scalar_type == Slic3r::coBool;
-    if (!integer && !percent && !boolean && scalar_type != Slic3r::coFloat)
-        return true;
-    if (value.empty() || value.back() == ',' ||
-        (!(int(option.type()) & int(Slic3r::coVectorType)) && value.find(',') != std::string::npos)) return false;
-    std::istringstream cells(value);
-    std::string cell;
-    while (std::getline(cells, cell, ',')) {
-        const auto first = cell.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos) return false;
-        cell = cell.substr(first, cell.find_last_not_of(" \t\r\n") - first + 1);
-        if (option.nullable() && cell == "nil") continue;
-        if (boolean) {
-            if (cell != "0" && cell != "1") return false;
-            continue;
-        }
-        if (percent && cell.back() == '%') cell.pop_back();
-        std::istringstream number(cell);
-        if (integer) {
-            int parsed = 0;
-            if (!(number >> parsed)) return false;
-        } else {
-            double parsed = 0.;
-            if (!(number >> parsed) || !std::isfinite(parsed)) return false;
-        }
-        number >> std::ws;
-        if (!number.eof()) return false;
-    }
-    return true;
-}
 
 // Legacy conversion runs explicitly once, before schema validation. The native
 // deserializer still handles shortcuts, but must not migrate values a second time
@@ -120,6 +91,71 @@ bool valid_numeric_option(const Slic3r::ConfigOption& option, const std::string&
 struct CanonicalConfig : Slic3r::DynamicPrintConfig {
     void handle_legacy(Slic3r::t_config_option_key&, std::string&) const override {}
 };
+
+// The comments CalibPressureAdvancePattern::generate_custom_gcodes writes around each block (calib.cpp).
+const std::string PATTERN_BEGIN = "; start pressure advance pattern for layer\n";
+const std::string PATTERN_END = "; end pressure advance pattern for layer\n";
+
+// A custom G-code without its whole PA pattern blocks, and those blocks. Half a block is the user's.
+std::pair<std::string, std::vector<std::string>> split_pattern_blocks(const std::string& gcode) {
+    std::string rest;
+    std::vector<std::string> blocks;
+    size_t done = 0;
+    for (size_t end; (end = gcode.find(PATTERN_END, done)) != std::string::npos;) {
+        const size_t stop = end + PATTERN_END.size();
+        size_t begin = gcode.rfind(PATTERN_BEGIN, end);
+        if (begin == std::string::npos || begin < done)
+            begin = stop;
+        else
+            blocks.push_back(gcode.substr(begin, stop - begin));
+        rest += gcode.substr(done, begin - done);
+        done = stop;
+    }
+    rest += gcode.substr(done);
+    return {rest, blocks};
+}
+
+// ModelObject::pa_pattern is [[print_z, G-code], ...]. Anything else in it is no block.
+std::vector<std::pair<double, std::string>> read_pattern_mark(const std::string& mark) {
+    std::vector<std::pair<double, std::string>> blocks;
+    for (const json& block : json::parse(mark, nullptr, false))
+        if (block.is_array() && block.size() == 2 && block[0].is_number() && block[1].is_string())
+            blocks.emplace_back(block[0].get<double>(), block[1].get<std::string>());
+    return blocks;
+}
+
+// Projects saved without the marks, by desktop or an earlier build, name the handles pa_pattern_*,
+// and hold one block per handle in each layer, in the order of the objects.
+void adopt_pattern_blocks(Slic3r::Model& model, const Slic3r::PlateDataPtrs& plates) {
+    if (std::any_of(model.objects.begin(), model.objects.end(), [](const auto* object) { return !object->pa_pattern.empty(); }))
+        return;
+    for (const auto& [plate, info] : model.plates_custom_gcodes) {
+        if (plate < 0 || static_cast<size_t>(plate) >= plates.size())
+            continue;
+        std::set<int> handles;
+        for (const auto& [object, instance] : plates[plate]->objects_and_instances)
+            if (model.objects[object]->name.rfind("pa_pattern_", 0) == 0)
+                handles.insert(object);
+        std::vector<json> marks(handles.size(), json::array());
+        bool matched = true;
+        for (const auto& item : info.gcodes) {
+            const auto blocks = split_pattern_blocks(item.extra).second;
+            if (blocks.empty())
+                continue;
+            matched = blocks.size() == handles.size();
+            if (!matched)
+                break;
+            for (size_t i = 0; i < blocks.size(); ++i)
+                marks[i].push_back({item.print_z, blocks[i]});
+        }
+        size_t i = 0;
+        for (int object : handles) {
+            if (matched && !marks[i].empty())
+                model.objects[object]->pa_pattern = marks[i].dump();
+            ++i;
+        }
+    }
+}
 
 Slic3r::DynamicPrintConfig normalize_options(const json& values, json& errors) {
     CanonicalConfig normalized;
@@ -324,6 +360,21 @@ json serialize_option_def(const Slic3r::ConfigOptionDef& def) {
 }
 
 
+// Desktop's do_move, do_rotate, do_scale and do_mirror (GLCanvas3D.cpp): after a transform the
+// instance drops to the bed. One the user sank stays down while its Z is left alone and it still
+// reaches below the bed.
+void settle_instance(Slic3r::ModelObject& object, Slic3r::ModelInstance& instance, bool was_sunk, double z_before) {
+    object.invalidate_bounding_box();
+    if (!object.auto_drop)
+        return;
+    const Slic3r::BoundingBoxf3 box = object.instance_bounding_box(instance);
+    if (!box.defined || (was_sunk && box.min.z() < Slic3r::SINKING_Z_THRESHOLD &&
+                         std::abs(instance.get_offset(Slic3r::Z) - z_before) < EPSILON))
+        return;
+    instance.set_offset(Slic3r::Z, instance.get_offset(Slic3r::Z) - box.min.z());
+    object.invalidate_bounding_box();
+}
+
 Slic3r::Vec3d parse_vec3d(const json& j) {
     if (j.is_array() && j.size() >= 3) {
         return Slic3r::Vec3d(j[0].get<double>(), j[1].get<double>(), j[2].get<double>());
@@ -332,6 +383,58 @@ Slic3r::Vec3d parse_vec3d(const json& j) {
     }
     throw Slic3r::RuntimeError("Expected 3D vector [x, y, z]");
 }
+
+// The rule of the app's Auto (wasm/app/src/prefs/slicingThreads.ts) and of PTHREAD_POOL_SIZE.
+int automatic_threads()
+{
+    const int cores = int(std::thread::hardware_concurrency());
+    const int hardware = cores > 0 ? cores : 4;
+    return hardware < 12 ? std::min(hardware, 8) : 12;
+}
+
+// Without a limit, parallel code outside an arena starts a worker for every core. TBB applies the
+// smallest of all live limits, so the process has one and replaces it to raise it.
+// A slice runs in an arena no larger than the limit: name_tbb_thread_pool_threads_set_locale()
+// waits for as many threads as its arena has.
+void allow_threads(int count)
+{
+    static std::mutex mutex; // engines of one module share the limit
+    static std::unique_ptr<tbb::global_control> limit;
+    static int allowed = 0;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (count <= allowed)
+        return;
+    // The new limit exists before the old one goes, so there is always one.
+    limit = std::make_unique<tbb::global_control>(tbb::global_control::max_allowed_parallelism, size_t(count));
+    allowed = count;
+}
+
+// Leaves printable what lies wholly on the plate and returns the names of the objects that cross its boundary.
+std::vector<std::string> keep_instances_on_plate(Slic3r::Model& model, const Slic3r::DynamicPrintConfig& config,
+                                                 int plate_index, size_t plate_count,
+                                                 const std::function<void()>& throw_on_cancel);
+
+// The printable flags of the model, put back when this goes out of scope.
+class PrintableFlags {
+public:
+    explicit PrintableFlags(Slic3r::Model& model) {
+        for (auto* object : model.objects) {
+            m_objects.emplace_back(object, object->printable);
+            for (auto* instance : object->instances)
+                m_instances.emplace_back(instance, instance->printable);
+        }
+    }
+    ~PrintableFlags() {
+        for (const auto& [object, printable] : m_objects)
+            object->printable = printable;
+        for (const auto& [instance, printable] : m_instances)
+            instance->printable = printable;
+    }
+
+private:
+    std::vector<std::pair<Slic3r::ModelObject*, bool>>   m_objects;
+    std::vector<std::pair<Slic3r::ModelInstance*, bool>> m_instances;
+};
 
 } // namespace
 
@@ -369,6 +472,7 @@ private:
     json op_evaluateRules(const json& args);
     json op_setOptions(const json& args);
     json op_normalizeOptions(const json& args);
+    void use_printer_columns(Slic3r::DynamicPrintConfig& options, const json& preset);
     json op_resolvePreset(const json& args);
     json op_setOption(const json& args);
     json op_getOption(const json& args);
@@ -400,6 +504,7 @@ private:
     json op_renameVolume(const json& args);
     json op_setObjectConfig(const json& args);
     json op_resetObjectConfig(const json& args);
+    json op_setLayerRanges(const json& args);
     json op_setVolumeExtruder(const json& args);
     json op_mergeObjects(const json& args);
     json op_setVolumeType(const json& args);
@@ -415,6 +520,8 @@ private:
     json op_setSeamPainting(const json& args);
     json op_clearSeamPainting(const json& args);
     json op_setupCalibration(const json& args);
+    json op_getCalibration(const json& args);
+    json op_setCalibration(const json& args);
     json op_cutObject(const json& args);
     json op_parsePreset(const json& args);
     json op_cutObjectWithConnectors(const json& args);
@@ -456,6 +563,7 @@ private:
     json op_clearLayerEvents(const json& args);
     Slic3r::DynamicPrintConfig layer_config() const;
     void reset_retained_print();
+    void place_copies(const std::vector<const Slic3r::ModelInstance*>& copies);
     std::string op_slice(int jobId, const json& args);
 
     // Job queue
@@ -491,10 +599,29 @@ private:
     std::string m_selected_process;
     std::vector<std::string> m_selected_filaments;
     Slic3r::DynamicPrintConfig m_options_override;
+    // The settings as the user's project file had them; the web replays them into the override.
+    Slic3r::DynamicPrintConfig m_project_values;
+    std::set<std::string> m_saved_paths;
     Slic3r::Model m_model;
     Slic3r::Model m_clipboard;
     Slic3r::PlateDataPtrs m_plate_data;
     Slic3r::Calib_Params m_calib_params;
+    // The calibration belongs to the objects setupCalibration made and to their copies
+    // (ModelObject::calib_session), and goes when the last of them does.
+    unsigned m_calib_session = 1;
+
+    bool is_calibration_object(const Slic3r::ModelObject& object) const { return object.calib_session == m_calib_session; }
+    bool has_calibration_objects() const {
+        return std::any_of(m_model.objects.begin(), m_model.objects.end(), [this](const Slic3r::ModelObject* object) {
+            return is_calibration_object(*object) && !object->instances.empty();
+        });
+    }
+    void forget_calibration();
+    void drop_orphaned_calibration();
+    void follow_calibration(const std::map<size_t, std::pair<unsigned, std::string>>& marks_before);
+    // A PA pattern prints through layer events: each plate has the blocks of the handles printing on
+    // it. Returns whether a block that no handle owns was removed.
+    bool place_pattern_blocks();
 
     struct RetainedSlot {
         Slic3r::Print print;
@@ -504,7 +631,9 @@ private:
         std::string export_path;
         std::uintmax_t export_size_bytes{0};
         double export_time_s{0.0};
+        size_t export_layers{0};
         json    export_warnings = json::array();
+        bool toolpath_outside{false};
         bool occupied{false};
         bool matches(int plate, const Slic3r::Vec3d& origin, bool bbl) const
         {
@@ -524,7 +653,9 @@ private:
             export_path.clear();
             export_size_bytes = 0;
             export_time_s = 0.0;
+            export_layers = 0;
             export_warnings = json::array();
+            toolpath_outside = false;
         }
     };
     RetainedSlot m_slots[2];
@@ -534,6 +665,7 @@ private:
 };
 
 Engine::Impl::Impl() {
+    allow_threads(automatic_threads());
     m_engine_thread = std::thread(&Impl::worker_thread_loop, this);
 }
 
@@ -627,9 +759,22 @@ std::string Engine::Impl::execute_job(int jobId, const std::string& op, const st
         if (!argsJson.empty()) {
             args = json::parse(argsJson);
         }
+        drop_orphaned_calibration();
         if (op == "slice") {
             return op_slice(jobId, args);
         }
+
+        // Cut, split and merge replace objects with new ones. A calibration goes along.
+        std::map<size_t, std::pair<unsigned, std::string>> marks_before;
+        if (op == "cutObject" || op == "cutObjectWithConnectors" || op == "splitObject" || op == "mergeObjects")
+            for (const auto* object : m_model.objects)
+                marks_before.emplace(object->id().id, std::make_pair(object->calib_session, object->pa_pattern));
+        const bool had_objects = !m_model.objects.empty();
+        // Jobs that only read cannot move anything, and an opened project is seated by its own rule.
+        static const std::set<std::string> unseating{"init", "openProject", "saveProject", "exportModel", "evaluateRules",
+            "parsePreset", "resolvePreset", "normalizeOptions", "measureFeatures", "checkMeshHealth"};
+        const bool seats = op.rfind("get", 0) != 0 && op.rfind("list", 0) != 0 && !unseating.count(op);
+        const auto heights = seats ? OrcaEngine::instanceHeights(m_model) : OrcaEngine::InstanceHeights{};
 
         json result_data;
         if (op == "init") {
@@ -728,6 +873,8 @@ std::string Engine::Impl::execute_job(int jobId, const std::string& op, const st
             result_data = op_setObjectConfig(args);
         } else if (op == "resetObjectConfig") {
             result_data = op_resetObjectConfig(args);
+        } else if (op == "setLayerRanges") {
+            result_data = op_setLayerRanges(args);
         } else if (op == "setVolumeExtruder") {
             result_data = op_setVolumeExtruder(args);
         } else if (op == "mergeObjects") {
@@ -764,6 +911,10 @@ std::string Engine::Impl::execute_job(int jobId, const std::string& op, const st
             result_data = op_parsePreset(args);
         } else if (op == "setupCalibration") {
             result_data = op_setupCalibration(args);
+        } else if (op == "getCalibration") {
+            result_data = op_getCalibration(args);
+        } else if (op == "setCalibration") {
+            result_data = op_setCalibration(args);
         } else if (op == "cutObject") {
             result_data = op_cutObject(args);
         } else if (op == "cutObjectWithConnectors") {
@@ -835,6 +986,19 @@ std::string Engine::Impl::execute_job(int jobId, const std::string& op, const st
         } else {
             throw Slic3r::RuntimeError("Unknown operation: " + op);
         }
+        // Desktop's delete all (Plater.cpp) drops the layer events with the objects.
+        if (had_objects && m_model.objects.empty() && (op == "deleteObject" || op == "deleteInstances" || op == "deletePlate")) {
+            m_model.plates_custom_gcodes.clear();
+            m_model.calib_pa_pattern.reset();
+        }
+        // Here rather than at slice time, so plate membership never sees an object under the bed.
+        if (seats)
+            OrcaEngine::seatEdited(m_model, heights);
+        if (!marks_before.empty())
+            follow_calibration(marks_before);
+        // Last, when the handles are where they stay. Opening did this already, with its warning.
+        if (seats)
+            place_pattern_blocks();
         return json{{"ok", true}, {"result", result_data}}.dump();
     } catch (const std::exception& e) {
         return json{{"ok", false}, {"error", e.what()}}.dump();
@@ -862,10 +1026,49 @@ json Engine::Impl::op_init(const json& args) {
     return json::object();
 }
 
+namespace {
+
+// Loading a brand builds the bundle anew. What the open project put into the old one moves over:
+// the presets it brought, the selection with its unsaved values, the filament slots and the
+// settings. False when the new bundle lacks one of the selected presets.
+bool keep_project(const Slic3r::PresetBundle& from, Slic3r::PresetBundle& to) {
+    const auto keep = [](const Slic3r::PresetCollection& from, Slic3r::PresetCollection& to) {
+        for (const auto& preset : from)
+            if (preset.is_external || preset.is_project_embedded)
+                to.load_preset(preset.file, preset.name, Slic3r::DynamicPrintConfig(preset.config), false) = preset;
+        const std::string selected = from.get_selected_preset_name();
+        if (!to.find_preset(selected))
+            return false;
+        to.select_preset_by_name(selected, true);
+        // What the bundle says about the preset stays the new one's: its vendor, and the printers for
+        // which a brand's preset replaces this one.
+        const Slic3r::VendorProfile* vendor = to.get_edited_preset().vendor;
+        const std::set<std::string> excluded_from = to.get_edited_preset().m_excluded_from;
+        to.get_edited_preset() = from.get_edited_preset();
+        to.get_edited_preset().vendor = vendor;
+        to.get_edited_preset().m_excluded_from = excluded_from;
+        return true;
+    };
+    // All three run, so that the project's presets move over whatever is selected.
+    const bool prints = keep(from.prints, to.prints);
+    const bool filaments = keep(from.filaments, to.filaments);
+    const bool printers = keep(from.printers, to.printers);
+    if (!prints || !filaments || !printers ||
+        std::any_of(from.filament_presets.begin(), from.filament_presets.end(),
+                    [&to](const std::string& name) { return !to.filaments.find_preset(name); }))
+        return false;
+    to.filament_presets = from.filament_presets;
+    to.project_config = from.project_config;
+    return true;
+}
+
+} // namespace
+
 json Engine::Impl::op_loadVendors(const json& args) {
     std::string prev_printer = m_selected_printer;
     std::string prev_process = m_selected_process;
     std::vector<std::string> prev_filaments = m_selected_filaments;
+    const std::unique_ptr<Slic3r::PresetBundle> previous = std::move(m_bundle);
 
     m_bundle = std::make_unique<Slic3r::PresetBundle>();
     Slic3r::AppConfig app_config;
@@ -880,56 +1083,53 @@ json Engine::Impl::op_loadVendors(const json& args) {
     for (auto& p : m_bundle->prints) p.is_visible = true;
     for (auto& p : m_bundle->filaments) p.is_visible = true;
 
-    if (!prev_printer.empty() && m_bundle->printers.find_preset(prev_printer) != nullptr) {
-        m_bundle->printers.select_preset_by_name(prev_printer, true);
-        m_selected_printer = prev_printer;
+    if (previous && !prev_printer.empty() && keep_project(*previous, *m_bundle)) {
+        m_bundle->update_compatible(Slic3r::PresetSelectCompatibleType::Never);
     } else {
-        m_selected_printer.clear();
-    }
-
-    if (!prev_process.empty() && m_bundle->prints.find_preset(prev_process) != nullptr) {
-        m_bundle->prints.select_preset_by_name(prev_process, true);
-        m_selected_process = prev_process;
-    } else {
-        m_selected_process.clear();
-    }
-
-    bool all_filaments_exist = !prev_filaments.empty();
-    for (const auto& f : prev_filaments) {
-        if (m_bundle->filaments.find_preset(f) == nullptr) {
-            all_filaments_exist = false;
-            break;
+        if (!prev_printer.empty() && m_bundle->printers.find_preset(prev_printer) != nullptr) {
+            m_bundle->printers.select_preset_by_name(prev_printer, true);
+            m_selected_printer = prev_printer;
+        } else {
+            m_selected_printer.clear();
         }
-    }
-    if (all_filaments_exist) {
-        m_bundle->set_num_filaments(static_cast<unsigned int>(prev_filaments.size()));
-        m_bundle->filament_presets = prev_filaments;
-        m_bundle->filaments.select_preset_by_name(prev_filaments[0], true);
-        for (size_t i = 0; i < prev_filaments.size(); ++i) {
-            if (const auto* p = m_bundle->filaments.find_preset(prev_filaments[i], false)) {
-                if (p->config.has("filament_colour") && !p->config.opt_string("filament_colour").empty()) {
-                    m_bundle->project_config.option<Slic3r::ConfigOptionStrings>("filament_colour")->values[i] = p->config.opt_string("filament_colour");
-                    m_bundle->project_config.option<Slic3r::ConfigOptionStrings>("filament_multi_colour")->values[i] = p->config.opt_string("filament_colour");
+
+        if (!prev_process.empty() && m_bundle->prints.find_preset(prev_process) != nullptr) {
+            m_bundle->prints.select_preset_by_name(prev_process, true);
+            m_selected_process = prev_process;
+        } else {
+            m_selected_process.clear();
+        }
+
+        bool all_filaments_exist = !prev_filaments.empty();
+        for (const auto& f : prev_filaments) {
+            if (m_bundle->filaments.find_preset(f) == nullptr) {
+                all_filaments_exist = false;
+                break;
+            }
+        }
+        if (all_filaments_exist) {
+            m_bundle->set_num_filaments(static_cast<unsigned int>(prev_filaments.size()));
+            m_bundle->filament_presets = prev_filaments;
+            m_bundle->filaments.select_preset_by_name(prev_filaments[0], true);
+            for (size_t i = 0; i < prev_filaments.size(); ++i) {
+                if (const auto* p = m_bundle->filaments.find_preset(prev_filaments[i], false)) {
+                    if (p->config.has("filament_colour") && !p->config.opt_string("filament_colour").empty()) {
+                        m_bundle->project_config.option<Slic3r::ConfigOptionStrings>("filament_colour")->values[i] = p->config.opt_string("filament_colour");
+                        m_bundle->project_config.option<Slic3r::ConfigOptionStrings>("filament_multi_colour")->values[i] = p->config.opt_string("filament_colour");
+                    }
                 }
             }
+            m_selected_filaments = prev_filaments;
+        } else {
+            m_selected_filaments.clear();
         }
-        m_selected_filaments = prev_filaments;
-    } else {
-        m_selected_filaments.clear();
-    }
 
-    if (!m_selected_printer.empty()) {
-        if (m_bundle->printers.get_edited_preset().printer_technology() == Slic3r::ptFFF) {
-            if (m_bundle->printers.get_edited_preset().config.has("default_bed_type") &&
-                !m_bundle->printers.get_edited_preset().config.opt_string("default_bed_type").empty()) {
-                Slic3r::BedType bed_type = m_bundle->printers.get_edited_preset().get_default_bed_type(m_bundle.get());
-                m_bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(bed_type));
-            } else {
-                m_bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(Slic3r::btPC));
-            }
+        if (!m_selected_printer.empty()) {
+            if (m_bundle->printers.get_edited_preset().printer_technology() == Slic3r::ptFFF)
+                m_bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(OrcaEngine::starting_bed_type(*m_bundle)));
+            m_bundle->update_multi_material_filament_presets();
+            m_bundle->update_compatible(Slic3r::PresetSelectCompatibleType::Never);
         }
-        m_bundle->update_multi_material_filament_presets();
-        m_bundle->update_compatible(Slic3r::PresetSelectCompatibleType::Never);
     }
 
     json vendors_arr = json::array();
@@ -982,6 +1182,7 @@ json Engine::Impl::op_listPresets(const json& args) {
         list.push_back({
             {"name", p.name},
             {"vendor", vname},
+            {"bundle", vp.vendor ? vp.vendor->id : ""},
             {"isSystem", p.is_system},
             {"isCompatible", p.is_compatible},
             {"inherits", p.inherits()}
@@ -1011,6 +1212,12 @@ json Engine::Impl::op_getCompatiblePresets(const json& args) {
     if (m_bundle->printers.find_preset(printer) == nullptr)
         throw Slic3r::RuntimeError("Unknown printer preset: " + printer);
 
+    const std::string process = args.value("process", "");
+    const std::string process_name = args.value("processName", process);
+
+    if (!process.empty() && m_bundle->prints.find_preset(process) == nullptr)
+        throw Slic3r::RuntimeError("Unknown process preset: " + process);
+
     // Make an isolated copy of m_bundle so current selection and compatibility state remain unchanged.
     Slic3r::PresetBundle temp_bundle(*m_bundle);
     if (!temp_bundle.printers.select_preset_by_name(printer, true))
@@ -1028,7 +1235,26 @@ json Engine::Impl::op_getCompatiblePresets(const json& args) {
         apply_json_values_to_config(active_printer.config, args["printerOverrides"]);
     }
 
-    temp_bundle.update_compatible(Slic3r::PresetSelectCompatibleType::Always);
+    if (!process.empty()) {
+        if (!temp_bundle.prints.select_preset_by_name(process, true))
+            throw Slic3r::RuntimeError("Failed to select process: " + process);
+
+        Slic3r::Preset& active_process = temp_bundle.prints.get_edited_preset();
+        if (process_name != process) {
+            active_process.name = process_name;
+            active_process.inherits() = process;
+            active_process.is_system = false;
+            active_process.is_default = false;
+        }
+
+        if (args.contains("processOverrides") && args["processOverrides"].is_object()) {
+            apply_json_values_to_config(active_process.config, args["processOverrides"]);
+        }
+    }
+
+    // A given process stays selected; without one the engine picks a process that fits the printer.
+    temp_bundle.update_compatible(process.empty() ? Slic3r::PresetSelectCompatibleType::Always
+                                                  : Slic3r::PresetSelectCompatibleType::Never);
 
     json comp_processes = json::array();
     for (const auto& p : temp_bundle.prints) {
@@ -1076,6 +1302,11 @@ json Engine::Impl::op_getCompatiblePresets(const json& args) {
             if (up.contains("values") && up["values"].is_object()) {
                 const auto& vals = up["values"];
                 if (vals.contains("compatible_printers") || vals.contains("compatible_printers_condition")) {
+                    has_custom_compat = true;
+                }
+                // A preset whose parent is missing is left out below, whatever processes it names.
+                if ((parent || uinherits.empty()) &&
+                    (vals.contains("compatible_prints") || vals.contains("compatible_prints_condition"))) {
                     has_custom_compat = true;
                 }
             }
@@ -1149,15 +1380,8 @@ json Engine::Impl::op_selectPresets(const json& args) {
     m_bundle->printers.select_preset_by_name(printer_name, true);
     m_selected_printer = m_bundle->printers.get_edited_preset().name;
 
-    if (m_bundle->printers.get_edited_preset().printer_technology() == Slic3r::ptFFF) {
-        if (m_bundle->printers.get_edited_preset().config.has("default_bed_type") &&
-            !m_bundle->printers.get_edited_preset().config.opt_string("default_bed_type").empty()) {
-            Slic3r::BedType bed_type = m_bundle->printers.get_edited_preset().get_default_bed_type(m_bundle.get());
-            m_bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(bed_type));
-        } else {
-            m_bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(Slic3r::btPC));
-        }
-    }
+    if (m_bundle->printers.get_edited_preset().printer_technology() == Slic3r::ptFFF)
+        m_bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(OrcaEngine::starting_bed_type(*m_bundle)));
 
     m_bundle->prints.select_preset_by_name(process_name, true);
     m_selected_process = m_bundle->prints.get_edited_preset().name;
@@ -1212,7 +1436,12 @@ json Engine::Impl::op_removeFilamentSlot(const json& args) {
     for (auto* object : candidate.objects) {
         remap_slot_selectors(object->config, slot);
         for (auto* volume : object->volumes) remap_slot_selectors(volume->config, slot);
-        for (auto& range : object->layer_config_ranges) remap_slot_selectors(range.second, slot);
+        for (auto& range : object->layer_config_ranges) {
+            remap_slot_selectors(range.second, slot);
+            // remap_model_filament_slots() leaves the ranges out.
+            if (range.second.has("extruder"))
+                range.second.set("extruder", remap_slot_selector(range.second.extruder(), slot));
+        }
     }
     std::vector<std::unique_ptr<Slic3r::PlateData>> plates;
     Slic3r::PlateDataPtrs next_plates;
@@ -1286,39 +1515,16 @@ json Engine::Impl::op_getWipeTowerPreview(const json& args) {
     config.apply(m_options_override);
     const size_t plate = static_cast<size_t>(std::max(0, args.value("plateIndex", 0)));
     if (plate < m_plate_data.size()) config.apply(m_plate_data[plate]->config);
-    const auto* diameters = config.opt<Slic3r::ConfigOptionFloats>("filament_diameter");
-    if (!config.opt_bool("enable_prime_tower") || !diameters || diameters->values.size() < 2) return {{"enabled", false}};
-    // Configured filament slots alone do not require a tower. Only printable
-    // geometry on this plate (including material painting) contributes tools.
+    if (!config.opt_bool("enable_prime_tower")) return {{"enabled", false}};
     OrcaEngine::listPlates(m_model, m_plate_data, config);
     if (plate >= m_plate_data.size()) return {{"enabled", false}};
-    std::set<int> object_indices;
-    for (const auto& pair : m_plate_data[plate]->objects_and_instances) {
-        const auto* object = m_model.objects[pair.first];
-        if (object->printable && object->instances[pair.second]->printable)
-            object_indices.insert(pair.first);
-    }
-    std::set<unsigned int> used_filaments;
-    double height = 20.0;
-    for (int index : object_indices) {
-        const auto* object = m_model.objects[index];
-        height = std::max(height, object->bounding_box_exact().size().z());
-        for (const auto* volume : object->volumes) {
-            for (int extruder : volume->get_extruders()) {
-                const unsigned int filament = static_cast<unsigned int>(std::max(1, extruder) - 1);
-                if (filament < diameters->values.size()) used_filaments.insert(filament);
-            }
-        }
-    }
-    if (used_filaments.size() < 2) return {{"enabled", false}};
-    const std::vector<unsigned int> filaments(used_filaments.begin(), used_filaments.end());
-    const auto footprint = Slic3r::estimate_wipe_tower_footprint(config, Slic3r::resolve_wipe_tower_type(config), filaments, config.opt_float("layer_height"), height);
-    const auto coordinate = [&](const char* key, double fallback) {
-        const auto* values = config.opt<Slic3r::ConfigOptionFloats>(key);
-        return values && !values->values.empty() ? values->values[std::min(plate, values->values.size() - 1)] : fallback;
-    };
-    return {{"enabled", true}, {"width", footprint.width}, {"depth", footprint.depth}, {"height", footprint.height},
-            {"brim", footprint.brim_width}, {"x", coordinate("wipe_tower_x", 165.0)}, {"y", coordinate("wipe_tower_y", 250.0)},
+    const PrintableFlags restore_printable(m_model);
+    keep_instances_on_plate(m_model, config, int(plate), m_plate_data.size(), [] {}); // as the slice does
+    const auto footprint = OrcaEngine::plateTowerFootprint(config, m_model, m_plate_data, plate);
+    if (!footprint) return {{"enabled", false}};
+    const Slic3r::Vec2d position = OrcaEngine::wipeTowerPosition(config, m_model, m_plate_data, plate, footprint);
+    return {{"enabled", true}, {"width", footprint->width}, {"depth", footprint->depth}, {"height", footprint->height},
+            {"brim", footprint->brim_width}, {"x", position.x()}, {"y", position.y()},
             {"rotation", config.opt_float("wipe_tower_rotation_angle")}};
 }
 
@@ -1326,10 +1532,7 @@ json Engine::Impl::op_getConfig(const json& args) {
     if (!m_bundle) throw Slic3r::RuntimeError("Preset bundle not initialized; call loadVendors first");
     Slic3r::DynamicPrintConfig config = m_bundle->full_config();
     config.apply(m_options_override);
-
-    if (config.opt_string("before_layer_change_gcode").empty() && config.opt_string("layer_change_gcode").empty()) {
-        config.set_key_value("before_layer_change_gcode", new Slic3r::ConfigOptionString("G92 E0"));
-    }
+    OrcaWeb::add_missing_extruder_reset(config);
 
     json res = json::object();
     const auto& filament_keys = Slic3r::Preset::filament_options();
@@ -1471,10 +1674,7 @@ json Engine::Impl::op_evaluateRules(const json& args) {
 
     Slic3r::DynamicPrintConfig config = m_bundle->full_config();
     config.apply(m_options_override);
-
-    if (config.opt_string("before_layer_change_gcode").empty() && config.opt_string("layer_change_gcode").empty()) {
-        config.set_key_value("before_layer_change_gcode", new Slic3r::ConfigOptionString("G92 E0"));
-    }
+    OrcaWeb::add_missing_extruder_reset(config);
 
     OrcaWeb::RuleContext context;
     context.is_bbl_printer = m_bundle->is_bbl_vendor();
@@ -1624,6 +1824,15 @@ json Engine::Impl::op_evaluateRules(const json& args) {
 json Engine::Impl::op_setOptions(const json& args) {
     json errors = json::array();
     const auto normalized = normalize_options(args.value("options", json::object()), errors);
+    if (m_bundle) {
+        // Against the state the batch leads to: it may change the nozzle count and the speeds at once.
+        Slic3r::DynamicPrintConfig config = m_bundle->full_config();
+        config.apply(m_options_override);
+        config.apply(normalized);
+        for (const auto& key : normalized.keys())
+            if (!fits_variants(key, normalized.opt_serialize(key), config))
+                errors.push_back({{"key", key}, {"error", "Invalid numeric option value"}, {"code", "invalid_value"}, {"fatal", true}});
+    }
     if (!has_fatal_errors(errors)) {
         auto staged = m_options_override;
         staged.apply(normalized);
@@ -1632,9 +1841,50 @@ json Engine::Impl::op_setOptions(const json& args) {
     return json{{"errors", errors}};
 }
 
+// Desktop saves one value per nozzle variant of the system preset (X1C 2, H2D 7). Keep the ones the
+// selected printer uses, as mergeFilamentPresets does for filaments. A value that does not have the
+// preset's columns, or already has the setup's length, stays as it is.
+void Engine::Impl::use_printer_columns(Slic3r::DynamicPrintConfig& options, const json& preset) {
+    if (!m_bundle) throw Slic3r::RuntimeError("Preset bundle not initialized");
+    const std::string kind = preset.at("kind").get<std::string>();
+    if (kind != "process" && kind != "printer") throw Slic3r::RuntimeError("Unknown preset kind: " + kind);
+    const bool process = kind == "process";
+    Slic3r::PresetCollection& collection = process ? m_bundle->prints : static_cast<Slic3r::PresetCollection&>(m_bundle->printers);
+    const std::string name = preset.at("name").get<std::string>();
+    const auto* system = collection.find_preset(name, false);
+    if (!system) throw Slic3r::RuntimeError("Unknown preset: " + name);
+    const auto* variants = system->config.option<Slic3r::ConfigOptionStrings>(process ? "print_extruder_variant" : "printer_extruder_variant");
+    const size_t columns = variants ? variants->values.size() : 1;
+
+    auto printer = m_bundle->printers.get_edited_preset();
+    auto prints = m_bundle->prints.get_edited_preset();
+    auto& target = process ? prints : printer;
+    target = *system;
+    const auto setup = m_bundle->full_config();
+    std::vector<std::string> reduced;
+    for (const auto& key : options.keys()) {
+        const size_t stride = process ? Slic3r::print_options_with_variant.count(key) :
+            Slic3r::printer_options_with_variant_1.count(key) ? 1 : 2 * Slic3r::printer_options_with_variant_2.count(key);
+        const auto* values = dynamic_cast<const Slic3r::ConfigOptionVectorBase*>(options.option(key));
+        const auto* current = dynamic_cast<const Slic3r::ConfigOptionVectorBase*>(setup.option(key));
+        if (stride == 0 || !values || values->size() != columns * stride || (current && values->size() == current->size()))
+            continue;
+        target.config.set_key_value(key, values->clone());
+        reduced.push_back(key);
+    }
+    if (reduced.empty()) return;
+    std::vector<Slic3r::Preset> filaments{m_bundle->filaments.get_edited_preset()};
+    const auto config = Slic3r::PresetBundle::construct_full_config(
+        printer, prints, m_bundle->project_config, filaments, true, std::nullopt);
+    for (const auto& key : reduced)
+        options.set_key_value(key, config.option(key)->clone());
+}
+
 json Engine::Impl::op_normalizeOptions(const json& args) {
     json errors = json::array();
-    const auto normalized = normalize_options(args.at("options"), errors);
+    auto normalized = normalize_options(args.at("options"), errors);
+    if (args.contains("preset") && !has_fatal_errors(errors))
+        use_printer_columns(normalized, args["preset"]);
     json options = json::object();
     if (!has_fatal_errors(errors))
         for (const auto& key : normalized.keys()) options[key] = normalized.opt_serialize(key);
@@ -1814,11 +2064,18 @@ json Engine::Impl::op_resetOptions(const json& args) {
         const bool has_layout = args.contains("layoutIndex") && !args.at("layoutIndex").is_null();
         const size_t layout_idx = has_layout ? args.at("layoutIndex").get<size_t>() : 0;
 
-        const auto* base_opt = baseline_config.option(key);
+        auto* base_opt = baseline_config.option(key);
         if (!base_opt) return json::object();
 
         auto* cur_opt = m_options_override.option(key);
         if (!cur_opt) return json::object();
+
+        if (has_layout && !project_slot) {
+            Slic3r::DynamicPrintConfig current = baseline_config;
+            current.apply(m_options_override);
+            OrcaWeb::spread_variants(*cur_opt, key, current);
+            OrcaWeb::spread_variants(*base_opt, key, current);
+        }
 
         const auto* base_vec = dynamic_cast<const Slic3r::ConfigOptionVectorBase*>(base_opt);
         auto* cur_vec = dynamic_cast<Slic3r::ConfigOptionVectorBase*>(cur_opt);
@@ -2058,16 +2315,23 @@ json Engine::Impl::op_loadStepMesh(const json& args) {
 }
 
 json Engine::Impl::commit_loaded_model(Slic3r::Model&& loaded_model, const std::string& path, bool replace) {
-    m_calib_params.mode = Slic3r::CalibMode::Calib_None; // as desktop load_files() does
     if (loaded_model.objects.empty())
         throw Slic3r::RuntimeError("No objects loaded from file: " + path);
 
+    // Imported models bring no calibration G-code: only opening a project keeps a PA pattern.
+    for (auto* object : loaded_model.objects)
+        object->pa_pattern.clear();
+
     if (replace) {
+        forget_calibration();
         reset_retained_print();
+        Slic3r::SeamPlacer::clear_visibility_cache();
         m_model = std::move(loaded_model);
 
         json objects_arr = json::array();
-        for (const auto* obj : m_model.objects) {
+        for (auto* obj : m_model.objects) {
+            // As desktop's load_model_objects: an imported mesh lands on the bed. Slicing leaves sunk objects down.
+            OrcaEngine::dropToBed(*obj);
             Slic3r::Vec3d sz = obj->bounding_box_exact().size();
             objects_arr.push_back({
                 {"id", obj->id().id},
@@ -2089,6 +2353,7 @@ json Engine::Impl::commit_loaded_model(Slic3r::Model&& loaded_model, const std::
         // Like the desktop's file loading: mesh centered on the object origin,
         // so gizmo rotation and scale pivot on the object's center.
         new_obj->center_around_origin();
+        OrcaEngine::dropToBed(*new_obj);
 
         Slic3r::Vec3d sz = new_obj->bounding_box_exact().size();
         objects_arr.push_back({
@@ -2273,6 +2538,9 @@ json Engine::Impl::op_setInstanceTransform(const json& args) {
         throw Slic3r::RuntimeError("Instance not found: " + std::to_string(instance_id));
     }
 
+    const bool was_sunk = obj->instance_bounding_box(*inst).min.z() < Slic3r::SINKING_Z_THRESHOLD;
+    const double z_before = inst->get_offset(Slic3r::Z);
+
     // Setting the scale rebuilds the matrix from the rotation and positive factors, which would undo a mirror.
     const Slic3r::Vec3d mirror = inst->get_mirror();
     if (args.contains("offset") && !args["offset"].is_null()) {
@@ -2292,15 +2560,7 @@ json Engine::Impl::op_setInstanceTransform(const json& args) {
         inst->set_mirror(mirror);
     }
 
-    // Drop to bed
-    obj->invalidate_bounding_box();
-    Slic3r::BoundingBoxf3 bb = obj->instance_bounding_box(*inst);
-    if (bb.defined) {
-        double min_z = bb.min.z();
-        inst->set_offset(Slic3r::Z, inst->get_offset(Slic3r::Z) - min_z);
-        obj->invalidate_bounding_box();
-    }
-
+    settle_instance(*obj, *inst, was_sunk, z_before);
     return json::object();
 }
 
@@ -2380,6 +2640,7 @@ json Engine::Impl::op_duplicateInstance(const json& args) {
     }
 
     Slic3r::ModelInstance* new_inst = obj->add_instance(*inst);
+    place_copies({new_inst});
     return json{
         {"instanceId", new_inst->id().id},
         {"id", new_inst->id().id}
@@ -2408,17 +2669,14 @@ json Engine::Impl::op_mirrorInstance(const json& args) {
 
     // Mirror in the object's own axes by composing with a reflection, so a second call restores the instance. (A mirrored
     // matrix has several equal decompositions into rotation, scale and signs, so the signs alone cannot be toggled.)
+    const bool was_sunk = obj->instance_bounding_box(*inst).min.z() < Slic3r::SINKING_Z_THRESHOLD;
+    const double z_before = inst->get_offset(Slic3r::Z);
     Slic3r::Vec3d flip(1., 1., 1.);
     flip(axis) = -1.;
     Slic3r::Transform3d matrix = inst->get_matrix() * Eigen::Scaling(flip);
     inst->set_transformation(Slic3r::Geometry::Transformation(matrix));
 
-    obj->invalidate_bounding_box();
-    Slic3r::BoundingBoxf3 bb = obj->instance_bounding_box(*inst);
-    if (bb.defined) {
-        inst->set_offset(Slic3r::Z, inst->get_offset(Slic3r::Z) - bb.min.z());
-        obj->invalidate_bounding_box();
-    }
+    settle_instance(*obj, *inst, was_sunk, z_before);
     return json::object();
 }
 
@@ -2454,6 +2712,9 @@ json Engine::Impl::op_copySelection(const json& args) {
                 if (entry.second.count(source->instances[i]->id().id)) source->delete_instance(i);
             if (source->instances.empty()) m_model.delete_object(source);
         }
+        // As after a delete: a print kept of nothing holds its layers for no one.
+        if (m_model.objects.empty())
+            reset_retained_print();
     }
     return json{{"objects", m_clipboard.objects.size()}};
 }
@@ -2463,11 +2724,14 @@ json Engine::Impl::op_pasteSelection(const json& args) {
     if (offset.size() != 3 || !std::all_of(offset.begin(), offset.end(), [](double value) { return std::isfinite(value); }))
         throw Slic3r::RuntimeError("Invalid paste offset");
     json ids = json::array();
+    std::vector<const Slic3r::ModelInstance*> copies;
     for (const auto* object : m_clipboard.objects) {
         auto* copy = m_model.add_object(*object);
         copy->translate_instances(Slic3r::Vec3d(offset[0], offset[1], offset[2]));
         ids.push_back(copy->id().id);
+        copies.insert(copies.end(), copy->instances.begin(), copy->instances.end());
     }
+    place_copies(copies);
     return json{{"objectIds", ids}};
 }
 
@@ -2483,6 +2747,7 @@ json Engine::Impl::op_cloneObject(const json& args) {
 
     // A full copy: volumes, settings, painting and every instance, as an independent object.
     Slic3r::ModelObject* copy = m_model.add_object(*source);
+    place_copies({copy->instances.begin(), copy->instances.end()});
     return json{{"objectId", copy->id().id}, {"id", copy->id().id}};
 }
 
@@ -2673,13 +2938,26 @@ json Engine::Impl::op_arrange(const json& args) {
 
 json Engine::Impl::op_openProject(const json& args) {
     if (!m_bundle) throw Slic3r::RuntimeError("Preset bundle not initialized; call loadVendors first");
-    m_calib_params.mode = Slic3r::CalibMode::Calib_None;
     reset_retained_print();
-    return OrcaEngine::op_openProject(args, m_model, m_bundle, m_options_override, m_selected_printer, m_selected_process, m_selected_filaments, m_plate_data);
+    Slic3r::SeamPlacer::clear_visibility_cache();
+    json res = OrcaEngine::op_openProject(args, m_model, m_bundle, m_options_override, m_selected_printer, m_selected_process, m_selected_filaments, m_plate_data);
+    // Undo reopens what was saved here, with its typed values; the user's project stays the one read before.
+    if (m_bundle && !m_saved_paths.count(args.value("path", ""))) {
+        m_project_values = m_bundle->full_config();
+        m_project_values.apply(m_options_override);
+    }
+    forget_calibration();
+    adopt_pattern_blocks(m_model, m_plate_data);
+    if (place_pattern_blocks())
+        res["warnings"].push_back({{"key", "pa_pattern"},
+            {"warning", "A pressure advance pattern without its handle object was removed."}});
+    return res;
 }
 
 json Engine::Impl::op_saveProject(const json& args) {
-    return OrcaEngine::op_saveProject(args, m_model, m_bundle, m_options_override, m_plate_data);
+    json res = OrcaEngine::op_saveProject(args, m_model, m_bundle, m_options_override, m_plate_data);
+    m_saved_paths.insert(args.at("path").get<std::string>());
+    return res;
 }
 
 json Engine::Impl::op_getObjectTree(const json& args) {
@@ -2698,20 +2976,39 @@ json Engine::Impl::op_deleteVolume(const json& args) {
     return OrcaWasm::deleteVolume(m_model, args);
 }
 
+// Print::apply takes over a new name without invalidating the G-code export, which prints it.
 json Engine::Impl::op_renameObject(const json& args) {
-    return OrcaWasm::renameObject(m_model, args);
+    json res = OrcaWasm::renameObject(m_model, args);
+    for (auto& slot : m_slots)
+        slot.clear_export();
+    return res;
 }
 
 json Engine::Impl::op_renameVolume(const json& args) {
-    return OrcaWasm::renameVolume(m_model, args);
+    json res = OrcaWasm::renameVolume(m_model, args);
+    for (auto& slot : m_slots)
+        slot.clear_export();
+    return res;
 }
 
 json Engine::Impl::op_setObjectConfig(const json& args) {
-    return OrcaWasm::setObjectConfig(m_model, args);
+    Slic3r::DynamicPrintConfig config = m_bundle ? m_bundle->full_config() : Slic3r::DynamicPrintConfig();
+    config.apply(m_options_override);
+    return OrcaWasm::setObjectConfig(m_model, args, config);
 }
 
 json Engine::Impl::op_resetObjectConfig(const json& args) {
     return OrcaWasm::resetObjectConfig(m_model, args);
+}
+
+json Engine::Impl::op_setLayerRanges(const json& args) {
+    if (!m_bundle) throw Slic3r::RuntimeError("Preset bundle not initialized");
+    Slic3r::DynamicPrintConfig config = m_bundle->full_config();
+    config.apply(m_options_override);
+    const json result = OrcaWasm::setLayerRanges(m_model, args, config);
+    if (result.at("errors").empty())
+        reset_retained_print();
+    return result;
 }
 
 json Engine::Impl::op_setVolumeExtruder(const json& args) {
@@ -2756,7 +3053,19 @@ json Engine::Impl::op_deletePlate(const json& args) {
     if (!m_bundle) throw Slic3r::RuntimeError("Preset bundle not initialized");
     Slic3r::DynamicPrintConfig config = m_bundle->full_config();
     config.apply(m_options_override);
+    const size_t count = m_plate_data.size();
     json res = OrcaEngine::deletePlate(args, m_model, m_plate_data, config);
+    // Wipe tower positions are stored per plate, and a plate without its own takes the first. Every
+    // plate gets its position before the removed one's is dropped, as desktop does.
+    const size_t removed = args.contains("plateIndex") ? args["plateIndex"].get<size_t>() : args.at("index").get<size_t>();
+    for (Slic3r::DynamicPrintConfig* options : { &m_bundle->project_config, &m_options_override })
+        for (const char* key : { "wipe_tower_x", "wipe_tower_y" })
+            if (auto* positions = options->opt<Slic3r::ConfigOptionFloats>(key); positions && !positions->values.empty()) {
+                const double first = positions->values.front();
+                positions->values.resize(std::max(count, positions->values.size()), first);
+                if (removed < positions->values.size() && positions->values.size() > 1)
+                    positions->values.erase(positions->values.begin() + removed);
+            }
     reset_retained_print();
     return res;
 }
@@ -2832,7 +3141,17 @@ json Engine::Impl::op_smoothLayerHeights(const json& args) { return OrcaWasm::sm
 json Engine::Impl::op_adjustLayerHeights(const json& args) { return OrcaWasm::adjustLayerHeights(m_model, layer_config(), args); }
 json Engine::Impl::op_resetLayerHeights(const json& args) { return OrcaWasm::resetLayerHeights(m_model, layer_config(), args); }
 json Engine::Impl::op_getObjectLayers(const json& args) { return OrcaWasm::getObjectLayers(m_model, layer_config(), args); }
-json Engine::Impl::op_addText(const json& args) { return OrcaWasm::addText(m_model, m_plate_data, args); }
+json Engine::Impl::op_addText(const json& args) {
+    const size_t objects = m_model.objects.size();
+    json result = OrcaWasm::addText(m_model, m_plate_data, args);
+    // Text on its own, without a position, goes to the middle of its plate, as a new primitive does.
+    if (m_bundle && m_model.objects.size() > objects && !args.value("position", json()).is_array()) {
+        op_placeObjects({{"objectIds", json::array({result.at("objectId")})}, {"plateIndex", args.value("plateIndex", 0)}});
+        const Slic3r::BoundingBoxf3 box = m_model.objects.back()->bounding_box_exact();
+        result["boundingBox"] = {box.min.x(), box.min.y(), box.min.z(), box.max.x(), box.max.y(), box.max.z()};
+    }
+    return result;
+}
 json Engine::Impl::op_updateText(const json& args) { return OrcaWasm::updateText(m_model, args); }
 json Engine::Impl::op_getText(const json& args) { return OrcaWasm::getText(m_model, args); }
 json Engine::Impl::op_getLayerEvents(const json& args) { return OrcaWasm::getLayerEvents(m_model, args); }
@@ -2840,10 +3159,34 @@ json Engine::Impl::op_setLayerEvents(const json& args) { return OrcaWasm::setLay
 json Engine::Impl::op_clearLayerEvents(const json& args) { return OrcaWasm::clearLayerEvents(m_model, args); }
 
 
+void Engine::Impl::place_copies(const std::vector<const Slic3r::ModelInstance*>& copies) {
+    if (!m_bundle) return; // No printer is loaded, so there is no plate to search.
+    Slic3r::DynamicPrintConfig config = m_bundle->full_config();
+    config.apply(m_options_override);
+    // Each plate's prime tower, as the app draws it, is in the way too.
+    std::vector<Slic3r::BoundingBoxf> towers(std::max<size_t>(1, m_plate_data.size()));
+    for (size_t plate = 0; plate < towers.size(); ++plate) {
+        const json tower = op_getWipeTowerPreview({{"plateIndex", plate}});
+        if (!tower.at("enabled").get<bool>())
+            continue;
+        const double brim = tower.at("brim").get<double>();
+        const double right = tower.at("width").get<double>() + brim, top = tower.at("depth").get<double>() + brim;
+        const Slic3r::Vec2d corner(tower.at("x").get<double>(), tower.at("y").get<double>());
+        const Eigen::Rotation2Dd rotation(Slic3r::Geometry::deg2rad(tower.at("rotation").get<double>()));
+        for (const Slic3r::Vec2d& point : { Slic3r::Vec2d(-brim, -brim), Slic3r::Vec2d(right, -brim),
+                                            Slic3r::Vec2d(right, top), Slic3r::Vec2d(-brim, top) })
+            towers[plate].merge(Slic3r::Vec2d(corner + rotation * point));
+    }
+    OrcaEngine::placeCopies(m_model, m_plate_data, config, copies, towers);
+}
+
 void Engine::Impl::reset_retained_print() {
     for (auto& slot : m_slots)
         slot.reset();
     m_active_slot = 0;
+    // Kept after a cancel or a failed slice: the next one often has the same objects.
+    if (m_model.objects.empty())
+        Slic3r::SeamPlacer::clear_visibility_cache();
 }
 
 namespace {
@@ -2925,6 +3268,128 @@ bool mesh_strictly_inside_rectangular_bed(const Slic3r::TriangleMesh& mesh,
     return true;
 }
 
+// Desktop's rule (GLVolumeCollection::check_outside_state): an instance entirely off the plate is left out, one that
+// crosses the boundary stops the slice. Parts entirely below the bed take no part, and contact within
+// BuildVolume::SceneEpsilon counts as inside. Leaves printable what lies wholly on the plate and returns the names of
+// the objects that cross its boundary. The slice and the prime tower preview both go by it.
+std::vector<std::string> keep_instances_on_plate(Slic3r::Model& model, const Slic3r::DynamicPrintConfig& config,
+                                                 int plate_index, size_t plate_count,
+                                                 const std::function<void()>& throw_on_cancel)
+{
+    // Assignment is deliberately permissive (overlap/nearest plate). Slice
+    // eligibility instead requires the complete transformed XY footprint.
+    double bed_w, bed_d, bed_h;
+    OrcaEngine::getBedDimensions(config, bed_w, bed_d, bed_h);
+    const Slic3r::Vec3d origin = plate_index >= 0
+        ? OrcaEngine::computePlateOrigin(plate_index, plate_count, bed_w, bed_d)
+        : Slic3r::Vec3d(0., 0., 0.);
+    Slic3r::Polygon bed;
+    const auto& bed_shape = config.opt<Slic3r::ConfigOptionPoints>("printable_area")->values;
+    bool may_be_rectangle = bed_shape.size() == 4;
+    for (const auto& point : bed_shape) {
+        if (may_be_rectangle) {
+            const Slic3r::Vec2d scaled = scale_(point);
+            may_be_rectangle = (scaled.cwiseAbs().array() < bed_preflight_coordinate_limit).all();
+        }
+        bed.points.push_back(Slic3r::Point::new_scale(point.x(), point.y()));
+    }
+    const auto rectangle = may_be_rectangle ? rectangular_bed_bounds(bed.points) : Slic3r::BoundingBox{};
+
+    constexpr double epsilon = Slic3r::BuildVolume::SceneEpsilon;
+    const Slic3r::Polygons bed_grown = Slic3r::offset(bed, float(scale_(epsilon)));
+    const Slic3r::Polygons bed_shrunk = Slic3r::offset(bed, -float(scale_(epsilon)));
+    // No height here: print.validate() reports objects that are too tall.
+    const Slic3r::BuildVolume build_volume(bed_shape, 0., {}, {});
+    const Slic3r::BoundingBoxf bed_box = Slic3r::get_extents(bed_shape);
+    std::vector<std::string> crossing;
+
+    for (size_t oi = 0; oi < model.objects.size(); ++oi) {
+        auto* mo = model.objects[oi];
+        bool any_printable = false;
+        for (size_t ii = 0; ii < mo->instances.size(); ++ii) {
+            throw_on_cancel();
+            bool inside = false, outside = false;
+            for (const auto* volume : mo->volumes) {
+                throw_on_cancel();
+                if (!volume->is_model_part()) continue;
+                Slic3r::Transform3d transform = mo->instances[ii]->get_matrix() * volume->get_matrix();
+                transform.translation() -= origin;
+                const auto& mesh = volume->mesh();
+                // The box of the mesh's box is never smaller than the part, and costs nothing.
+                const Slic3r::BoundingBoxf3 reach = mesh.bounding_box().transformed(transform);
+                const bool sunk = reach.min.z() < -epsilon;
+                if (reach.max.z() < -epsilon ||
+                    (sunk && mesh.transformed_bounding_box(transform).max.z() < -epsilon))
+                    continue;
+                if (reach.max.x() < bed_box.min.x() - epsilon || reach.min.x() > bed_box.max.x() + epsilon ||
+                    reach.max.y() < bed_box.min.y() - epsilon || reach.min.y() > bed_box.max.y() + epsilon) {
+                    outside = true;
+                    continue;
+                }
+                if (!sunk && rectangle.defined && mesh_strictly_inside_rectangular_bed(mesh, transform, rectangle)) {
+                    throw_on_cancel();
+                    inside = true;
+                    continue;
+                }
+                // Desktop's vertex test clips at the bed and knows round beds by their circle. It
+                // judges free shapes by their convex hull, so those take the polygon test below.
+                if (build_volume.type() == Slic3r::BuildVolume_Type::Circle ||
+                    (sunk && build_volume.type() == Slic3r::BuildVolume_Type::Rectangle)) {
+                    const auto state = build_volume.object_state(mesh.its, transform.cast<float>(), sunk);
+                    // With every vertex off the bed a part may still reach across it, like a long bar.
+                    if (state != Slic3r::BuildVolume::ObjectState::Outside) {
+                        inside  |= state == Slic3r::BuildVolume::ObjectState::Inside || state == Slic3r::BuildVolume::ObjectState::Colliding;
+                        outside |= state == Slic3r::BuildVolume::ObjectState::Colliding;
+                        continue;
+                    }
+                }
+                Slic3r::Polygons footprint;
+                if (sunk) {
+                    // Only what stands above the bed is printed.
+                    indexed_triangle_set placed = mesh.its, above;
+                    its_transform(placed, transform);
+                    Slic3r::cut_mesh(placed, float(-epsilon), &above, nullptr, false);
+                    footprint = Slic3r::project_mesh(above, Slic3r::Transform3d::Identity(), throw_on_cancel);
+                } else {
+                    footprint = Slic3r::project_mesh(mesh.its, transform, throw_on_cancel);
+                }
+                throw_on_cancel();
+                if (build_volume.type() == Slic3r::BuildVolume_Type::Circle) {
+                    // Every vertex is off the round bed, and an edge or the middle of the part may
+                    // still reach over it. The bed polygon lies inside the circle, so test the circle.
+                    const Slic3r::Point center = build_volume.circle().center.cast<coord_t>();
+                    const double radius = build_volume.circle().radius - scale_(epsilon);
+                    bool over = false;
+                    int covering = 0; // holes of the footprint run clockwise
+                    for (const Slic3r::Polygon& polygon : footprint) {
+                        if (polygon.contains(center))
+                            covering += polygon.is_counter_clockwise() ? 1 : -1;
+                        for (const Slic3r::Line& line : polygon.lines())
+                            over |= line.distance_to_squared(center) < radius * radius;
+                    }
+                    outside = true;
+                    inside |= over || covering > 0;
+                    continue;
+                }
+                if (Slic3r::diff(footprint, bed_grown).empty())
+                    inside = true;
+                else if (Slic3r::intersection(footprint, bed_shrunk).empty())
+                    outside = true;
+                else
+                    inside = outside = true;
+                throw_on_cancel();
+            }
+            const bool wanted = mo->printable && mo->instances[ii]->printable;
+            if (wanted && inside && outside && (crossing.empty() || crossing.back() != mo->name))
+                crossing.push_back(mo->name);
+            mo->instances[ii]->printable = wanted && inside && !outside;
+            if (mo->instances[ii]->printable) any_printable = true;
+        }
+        mo->printable = any_printable;
+    }
+    return crossing;
+}
+
 } // namespace
 
 
@@ -2932,8 +3397,7 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
     struct SliceCleanupGuard {
         Engine::Impl* impl;
         int saved_curr_plate_index{0};
-        std::vector<std::pair<Slic3r::ModelObject*, std::vector<bool>>> saved_inst;
-        std::vector<std::pair<Slic3r::ModelObject*, bool>> saved_obj;
+        std::optional<PrintableFlags> saved_printable;
 
         ~SliceCleanupGuard() {
             // Both slots can outlive this job, so neither may keep a progress
@@ -2953,14 +3417,6 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
                 impl->m_slice_jobs_queued_or_running--;
             }
             impl->m_model.curr_plate_index = saved_curr_plate_index;
-            for (auto& item : saved_obj) {
-                item.first->printable = item.second;
-            }
-            for (auto& item : saved_inst) {
-                for (size_t i = 0; i < std::min(item.first->instances.size(), item.second.size()); ++i) {
-                    item.first->instances[i]->printable = item.second[i];
-                }
-            }
         }
     } slice_cleanup{this};
     slice_cleanup.saved_curr_plate_index = m_model.curr_plate_index;
@@ -3003,12 +3459,10 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
         std::filesystem::create_directories(p.parent_path());
     }
 
-    Slic3r::DynamicPrintConfig config = m_bundle->full_config();
+    const Slic3r::DynamicPrintConfig presets = m_bundle->full_config();
+    Slic3r::DynamicPrintConfig config = presets;
     config.apply(m_options_override);
-
-    if (config.opt_string("before_layer_change_gcode").empty() && config.opt_string("layer_change_gcode").empty()) {
-        config.set_key_value("before_layer_change_gcode", new Slic3r::ConfigOptionString("G92 E0"));
-    }
+    OrcaWeb::add_missing_extruder_reset(config);
     config.normalize_fdm();
 
     // Plate handling
@@ -3034,15 +3488,9 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
                 config.apply(pd->config);
             }
         }
-
-        // Ensure wipe tower position is properly initialized and clamped inside printable area for plate
     }
 
-    if (config.opt_bool("enable_prime_tower") && config.opt<Slic3r::ConfigOptionFloats>("nozzle_diameter") && config.opt<Slic3r::ConfigOptionFloats>("filament_diameter") && config.opt<Slic3r::ConfigOptionFloats>("filament_diameter")->values.size() > 1) {
-        OrcaEngine::updateWipeTowerPosition(config, m_model, m_plate_data, (plate_index >= 0 ? plate_index : 0));
-    }
-
-    if (auto errors = config.validate(true); !errors.empty()) {
+    if (auto errors = OrcaWeb::slicing_errors(config, m_options_override, presets, m_project_values); !errors.empty()) {
         std::string msg = "Config validation failed:\n";
         for (const auto &[k, v] : errors)
             msg += "  " + k + ": " + v + "\n";
@@ -3050,34 +3498,7 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
     }
 
     try {
-        for (auto* mo : m_model.objects) {
-            slice_cleanup.saved_obj.emplace_back(mo, mo->printable);
-            std::vector<bool> inst_p;
-            inst_p.reserve(mo->instances.size());
-            for (auto* inst : mo->instances) {
-                inst_p.push_back(inst->printable);
-            }
-            slice_cleanup.saved_inst.emplace_back(mo, inst_p);
-        }
-
-        // Assignment is deliberately permissive (overlap/nearest plate). Slice
-        // eligibility instead requires the complete transformed XY footprint.
-        double bed_w, bed_d, bed_h;
-        OrcaEngine::getBedDimensions(config, bed_w, bed_d, bed_h);
-        const Slic3r::Vec3d origin = plate_index >= 0
-            ? OrcaEngine::computePlateOrigin(plate_index, m_plate_data.size(), bed_w, bed_d)
-            : Slic3r::Vec3d(0., 0., 0.);
-        Slic3r::Polygon bed;
-        const auto& bed_shape = config.opt<Slic3r::ConfigOptionPoints>("printable_area")->values;
-        bool may_be_rectangle = bed_shape.size() == 4;
-        for (const auto& point : bed_shape) {
-            if (may_be_rectangle) {
-                const Slic3r::Vec2d scaled = scale_(point);
-                may_be_rectangle = (scaled.cwiseAbs().array() < bed_preflight_coordinate_limit).all();
-            }
-            bed.points.push_back(Slic3r::Point::new_scale(point.x(), point.y()));
-        }
-        const auto rectangle = may_be_rectangle ? rectangular_bed_bounds(bed.points) : Slic3r::BoundingBox{};
+        slice_cleanup.saved_printable.emplace(m_model);
 
         // Cooperative cancellation while projecting bed containment: between
         // instances/volumes and inside the slab projection itself.
@@ -3094,34 +3515,14 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
             m_progress_text = "Checking bed boundaries";
         }
 
-        for (size_t oi = 0; oi < m_model.objects.size(); ++oi) {
-            auto* mo = m_model.objects[oi];
-            bool any_printable = false;
-            for (size_t ii = 0; ii < mo->instances.size(); ++ii) {
-                throw_on_cancel();
-                bool is_on_plate = true;
-                for (const auto* volume : mo->volumes) {
-                    throw_on_cancel();
-                    if (!volume->is_model_part()) continue;
-                    Slic3r::Transform3d transform = mo->instances[ii]->get_matrix() * volume->get_matrix();
-                    transform.translation() -= origin;
-                    const auto& mesh = volume->mesh();
-                    if (rectangle.defined && mesh_strictly_inside_rectangular_bed(mesh, transform, rectangle)) {
-                        throw_on_cancel();
-                        continue;
-                    }
-                    const auto footprint = Slic3r::project_mesh(mesh.its, transform, throw_on_cancel);
-                    throw_on_cancel();
-                    if (!Slic3r::diff(footprint, Slic3r::Polygons{bed}).empty()) {
-                        is_on_plate = false;
-                        break;
-                    }
-                    throw_on_cancel();
-                }
-                mo->instances[ii]->printable = mo->printable && mo->instances[ii]->printable && is_on_plate;
-                if (mo->instances[ii]->printable) any_printable = true;
-            }
-            mo->printable = any_printable;
+        const std::vector<std::string> crossing =
+            keep_instances_on_plate(m_model, config, plate_index, m_plate_data.size(), throw_on_cancel);
+        if (!crossing.empty()) {
+            std::string message = "Following objects are laid over the boundary of plate or exceeds the height limit:\n";
+            for (const auto& name : crossing)
+                message += name + "\n";
+            message += "Please solve the problem by moving it totally on or off the plate, and confirming that the height is within the build volume.";
+            throw Slic3r::RuntimeError(message);
         }
     } catch (const Slic3r::CanceledException&) {
         return json{
@@ -3140,6 +3541,16 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
                 {"error", "canceled"}
             }.dump();
         }
+    }
+
+    // Ensure wipe tower position is properly initialized and clamped inside printable area for plate. After the bed
+    // check, so that it is sized for the copies that print, as in the preview.
+    if (config.opt_bool("enable_prime_tower") && config.opt<Slic3r::ConfigOptionFloats>("nozzle_diameter") && config.opt<Slic3r::ConfigOptionFloats>("filament_diameter")) {
+        const size_t plate = plate_index >= 0 ? plate_index : 0;
+        // One filament slot can still print a tower, for a smooth timelapse.
+        if (config.opt<Slic3r::ConfigOptionFloats>("filament_diameter")->values.size() > 1 ||
+            OrcaEngine::plateTowerFootprint(config, m_model, m_plate_data, plate))
+            OrcaEngine::updateWipeTowerPosition(config, m_model, m_plate_data, plate);
     }
 
     Slic3r::Vec3d plate_origin = Slic3r::Vec3d::Zero();
@@ -3175,13 +3586,17 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
 
     for (Slic3r::ModelObject *mo : m_model.objects) {
         if (!mo->printable) continue;
-        mo->ensure_on_bed();
         print.auto_assign_extruders(mo);
     }
     print.is_BBL_printer() = is_bbl;
     print.set_plate_index(plate_index >= 0 ? plate_index : 0);
     print.set_plate_origin(plate_origin);
-    print.set_calib_params(m_calib_params);
+    // A calibration is printed by its own objects. A plate without them prints as usual; the
+    // boundary check above leaves only this plate's objects printable.
+    const bool calibrating = std::any_of(m_model.objects.begin(), m_model.objects.end(), [this](const Slic3r::ModelObject* object) {
+        return object->printable && is_calibration_object(*object);
+    });
+    print.set_calib_params(calibrating ? m_calib_params : Slic3r::Calib_Params());
 
 
     print.set_status_callback([this, jobId](const Slic3r::PrintBase::SlicingStatus& status) {
@@ -3204,6 +3619,9 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
         m_current_print = &print;
     }
 
+    // As desktop, the print gets a filament column per variant and picks each slot's own. With the
+    // one column per slot of full_config(), every slot would print with the first slot's filament.
+    OrcaWeb::set_filament_columns(config, config, m_bundle->full_config(), m_bundle->full_config(false));
     const auto apply_status = print.apply(m_model, config);
     if ((static_cast<unsigned int>(apply_status) & Slic3r::PrintBase::APPLY_STATUS_INVALIDATED) != 0 || !print.finished()) {
         slot.clear_export();
@@ -3250,21 +3668,18 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
             for (const auto& w : slot.export_warnings)
                 warnings_json.push_back(w);
 
-            size_t layer_count = 0;
-            for (const auto *obj : print.objects())
-                layer_count = std::max(layer_count, obj->total_layer_count());
-
             const auto& stats = print.print_statistics();
             return json{
                 {"ok", true},
                 {"result", {
                     {"gcodePath", slot.export_path},
                     {"gcodeBytes", slot.export_size_bytes},
-                    {"layers", layer_count},
+                    {"layers", slot.export_layers},
                     {"printTimeS", slot.export_time_s},
                     {"filamentMm", stats.total_used_filament},
                     {"filamentG", stats.total_weight},
-                    {"warnings", warnings_json}
+                    {"warnings", warnings_json},
+                    {"toolpathOutside", slot.toolpath_outside}
                 }}
             }.dump();
         }
@@ -3288,24 +3703,54 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
             std::string final_path = final_gcode.empty() ? out_path : final_gcode;
             uintmax_t gcode_size = std::filesystem::file_size(final_path);
 
-            size_t layer_count = 0;
-            for (const auto *obj : print.objects())
-                layer_count = std::max(layer_count, obj->total_layer_count());
+            // The layers of the exported file: objects printed one after another add up, and support layers at an
+            // object's heights add none.
+            const size_t layer_count = proc_result.moves.empty() ? 0 : proc_result.moves.back().layer_id + 1;
 
             double print_time = proc_result.print_statistics.modes[static_cast<size_t>(Slic3r::PrintEstimatedStatistics::ETimeMode::Normal)].time;
             const auto& stats = print.print_statistics();
 
             json export_warnings_json = json::array();
-            for (const auto& w : proc_result.warnings) {
+            for (const auto& w : proc_result.warnings)
                 export_warnings_json.push_back(w.msg);
-                warnings_json.push_back(w.msg);
+
+            // Desktop checks the generated paths and objects against each other in its preview
+            // (GCodeViewer::load_as_gcode, GLCanvas3D::_set_warning_notification). A belt
+            // printer's moves are in machine coordinates, which the bed test does not apply to.
+            bool toolpath_outside = false;
+            if (!print.config().belt_printer.value) {
+                // The moves are in plate grid coordinates. Height is left to print.validate().
+                std::vector<Slic3r::Vec2d> area = print.config().printable_area.values;
+                for (auto& point : area)
+                    point += print.get_plate_origin().head<2>();
+                const Slic3r::BuildVolume bed_volume(area, 0., {}, {});
+                toolpath_outside = !bed_volume.all_paths_inside(proc_result, Slic3r::BoundingBoxf3());
             }
+            if (toolpath_outside)
+                export_warnings_json.push_back("A G-code path goes beyond plate boundaries.");
+            if (const auto& conflict = proc_result.conflict_result) {
+                std::set<int64_t> layers_up_to; // the layer number desktop's preview shows
+                const auto count = [&](double z) {
+                    if (z <= conflict->_height + EPSILON) layers_up_to.insert(std::llround(z * 1000));
+                };
+                for (const auto* object : print.objects()) {
+                    for (const auto* layer : object->layers()) count(layer->print_z);
+                    for (const auto* layer : object->support_layers()) count(layer->print_z);
+                }
+                export_warnings_json.push_back((boost::format(
+                    "Conflicts of G-code paths have been found at layer %d, Z = %.2lfmm. Please separate the conflicted objects farther (%s <-> %s).") %
+                    layers_up_to.size() % conflict->_height % conflict->_objName1 % conflict->_objName2).str());
+            }
+            for (const auto& w : export_warnings_json)
+                warnings_json.push_back(w);
 
             if (!has_calib) {
                 slot.export_path = final_path;
                 slot.export_size_bytes = gcode_size;
                 slot.export_time_s = print_time;
+                slot.export_layers = layer_count;
                 slot.export_warnings = export_warnings_json;
+                slot.toolpath_outside = toolpath_outside;
             } else {
                 reset_retained_print();
             }
@@ -3330,7 +3775,8 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
                     {"printTimeS", print_time},
                     {"filamentMm", stats.total_used_filament},
                     {"filamentG", stats.total_weight},
-                    {"warnings", warnings_json}
+                    {"warnings", warnings_json},
+                    {"toolpathOutside", toolpath_outside}
                 }}
             }.dump();
         } catch (const Slic3r::CanceledException&) {
@@ -3350,7 +3796,10 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
                 {"canceled", true},
                 {"error", "canceled"}
             }.dump();
-        } catch (const std::exception&) {
+        } catch (const std::exception& error) {
+            // SlicingErrors says only "Errors". The print names each object with its error, while it is still there.
+            const auto* errors = dynamic_cast<const Slic3r::SlicingErrors*>(&error);
+            const std::string named = errors ? print.slicing_errors_message(*errors) : std::string();
             reset_retained_print();
             {
                 std::lock_guard<std::mutex> lock(m_cancel_mutex);
@@ -3362,6 +3811,8 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
                 m_progress_percent = 0;
                 m_progress_text.clear();
             }
+            if (errors)
+                throw Slic3r::RuntimeError(named);
             throw;
         } catch (...) {
             reset_retained_print();
@@ -3379,12 +3830,12 @@ std::string Engine::Impl::op_slice(int jobId, const json& args) {
         }
     };
 
-    if (threads > 0) {
-        tbb::task_arena arena(threads);
-        return arena.execute(do_slice_body);
-    } else {
-        return do_slice_body();
-    }
+    // Never outside an arena: the default one has every core, see allow_threads().
+    if (threads <= 0)
+        threads = automatic_threads();
+    allow_threads(threads);
+    tbb::task_arena arena(threads);
+    return arena.execute(do_slice_body);
 }
 
 Engine::Engine() : m_impl(std::make_unique<Impl>()) {}
@@ -3409,9 +3860,197 @@ void Engine::cancel() {
 json Engine::Impl::op_setupCalibration(const json& args) {
     if (!m_bundle)
         throw Slic3r::RuntimeError("Preset bundle not initialized");
-    json res = OrcaWasm::setupCalibration(m_model, m_options_override, *m_bundle, m_calib_params, args, m_resources_dir);
+    forget_calibration();
     reset_retained_print();
+    json res;
+    try {
+        res = OrcaWasm::setupCalibration(m_model, m_options_override, *m_bundle, m_calib_params, args, m_resources_dir);
+    } catch (...) {
+        forget_calibration();
+        throw;
+    }
+    // The model is another one now, so what the seam cache holds is for objects that are gone.
+    Slic3r::SeamPlacer::clear_visibility_cache();
+    for (auto* object : m_model.objects)
+        object->calib_session = m_calib_session;
     return res;
+}
+
+void Engine::Impl::forget_calibration() {
+    m_calib_params = Slic3r::Calib_Params();
+    // Objects and clipboard copies of the old calibration stop counting.
+    ++m_calib_session;
+}
+
+// Deleting the calibration's objects ends it, by whatever operation they went. One cut or copied to
+// the clipboard still holds it, so that pasting brings it back.
+void Engine::Impl::drop_orphaned_calibration() {
+    const bool on_clipboard = std::any_of(m_clipboard.objects.begin(), m_clipboard.objects.end(),
+        [this](const Slic3r::ModelObject* object) { return is_calibration_object(*object); });
+    if (m_calib_params.mode != Slic3r::CalibMode::Calib_None && !has_calibration_objects() && !on_clipboard) {
+        forget_calibration();
+        reset_retained_print();
+    }
+}
+
+void Engine::Impl::follow_calibration(const std::map<size_t, std::pair<unsigned, std::string>>& marks_before) {
+    std::set<size_t> ids;
+    for (const auto* object : m_model.objects)
+        ids.insert(object->id().id);
+    // What the replaced objects carried. Every new piece belongs to the calibration, one prints the pattern.
+    bool calibrated = false;
+    std::string pattern;
+    for (const auto& [id, marks] : marks_before)
+        if (!ids.count(id)) {
+            calibrated = calibrated || marks.first == m_calib_session;
+            if (!marks.second.empty())
+                pattern = marks.second;
+        }
+    bool placed = false;
+    for (auto* object : m_model.objects) {
+        if (marks_before.count(object->id().id))
+            continue;
+        if (calibrated)
+            object->calib_session = m_calib_session;
+        if (!pattern.empty()) {
+            object->pa_pattern = placed ? std::string() : pattern;
+            placed = true;
+        }
+    }
+}
+
+bool Engine::Impl::place_pattern_blocks() {
+    if (!m_bundle)
+        return false;
+    std::set<std::string> owned;
+    bool handles = false;
+    for (const auto* object : m_model.objects)
+        if (!object->pa_pattern.empty()) {
+            handles = true;
+            for (const auto& block : read_pattern_mark(object->pa_pattern))
+                owned.insert(block.second);
+        }
+    bool stored = false;
+    for (const auto& [plate, info] : m_model.plates_custom_gcodes)
+        for (const auto& item : info.gcodes)
+            stored = stored || item.extra.find(PATTERN_END) != std::string::npos;
+    if (!handles)
+        m_model.calib_pa_pattern.reset();
+    if (!handles && !stored)
+        return false;
+
+    Slic3r::DynamicPrintConfig config = m_bundle->full_config();
+    config.apply(m_options_override);
+    OrcaEngine::listPlates(m_model, m_plate_data, config);
+    double width, depth, height;
+    OrcaEngine::getBedDimensions(config, width, depth, height);
+
+    bool orphaned = false;
+    int count = static_cast<int>(m_plate_data.size());
+    if (!m_model.plates_custom_gcodes.empty())
+        count = std::max(count, m_model.plates_custom_gcodes.rbegin()->first + 1);
+    for (int plate = 0; plate < count; ++plate) {
+        // The blocks of the handles printing on this plate, per layer.
+        std::map<double, std::string> layers;
+        if (plate < static_cast<int>(m_plate_data.size()))
+            for (const auto& [index, instance] : m_plate_data[plate]->objects_and_instances) {
+                Slic3r::ModelObject* object = m_model.objects[index];
+                if (object->pa_pattern.empty() || !object->printable || !object->instances[instance]->printable)
+                    continue;
+                if (m_calib_params.mode == Slic3r::CalibMode::Calib_PA_Pattern && is_calibration_object(*object)) {
+                    // Where the handle stands now, as desktop makes it before slicing.
+                    Slic3r::Model alone;
+                    Slic3r::ModelObject* handle = alone.add_object(*object);
+                    for (size_t i = handle->instances.size(); i-- > 0;)
+                        if (static_cast<int>(i) != instance)
+                            handle->delete_instance(i);
+                    object->pa_pattern = OrcaWasm::pa_pattern_blocks(*handle, config, m_bundle->is_bbl_vendor(), m_calib_params,
+                        OrcaEngine::computePlateOrigin(plate, m_plate_data.size(), width, depth));
+                }
+                for (const auto& [z, gcode] : read_pattern_mark(object->pa_pattern))
+                    if (layers[z].find(gcode) == std::string::npos)
+                        layers[z] += gcode;
+            }
+
+        const auto found = m_model.plates_custom_gcodes.find(plate);
+        std::vector<Slic3r::CustomGCode::Item> items;
+        bool changed = !layers.empty();
+        if (found != m_model.plates_custom_gcodes.end())
+            for (Slic3r::CustomGCode::Item item : found->second.gcodes) {
+                if (item.type == Slic3r::CustomGCode::Custom) {
+                    const auto [rest, blocks] = split_pattern_blocks(item.extra);
+                    if (!blocks.empty()) {
+                        changed = true;
+                        for (const auto& block : blocks)
+                            orphaned = orphaned || !owned.count(block);
+                        if (rest.empty())
+                            continue;
+                        item.extra = rest;
+                    }
+                }
+                items.push_back(std::move(item));
+            }
+        if (!changed)
+            continue;
+        for (const auto& [z, blocks] : layers) {
+            // A layer takes one custom G-code, so the user's own at this height shares it.
+            auto at = std::find_if(items.begin(), items.end(), [z = z](const Slic3r::CustomGCode::Item& item) {
+                return item.type == Slic3r::CustomGCode::Custom && std::abs(item.print_z - z) < EPSILON;
+            });
+            if (at != items.end())
+                at->extra = blocks + at->extra;
+            else
+                // The extruder only informs, but setLayerEvents takes these back.
+                items.push_back({z, Slic3r::CustomGCode::Custom, 1, "", blocks});
+        }
+        std::stable_sort(items.begin(), items.end());
+        Slic3r::CustomGCode::Info& info = m_model.plates_custom_gcodes[plate];
+        if (info.mode == Slic3r::CustomGCode::Undef)
+            info.mode = Slic3r::CustomGCode::SingleExtruder;
+        info.gcodes = std::move(items);
+    }
+    return orphaned;
+}
+
+json Engine::Impl::op_getCalibration(const json&) {
+    // Also while only the clipboard holds it, so that the app puts its settings back.
+    if (!has_calibration_objects())
+        return nullptr;
+    json state = OrcaWasm::calib_params_to_json(m_calib_params);
+    // By position: the ids change when the project is opened again, the order does not.
+    state["objects"] = json::array();
+    for (size_t i = 0; i < m_model.objects.size(); ++i)
+        if (is_calibration_object(*m_model.objects[i]))
+            state["objects"].push_back(i);
+    state["events"] = json::array();
+    for (const auto& [plate, info] : m_model.plates_custom_gcodes)
+        for (const auto& item : info.gcodes)
+            if (item.type == Slic3r::CustomGCode::Custom && !split_pattern_blocks(item.extra).second.empty())
+                state["events"].push_back({{"printZ", item.print_z}, {"gcode", item.extra}});
+    return state;
+}
+
+json Engine::Impl::op_setCalibration(const json& args) {
+    const json& state = args.at("calibration");
+    Slic3r::Calib_Params params;
+    std::vector<Slic3r::ModelObject*> objects;
+    if (!state.is_null()) {
+        params = OrcaWasm::read_calib_params(state);
+        if (params.mode < Slic3r::CalibMode::Calib_None || params.mode > Slic3r::CalibMode::Calib_Cornering)
+            throw Slic3r::RuntimeError("Invalid calibration mode");
+        for (const auto& index : state.at("objects")) {
+            const size_t i = index.get<size_t>();
+            if (i >= m_model.objects.size())
+                throw Slic3r::RuntimeError("Calibration object not found");
+            objects.push_back(m_model.objects[i]);
+        }
+    }
+    forget_calibration();
+    m_calib_params = params;
+    for (auto* object : objects)
+        object->calib_session = m_calib_session;
+    reset_retained_print();
+    return json::object();
 }
 
 json Engine::Impl::op_autoOrient(const json& args) { return OrcaWasm::autoOrient(m_model, args); }
@@ -3491,6 +4130,12 @@ json Engine::Impl::op_getOption(const json& args) {
     }
 
     if (!source) return json{{"value", ""}};
+
+    if (has_layout && !project_slot) {
+        Slic3r::DynamicPrintConfig current = base_config;
+        current.apply(m_options_override);
+        OrcaWeb::spread_variants(*source_holder, key, current);
+    }
 
     const auto* vector = dynamic_cast<const Slic3r::ConfigOptionVectorBase*>(source);
 
@@ -3587,7 +4232,14 @@ json Engine::Impl::op_setOption(const json& args) {
 
     const auto* source = config.option(key);
     if (!source) throw Slic3r::RuntimeError("Option not found in config");
-    if (!valid_numeric_option(*source, sval))
+    std::unique_ptr<Slic3r::ConfigOption> spread;
+    if (has_layout && !project_slot) {
+        spread.reset(source->clone());
+        OrcaWeb::spread_variants(*spread, key, config);
+        source = spread.get();
+    }
+    const bool has_no_cell = !project_slot && !has_layout;
+    if (!valid_numeric_option(*source, sval) || (has_no_cell && !fits_variants(key, sval, config)))
         return json{{"success", false}, {"error", "Invalid numeric option value"}};
 
     const auto* vector = dynamic_cast<const Slic3r::ConfigOptionVectorBase*>(source);

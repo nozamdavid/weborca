@@ -314,7 +314,27 @@ struct GeneratedTextMesh {
     Slic3r::TriangleMesh mesh;
     Slic3r::TextConfiguration text_config;
     Slic3r::EmbossShape emboss_shape;
+    std::vector<std::string> missing_glyphs;
 };
+
+// Characters of `text` the font cannot draw, so the text leaves them out. Uses desktop's test
+// (Emboss::create_range_text, which GLGizmoEmboss warns from).
+std::vector<std::string> find_missing_glyphs(const std::string& text, const Slic3r::Emboss::FontFile& font) {
+    std::vector<std::string> missing;
+    bool unknown = false;
+    const std::wstring known = boost::nowide::widen(Slic3r::Emboss::create_range_text(text, font, 0, &unknown));
+    if (!unknown)
+        return missing;
+    std::wstring seen;
+    for (const wchar_t letter : boost::nowide::widen(text)) {
+        if (letter == L'\n' || letter == L'\r' || letter == L'\t' ||
+            known.find(letter) != std::wstring::npos || seen.find(letter) != std::wstring::npos)
+            continue;
+        seen += letter;
+        missing.push_back(boost::nowide::narrow(std::wstring(1, letter)));
+    }
+    return missing;
+}
 
 GeneratedTextMesh generate_text_geometry(
     const std::string& text,
@@ -364,10 +384,17 @@ GeneratedTextMesh generate_text_geometry(
     es.projection.depth = depth;
     es.projection.use_surface = use_surface;
 
+    std::vector<std::string> missing = find_missing_glyphs(text, *fwc.font_file);
+
     float delta = static_cast<float>(1.0 / SHAPE_SCALE);
     Slic3r::ExPolygons shapes = Slic3r::union_with_delta(es, delta, MAX_HEAL_ITERATION_OF_TEXT);
     if (shapes.empty()) {
-        throw Slic3r::RuntimeError("Empty polygon outline generated for text '" + text + "'");
+        std::string message = "Empty polygon outline generated for text '" + text + "'";
+        if (!missing.empty()) {
+            message += ". The font has no glyph for:";
+            for (const auto& letter : missing) message += " " + letter;
+        }
+        throw Slic3r::RuntimeError(message);
     }
 
     double depth_in_shape = depth / scale;
@@ -400,7 +427,7 @@ GeneratedTextMesh generate_text_geometry(
     tc.style.type = Slic3r::EmbossStyle::Type::file_path;
     tc.style.prop = fp;
 
-    return GeneratedTextMesh{ std::move(mesh), std::move(tc), std::move(es) };
+    return GeneratedTextMesh{ std::move(mesh), std::move(tc), std::move(es), std::move(missing) };
 }
 
 } // namespace
@@ -547,6 +574,10 @@ json addText(Slic3r::Model& model, Slic3r::PlateDataPtrs& plates, const json& ar
     );
 
     if (is_new_object) {
+        const size_t plate = args.value("plateIndex", size_t(0));
+        if (plate >= std::max<size_t>(1, plates.size()))
+            throw Slic3r::RuntimeError("Invalid plate index");
+
         Slic3r::ModelObject* new_obj = model.add_object();
         new_obj->name = custom_name;
         new_obj->add_instance();
@@ -573,8 +604,8 @@ json addText(Slic3r::Model& model, Slic3r::PlateDataPtrs& plates, const json& ar
             new_obj->instances.front()->set_rotation(Slic3r::Vec3d(0.0, 0.0, rot_rad));
         }
 
-        if (!plates.empty() && plates[0]) {
-            plates[0]->objects_and_instances.emplace_back(static_cast<int>(model.objects.size() - 1), 0);
+        if (plate < plates.size() && plates[plate]) {
+            plates[plate]->objects_and_instances.emplace_back(static_cast<int>(model.objects.size() - 1), 0);
         }
 
         const Slic3r::Transform3d& inst_tr = (!new_obj->instances.empty()) ? new_obj->instances.front()->get_matrix() : Slic3r::Transform3d::Identity();
@@ -583,6 +614,7 @@ json addText(Slic3r::Model& model, Slic3r::PlateDataPtrs& plates, const json& ar
         return json{
             {"objectId", new_obj->id().id},
             {"volumeId", new_vol->id().id},
+            {"missingGlyphs", generated.missing_glyphs},
             {"name", new_vol->name},
             {"triangleCount", new_vol->mesh().its.indices.size()},
             {"boundingBox", {bb.min.x(), bb.min.y(), bb.min.z(), bb.max.x(), bb.max.y(), bb.max.z()}}
@@ -598,12 +630,16 @@ json addText(Slic3r::Model& model, Slic3r::PlateDataPtrs& plates, const json& ar
         new_vol->text_configuration = std::move(generated.text_config);
         new_vol->emboss_shape = std::move(generated.emboss_shape);
 
-        const Slic3r::Transform3d& inst_tr = (!target_obj->instances.empty()) ? target_obj->instances.front()->get_matrix() : Slic3r::Transform3d::Identity();
         target_obj->invalidate_bounding_box();
+        // Desktop's create_volume seats the object when a new part reaches below the bed.
+        if (mv_type == Slic3r::ModelVolumeType::MODEL_PART)
+            OrcaEngine::dropSunk(*target_obj);
+        const Slic3r::Transform3d& inst_tr = (!target_obj->instances.empty()) ? target_obj->instances.front()->get_matrix() : Slic3r::Transform3d::Identity();
         const auto bb = new_vol->mesh().transformed_bounding_box(inst_tr * new_vol->get_transformation().get_matrix());
         return json{
             {"objectId", target_obj->id().id},
             {"volumeId", new_vol->id().id},
+            {"missingGlyphs", generated.missing_glyphs},
             {"name", new_vol->name},
             {"triangleCount", new_vol->mesh().its.indices.size()},
             {"boundingBox", {bb.min.x(), bb.min.y(), bb.min.z(), bb.max.x(), bb.max.y(), bb.max.z()}}
@@ -814,6 +850,7 @@ json updateText(Slic3r::Model& model, const json& args) {
     return json{
         {"objectId", obj->id().id},
         {"volumeId", vol->id().id},
+        {"missingGlyphs", generated.missing_glyphs},
         {"name", vol->name},
         {"triangleCount", vol->mesh().its.indices.size()},
         {"boundingBox", {bb.min.x(), bb.min.y(), bb.min.z(), bb.max.x(), bb.max.y(), bb.max.z()}}

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,17 +34,45 @@ Slic3r::ModelObject* find_object(Slic3r::Model& model, size_t object_id) {
         if (obj && obj->id().id == object_id)
             return obj;
     }
-    if (object_id < model.objects.size())
-        return model.objects[object_id];
     return nullptr;
 }
 
-Slic3r::SlicingParameters get_slicing_parameters(const Slic3r::ModelObject& obj, const Slic3r::DynamicPrintConfig& config) {
-    // Profiles span the transformed object's height, independent of its position
-    // on the bed. A centered mesh's world max_z is only half its height; such a
-    // profile is rejected by PrintObject when slicing places the object on bed.
-    // Zero selects PrintObject's raw_bounding_box height (including scale/rotation).
-    return Slic3r::PrintObject::slicing_parameters(config, obj, 0.0f, Slic3r::Vec3d::Ones());
+// The top of the copies above the bed, as PrintObject::update_slicing_parameters takes it for each. The
+// web app transforms every copy on its own, and one profile cannot end at two heights: slicing drops it
+// for a copy it does not fit. So there is none to edit then, unless it is only being removed.
+double copies_height(const Slic3r::ModelObject& obj, bool removing) {
+    std::optional<double> height;
+    for (const Slic3r::ModelInstance* instance : obj.instances) {
+        if (!instance->printable)
+            continue;
+        const double own = obj.instance_min_max_z(*instance).second;
+        if (!height)
+            height = own;
+        else if (!removing && std::abs(own - *height) > 1e-3)
+            throw Slic3r::RuntimeError("Variable layer height needs all copies of this object to have the same height.");
+    }
+    return height ? *height : obj.instance_min_max_z(*obj.instances.front()).second;
+}
+
+Slic3r::SlicingParameters get_slicing_parameters(const Slic3r::ModelObject& obj, const Slic3r::DynamicPrintConfig& config,
+                                                 bool removing = false) {
+    // Profiles span the height that prints, as desktop's layer editor takes it. Objects are kept seated,
+    // so only a sunk object's clipped part differs from its full height. A belt printer slices another
+    // height: zero has the native code work out that and its belt floor.
+    const auto* belt = config.option<Slic3r::ConfigOptionBool>("belt_printer");
+    const float max_z = belt && belt->value ? 0.f : static_cast<float>(copies_height(obj, removing));
+    return Slic3r::PrintObject::slicing_parameters(config, obj, max_z, Slic3r::Vec3d::Ones());
+}
+
+// Slicing drops a profile whose first height is not the first layer height (a raft lets the
+// generators change it), and the printer limits apply to the rest.
+void normalize_profile(std::vector<double>& profile, const Slic3r::SlicingParameters& params) {
+    profile[1] = params.first_object_layer_height;
+    for (size_t i = 3; i < profile.size(); i += 2)
+        profile[i] = std::clamp(profile[i], params.min_layer_height, params.max_layer_height);
+    // The 3MF reader drops a profile of two points, so a third goes halfway along the same line.
+    if (profile.size() == 4)
+        profile.insert(profile.begin() + 2, {(profile[0] + profile[2]) / 2, (profile[1] + profile[3]) / 2});
 }
 
 json build_ranges_json(const std::vector<double>& layers) {
@@ -116,10 +145,23 @@ json setLayerHeightProfile(
     }
 
     auto slicing_params = get_slicing_parameters(*obj, config);
-    // Clamp layer heights to valid printer boundaries
-    for (size_t i = 1; i < profile.size(); i += 2) {
-        profile[i] = std::clamp(profile[i], slicing_params.min_layer_height, slicing_params.max_layer_height);
-    }
+    for (size_t i = 0; i < profile.size(); i += 2)
+        if (!std::isfinite(profile[i]) || !std::isfinite(profile[i + 1]) || (i > 0 && profile[i] < profile[i - 2]))
+            throw Slic3r::RuntimeError("Invalid layer height profile: values must be finite and Z must not decrease");
+
+    // PrintObject::update_layer_height_profile discards a profile that does not start with the first
+    // layer height and end at the object's top, so reject what slicing would ignore. A profile that
+    // does not start at Z 0 makes slicing extrapolate without end.
+    if (std::abs(profile[0]) > EPSILON)
+        throw Slic3r::RuntimeError("Invalid layer height profile: the first Z must be 0");
+    if (std::abs(profile[1] - slicing_params.first_object_layer_height) > EPSILON)
+        throw Slic3r::RuntimeError("Invalid layer height profile: the first height must equal the first layer height " +
+                                   std::to_string(slicing_params.first_object_layer_height));
+    const double top = slicing_params.object_print_z_uncompensated_max - slicing_params.object_print_z_min;
+    if (std::abs(profile[profile.size() - 2] - top) > 1e-3)
+        throw Slic3r::RuntimeError("Invalid layer height profile: the last Z must equal the object height " + std::to_string(top));
+    profile[0] = 0.;
+    normalize_profile(profile, slicing_params);
 
     obj->layer_height_profile.set(profile);
 
@@ -156,6 +198,7 @@ json adaptiveLayerHeights(
 
     auto slicing_params = get_slicing_parameters(*obj, config);
     std::vector<double> profile = Slic3r::layer_height_profile_adaptive(slicing_params, *obj, quality);
+    normalize_profile(profile, slicing_params);
 
     obj->layer_height_profile.set(profile);
 
@@ -202,6 +245,7 @@ json smoothLayerHeights(
 
     Slic3r::HeightProfileSmoothingParams smooth_params(radius, keep_min);
     profile = Slic3r::smooth_height_profile(profile, slicing_params, smooth_params);
+    normalize_profile(profile, slicing_params);
 
     obj->layer_height_profile.set(profile);
 
@@ -266,6 +310,7 @@ json adjustLayerHeights(
     Slic3r::PrintObject::update_layer_height_profile(*obj, slicing_params, profile);
 
     Slic3r::adjust_layer_height_profile(*obj, slicing_params, profile, z, delta, band_width, action_type);
+    normalize_profile(profile, slicing_params);
 
     obj->layer_height_profile.set(profile);
 
@@ -296,7 +341,7 @@ json resetLayerHeights(
 
     obj->layer_height_profile.clear();
 
-    auto slicing_params = get_slicing_parameters(*obj, config);
+    auto slicing_params = get_slicing_parameters(*obj, config, true);
     std::vector<double> default_profile;
     Slic3r::PrintObject::update_layer_height_profile(*obj, slicing_params, default_profile);
     auto layers = Slic3r::generate_object_layers(slicing_params, default_profile, false);

@@ -164,6 +164,10 @@ public:
 
   void init(const Print &print, std::function<void(void)> throw_if_canceled_func);
 
+  // init() keeps the surface visibility of the last exported objects, up to 16 MB for the whole process.
+  // This frees it, for when a project closes.
+  static void clear_visibility_cache();
+
   // Precise Seam user warning prepared by the last init(), empty if there is none. init() does not
   // change the Print: the caller issues the warning where a print step is active (G-code export).
   const std::string &precise_seam_warning() const { return m_precise_seam_warning; }

@@ -12,6 +12,11 @@
 
 namespace OrcaEngine {
 
+// The bed type a selected printer starts with. A printer whose plate can be chosen gets the desktop's
+// choice (PresetBundle.cpp:4054): Cool Plate is rarely its plate, and slicing refuses a filament that has
+// no temperature for it.
+Slic3r::BedType starting_bed_type(Slic3r::PresetBundle& bundle);
+
 nlohmann::json op_openProject(
     const nlohmann::json& args,
     Slic3r::Model& model,

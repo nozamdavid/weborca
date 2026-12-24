@@ -2279,6 +2279,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                     //BBS: add module name
                     else if (metadata.key == "module")
                         model_object->module_name = metadata.value;
+                    else if (metadata.key == "pa_pattern")
+                        model_object->pa_pattern = metadata.value;
                     else
                         model_object->config.set_deserialize(metadata.key, metadata.value, config_substitutions);
                 }
@@ -8398,6 +8400,10 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                 //BBS: store object's module name
                 if (!obj->module_name.empty())
                     stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"module\" " << VALUE_ATTR << "=\"" << xml_escape(obj->module_name) << "\"/>\n";
+
+                // JSON, so no raw line breaks. Desktop ignores the unknown key.
+                if (!obj->pa_pattern.empty())
+                    stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"pa_pattern\" " << VALUE_ATTR << "=\"" << xml_escape(obj->pa_pattern) << "\"/>\n";
 
                 // stores object's config data
                 for (const std::string& key : obj->config.keys()) {

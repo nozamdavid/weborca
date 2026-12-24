@@ -384,6 +384,10 @@ public:
     std::string             name;
     //BBS: add module name for assemble
     std::string             module_name;
+    // Web calibration marks, carried by copies: the G-code blocks of a PA pattern handle, saved
+    // with the object, and the calibration that made the object, which lasts for this run.
+    std::string             pa_pattern;
+    unsigned                calib_session{0};
     std::string             input_file;    // XXX: consider fs::path
     // Instances of this ModelObject. Each instance defines a shift on the print bed, rotation around the Z axis and a uniform scaling.
     // Instances are owned by this ModelObject.
@@ -478,6 +482,9 @@ public:
     // All instances share the same min / max Z.
     double                  min_z() const;
     double                  max_z() const;
+    // The same as one instance places the object, without a cache. Orca web transforms each copy on its own, where
+    // min_z() and max_z() answer for the first one, or for all of them once bounding_box_exact() has run.
+    std::pair<double, double> instance_min_max_z(const ModelInstance &instance) const;
 
     void invalidate_bounding_box() {
         m_bounding_box_approx_valid     = false;

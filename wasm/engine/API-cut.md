@@ -117,6 +117,9 @@ Either `z` or `plane` must be provided.
 }
 ```
 
+`boundingBox` is where the cut made each piece. The pieces are then seated on the bed, as desktop does, so
+read their positions with `listObjects`.
+
 On invalid plane or failure:
 ```json
 {

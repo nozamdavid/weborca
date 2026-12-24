@@ -23,6 +23,7 @@
 #include <string>
 #include <utility>
 #include <exception>
+#include <new>
 #include <vector>
 #include <cmath>
 #include <algorithm>
@@ -481,6 +482,9 @@ private:
 static double elapsed_ms(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
+// The file may well be fine: the preview could not hold it. The app words this for the user.
+static constexpr const char* OUT_OF_MEMORY_ERROR = "{\"error\":\"Preview ran out of memory\"}";
+
 static std::string prepare_gcode(const std::string& path, PreviewPacket& packet) {
         // Report an inaccessible MEMFS input before entering the processor's error
         // path, and leave the successfully loaded preview available to the caller.
@@ -497,12 +501,15 @@ static std::string prepare_gcode(const std::string& path, PreviewPacket& packet)
         float filament_g = 0.0f;
         float travel_distance = 0.0f;
         unsigned int travel_moves = 0;
+        std::string file_filaments;
         {
             // Keep processor storage local so it is released after conversion,
             // before allocating the renderer's texture staging arrays.
             Slic3r::GCodeProcessor processor;
             try {
                 processor.process_file(path, nullptr, false);
+            } catch (const std::bad_alloc&) {
+                return OUT_OF_MEMORY_ERROR;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "OrcaPreview: GCodeProcessor::process_file failed on '%s': %s\n", path.c_str(), e.what());
                 // Exception text can contain quotes/newlines; keep the recoverable error valid JSON.
@@ -514,6 +521,11 @@ static std::string prepare_gcode(const std::string& path, PreviewPacket& packet)
             // An empty replacement leaves the previous data, statistics and camera intact.
             if (res.moves.size() <= 1)
                 return "{\"error\":\"No toolpath moves in G-code\"}";
+
+            // The filaments named by the file's own settings, by slot. The reader loads the settings of Orca and
+            // Bambu files; the app reads other files itself.
+            file_filaments = nlohmann::json{{"names", res.settings_ids.filament}, {"colors", res.extruder_colors}}
+                                 .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 
             std::vector<std::string> tool_colors = res.extruder_colors;
             if (tool_colors.empty()) {
@@ -596,6 +608,7 @@ static std::string prepare_gcode(const std::string& path, PreviewPacket& packet)
            << ",\"filamentG\":" << filament_g
            << ",\"travelDistance\":" << travel_distance
            << ",\"travelMoves\":" << travel_moves
+           << ",\"fileFilaments\":" << file_filaments
            << ",\"features\":[";
 
         bool first_feat = true;
@@ -627,11 +640,13 @@ static std::string parseGcode(const std::string& input, const std::string& outpu
     try {
         PreviewPacket packet;
         auto result = prepare_gcode(input, packet);
-        if (result.find("\"error\"") != std::string::npos) return result;
+        // Errors start with their key. A filament may be named "error".
+        if (result.rfind("{\"error\"", 0) == 0) return result;
         save_packet(output, packet);
         result.pop_back();
         return result + ",\"parseMs\":" + std::to_string(packet.parse_ms) + ",\"conversionMs\":" + std::to_string(packet.conversion_ms) + "}";
-    } catch (const std::exception&) { return "{\"error\":\"Failed to create preview packet\"}"; }
+    } catch (const std::bad_alloc&) { return OUT_OF_MEMORY_ERROR; }
+    catch (const std::exception&) { return "{\"error\":\"Failed to create preview packet\"}"; }
 }
 
 class OrcaPreview {
@@ -724,13 +739,19 @@ public:
     void setToolColors(emscripten::val colors) {
         emscripten_webgl_make_context_current(m_ctx);
         libvgcode::PaletteWithAlpha palette = m_viewer.get_tool_colors();
+        // The color print palette starts with the filament slots; color change colors follow them.
+        libvgcode::PaletteWithAlpha color_print = m_viewer.get_color_print_colors();
+        const size_t slots = std::min(palette.size(), color_print.size());
         const unsigned count = std::min(colors["length"].as<unsigned>(), 256u);
         palette.resize(std::max(palette.size(), static_cast<size_t>(count)), libvgcode::convert(std::string("#009688")));
         for (unsigned i = 0; i < count; ++i) {
             const std::string color = colors[i].as<std::string>();
-            if (!color.empty()) palette[i] = libvgcode::convert(color);
+            if (color.empty()) continue;
+            palette[i] = libvgcode::convert(color);
+            if (i < slots) color_print[i] = palette[i];
         }
         m_viewer.set_tool_colors(palette);
+        m_viewer.set_color_print_colors(color_print);
     }
 
     std::string loadGcode(const std::string& path) {
@@ -743,14 +764,22 @@ public:
 
         PreviewPacket packet;
         auto result = prepare_gcode(path, packet);
-        if (result.find("\"error\"") != std::string::npos) return result;
+        if (result.rfind("{\"error\"", 0) == 0) return result;
         return loadPacket(std::move(packet));
     }
 
     std::string loadParsedGcode(const std::string& path) {
         if (!m_initialized) return "{\"error\":\"Not initialized\"}";
-        try { return loadPacket(read_packet(path)); }
-        catch (const std::exception&) { return "{\"error\":\"Invalid preview packet\"}"; }
+        bool replacing = false;
+        try {
+            PreviewPacket packet = read_packet(path);
+            replacing = true;
+            return loadPacket(std::move(packet));
+        } catch (const std::bad_alloc&) {
+            if (!replacing) return OUT_OF_MEMORY_ERROR;
+            m_viewer.reset(); // it was part way through taking the new data
+            return "{\"error\":\"Preview ran out of memory\",\"replaced\":true}";
+        } catch (const std::exception&) { return "{\"error\":\"Invalid preview packet\"}"; }
     }
 
     std::string loadPacket(PreviewPacket packet) {
@@ -1236,9 +1265,9 @@ public:
         m_shadows_enabled = enabled;
     }
 
+    // The shadow map depends only on what is drawn, so it stays valid while lighting is off. The app
+    // turns lighting off while the camera moves and would otherwise redraw the map at every stop.
     void setLightingEnabled(bool enabled) {
-        if (m_lighting_enabled != enabled)
-            m_shadow_map_valid = false;
         m_lighting_enabled = enabled;
     }
 

@@ -17,6 +17,7 @@
 namespace Slic3r 
 {
 class PrintObject;
+class PrintRegionConfig;
 
 namespace FillLightning
 {
@@ -46,9 +47,10 @@ public:
      *
      * This generator will pre-compute things in preparation of generating
      * Lightning Infill for the infill areas in that mesh. The infill areas must
-     * already be calculated at this point.
+     * already be calculated at this point. region_config is a region printing
+     * this infill; its density must be above zero.
      */
-    explicit Generator(const PrintObject &print_object, const std::function<void()> &throw_on_cancel_callback);
+    explicit Generator(const PrintObject &print_object, const PrintRegionConfig &region_config, const std::function<void()> &throw_on_cancel_callback);
 
     /*!
      * Get a tree of paths generated for a certain layer of the mesh.
