@@ -15,13 +15,14 @@ Read original `AGENTS.md`, the original
 [foundation](merge-foundation.md), [config](config-adapters.md),
 [Preview runtime](preview-runtime.md) and [STEP](step-integration.md) reports.
 No delegation occurred. All evidence below is under
-[`wasm/build/v250-browser-integration`](../../wasm/build/v250-browser-integration/)
-(abbreviated `OUT`).
+`wasm/build/v250-browser-integration` (abbreviated `OUT`), which is not in the
+repository.
 
 ## Owned changes
 
 - `wasm/app/vite.config.ts`: add optional `ORCA_PREVIEW_DIR`,
-  `ORCA_PROFILES_DIR` and `ORCA_SETTINGS_DIR`. Both development serving and
+  `ORCA_PROFILES_DIR` and `ORCA_SETTINGS_DIR` (the last two have been removed
+  since; profiles and layout now come from the source). Both development serving and
   production packaging use those same resolved directories. Existing defaults,
   root/`preview/` duplicate assets and static-off behavior remain supported.
 - `wasm/tests/node/asset-packaging.test.mjs`: invoke the real Vite asset plugin

@@ -1,47 +1,26 @@
 # Security Policy
 
-At OrcaSlicer, we are committed to maintaining the security of our ecosystem. Our policy is to ensure that we do not introduce vulnerabilities and that any security issues are addressed promptly and responsibly. We appreciate your help in improving the security of OrcaSlicer and thank you for your responsible disclosure.
-Reporting Security Bugs
+This policy covers WebOrca: the web app and server in `wasm/`, and the changes this repository makes to OrcaSlicer.
 
-## To report a security bug, please follow these guidelines:
+## Report a vulnerability
 
-  * Email Security Bugs:
-        Send an email to the lead maintainer at softfeverever@gmail.com.
-        Include the word "SECURITY" in the subject line of your email.
+Please report it privately on this repository's [security advisory page](https://github.com/nozamdavid/weborca/security/advisories/new).
+You need a GitHub account. Only you and the maintainers can see the report. Please don't open a public issue or
+pull request for it.
 
-  * Response Times:
-        The lead maintainer will acknowledge receipt of your email within one week (7 days).
-        A detailed response will follow within 48 hours, outlining the next steps for handling your report.
-        After the initial reply, the security team will keep you informed about the progress toward a fix and any announcements.
+Include:
 
-  * Information and Collaboration:
-        We may request additional information or guidance as we work on addressing the issue.
+- what an attacker can do, and who is affected
+- the version, commit or address you tested, and the browser
+- the steps to reproduce it, with a sample file if one is needed
+- the server settings that matter, such as the printer clouds or the alpha gate
 
-  * Handling the Report:
-        OrcaSlicer will confirm the problem and determine the affected versions.
-        We will audit the code to find any similar issues and prepare fixes for all releases still under maintenance.
-        Fixes will be released as quickly as possible.
+Leave out real passwords, tokens and printer addresses. Test only on your own server, accounts and printers.
 
-  * Third-Party Modules:
-        Report security issues in third-party modules to the respective maintainer of those modules.
+We answer in the advisory, tell you whether we can confirm the problem, and publish the advisory together with the
+fix. Tell us there if you want to be credited.
 
-## Security Disclosure Guidelines
+## Problems in other projects
 
-When disclosing a vulnerability, please follow these steps to ensure your report is clear and actionable:
-
-  * Provide Detailed Information:
-        Scope: Clearly define the scope of the vulnerability.
-        Potential Impact: Let us know who could be affected by this exploit.
-        Reproduction Steps: Document detailed steps to reproduce the vulnerability.
-
-    Reference OWASP Guidelines:
-        Follow the <a href="https://cheatsheetseries.owasp.org/cheatsheets/Vulnerability_Disclosure_Cheat_Sheet.html">OWASP Vulnerability Disclosure Cheat Sheet</a> for best practices in vulnerability disclosure.
-
-## Security Recommendations
-
-To enhance security when using OrcaSlicer, we recommend following these steps:
-
-  * SEE SOMETHING: If you notice anything suspicious or have concerns, please report it.
-  * SAY SOMETHING: If you have any doubts or need assistance, do not hesitate to contact us.
-
-### Thank you for your commitment to the security of OrcaSlicer. Your efforts help us maintain a safe and reliable ecosystem.
+- A problem that also exists in the desktop app belongs to OrcaSlicer. Follow its [security policy](https://github.com/OrcaSlicer/OrcaSlicer/security/policy). If it affects WebOrca too, report it here as well, so that we can take over the fix.
+- Report a problem in a library to the library's maintainers.

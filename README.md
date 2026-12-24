@@ -11,7 +11,7 @@ WebOrca is under active development. Browser features and printer support vary, 
 
 On your first visit, WebOrca introduces the browser workflow and what the project is working toward. Your browser remembers that you’ve seen the welcome message.
 
-The web interface lives in [wasm/app](wasm/app), with the slicing bridge in [wasm/engine](wasm/engine). The inherited slicing engine is in [src/libslic3r](src/libslic3r).
+The web interface lives in [wasm/app](wasm/app), with the slicing bridge in [wasm/engine](wasm/engine). The inherited slicing engine is in [src/libslic3r](src/libslic3r). To build and run WebOrca, see [wasm/deploy](wasm/deploy/README.md#build-and-run).
 
 ## Credits
 

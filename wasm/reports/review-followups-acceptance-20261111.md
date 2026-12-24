@@ -1,6 +1,6 @@
 # Review followups acceptance — 2026-11-11
 
-Scoped PASS on `fix/weborca-review-followups`. One incremental integrated UI build produced frozen `wasm/build/ui-review-followups-final-20261111`; original candidate untouched. Inventory SHA256: `e6518f371037c319305f65a433f342c624f612e4cbf02cd94129f860b78117d1`. [Inventory](followups-acceptance-20261111/candidate-files.sha256), [verification](followups-acceptance-20261111/candidate-verify.log), [build](followups-acceptance-20261111/build.log).
+Scoped PASS on `fix/weborca-review-followups`. One incremental integrated UI build produced frozen `wasm/build/ui-review-followups-final-20261111`; original candidate untouched. Inventory SHA256: `e6518f371037c319305f65a433f342c624f612e4cbf02cd94129f860b78117d1`. [Inventory](followups-acceptance-20261111/candidate-files.sha256), verification `candidate-verify.log`, build `build.log` (both local only).
 
 Focused scene/group/history/box checks: 21 pass, one optional scheduler comparison skipped; TypeScript and whitespace pass. [Focused log](followups-acceptance-20261111/focused.log). No production source edits, native rebuild, commit or push. All three qualified runtime manifests verified with the qualification environment before packaging. The exact environment/selectors are documented in [worker final](review-preview-worker-final-20261111.md) and retained in the build log. The narrowly changed scene does not justify repeating the prior 733-test classified run (730 pass, three skips).
 

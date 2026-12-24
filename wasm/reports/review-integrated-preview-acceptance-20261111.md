@@ -4,7 +4,7 @@ Result: no Preview/cloud product blocker found in the original frozen candidate.
 
 ## Identity and execution
 
-Branch: `fix/weborca-review-followups`. Candidate: `wasm/build/ui-review-followups-20261111`. Full SHA256 inventory verified before and after acceptance, with every entry OK: [initial](integrated-preview-acceptance-20261111/inventory.log), [final](integrated-preview-acceptance-20261111/inventory-final.log). Inventory SHA256: `36f93718d08527eec23ef0f5265cdebe988ba5f4bdec568ff1f79bf4c51cee11`.
+Branch: `fix/weborca-review-followups`. Candidate: `wasm/build/ui-review-followups-20261111`. Full SHA256 inventory verified before and after acceptance, with every entry OK: initial `inventory.log`, final `inventory-final.log` (the logs named here are local only). Inventory SHA256: `36f93718d08527eec23ef0f5265cdebe988ba5f4bdec568ff1f79bf4c51cee11`.
 
 Read repository AGENTS.md and `/mnt/appdata/workspace/OrcaSlicer/AGENTS.md`, worker-final, worker-implementation, native, native-acceptance, cloud-startup and cloud-final-correctness reports. No source edits, native compilation, UI rebuild, service refresh, commit, push, README or Taproot updates performed.
 
@@ -20,9 +20,9 @@ node --check wasm/reports/integrated-preview-acceptance-20261111/supplement.mjs
 timeout 30s node --test wasm/tests/node/preview-import-overlap.test.mjs wasm/tests/node/preview-worker-client-lifecycle.test.mjs
 ```
 
-Evidence: [integrated run](integrated-preview-acceptance-20261111/run-final.log), [phase/recovery run](integrated-preview-acceptance-20261111/supplement-final.log), [7/7 focused tests](integrated-preview-acceptance-20261111/focused.log). Both harness syntax checks pass. These are observation harnesses; outcomes were reviewed from logged app/worker/store data and screenshots, rather than a comprehensive assertion suite.
+Evidence: integrated run `run-final.log`, phase/recovery run `supplement-final.log`, 7/7 focused tests `focused.log`. Both harness syntax checks pass. These are observation harnesses; outcomes were reviewed from logged app/worker/store data and screenshots, rather than a comprehensive assertion suite.
 
-The first harness incorrectly selected Preview as role button instead of tab. Its owned browser was terminated, allowing finally cleanup; [initial log](integrated-preview-acceptance-20261111/run.log) retains the harness failure. Corrected locator runs reused identical candidate bytes. A supplementary run added phase/store observations because app sliceResult does not expose rendererLoadMs. No production behavior was patched to make the checks pass.
+The first harness incorrectly selected Preview as role button instead of tab. Its owned browser was terminated, allowing finally cleanup; the initial log `run.log` retains the harness failure. Corrected locator runs reused identical candidate bytes. A supplementary run added phase/store observations because app sliceResult does not expose rendererLoadMs. No production behavior was patched to make the checks pass.
 
 ## Integrated observations
 

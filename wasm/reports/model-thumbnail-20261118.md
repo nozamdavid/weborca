@@ -6,7 +6,7 @@ Real appended `<img>` probes in the isolated private HTTPS preview failed both w
 
 Decoded example: WebP 400×300, 11,052 bytes (original PNG 2,639,359 bytes). The previous `.jfif` URL ignores this transform and returns a 3,878,085-byte PNG, 1912×1434, with binary/octet-stream MIME. Generic binary responses now pass through the existing raster signature check and are served with detected image MIME; invalid binary still fails. This concrete CDN behavior required the additional focused assertions.
 
-`node --check` passed for server.mjs and model-thumbnail.mjs; the 8 existing image/catalog tests pass with fixed upstream query and valid/invalid binary assertions ([log](model-thumbnail-20261118/webp-tests.log)). Real lazy scrolling at desktop 1280×800 and mobile 390×844 decoded 24/24 covers: 23 widths of 400 and the PNG fallback at 1912; document widths equal viewport widths; crossOriginIsolated true.
+`node --check` passed for server.mjs and model-thumbnail.mjs; the 8 existing image/catalog tests pass with fixed upstream query and valid/invalid binary assertions (`webp-tests.log`, local only). Real lazy scrolling at desktop 1280×800 and mobile 390×844 decoded 24/24 covers: 23 widths of 400 and the PNG fallback at 1912; document widths equal viewport widths; crossOriginIsolated true.
 
 Private deployment uses frozen `wasm/build/model-thumbnail-webp-server-20261118` and override 98; existing frontend/index/runtime reused with no frontend build. [Rollout](model-thumbnail-20261118/webp-rollout.sh) verifies the served index against the existing candidate; [rollback](model-thumbnail-20261118/webp-rollback.sh) removes only 98, restoring the prior 97 server. Initial transient proxy 502 recovered through retry. [WebP headers](model-thumbnail-20261118/webp.headers), [decoded WebP](model-thumbnail-20261118/cover.webp), [JFIF upstream headers](model-thumbnail-20261118/jfif-upstream.headers), [PNG response headers](model-thumbnail-20261118/jfif-webp.headers). Taproot milestone 11QrSirCgVy1q2 updated with follow-up evidence.
 
@@ -20,13 +20,13 @@ The app server route `/_model-thumbnail?url=...` accepts GET only, HTTPS exact m
 
 Validation:
 
-- `node --test wasm/tests/node/model-thumbnail.test.mjs wasm/tests/node/model-browser.test.mjs wasm/tests/node/bambu-account.test.mjs wasm/tests/node/bambu-cloud-client.test.mjs wasm/tests/node/makerworld-relay.test.mjs`: 22 pass ([log](model-thumbnail-20261118/tests.log)). Restrictions, invalid MIME/signatures, redirect responses, declared/streamed oversize, caching and mislabeled PNG covered.
+- `node --test wasm/tests/node/model-thumbnail.test.mjs wasm/tests/node/model-browser.test.mjs wasm/tests/node/bambu-account.test.mjs wasm/tests/node/bambu-cloud-client.test.mjs wasm/tests/node/makerworld-relay.test.mjs`: 22 pass (`tests.log`, local only). Restrictions, invalid MIME/signatures, redirect responses, declared/streamed oversize, caching and mislabeled PNG covered.
 - `node --check wasm/deploy/server.mjs`, `node --check wasm/deploy/model-thumbnail.mjs`, `npm run check:locales` (22 catalogs), `npx tsc --noEmit` pass.
 - One integrated UI Vite build passed in 7s, temporary config excluding only native asset packaging then removed. Existing native runtime retained; prior missing runtime identity packaging constraint and bundle warnings remain. Server corrections reused the same UI candidate without rebuilding.
 - Real canonical HTTPS browser `/models`: 2,339,502 total, 24 cards, sequential lazy scroll and decode. Desktop 1280×800: 23 decoded, natural widths 618–1920, render widths about 231.6px, no overflow, crossOriginIsolated true. Mobile 390×844: same 23 decoded, render width 356px, document width 390px, isolation true. [Desktop](model-thumbnail-20261118/desktop.png), [mobile](model-thumbnail-20261118/mobile.png).
 - One live JFIF is served by CDN as `binary/octet-stream`; rejected with 502, readable placeholder retained. Full 24/24 pixel availability is not claimed.
 - Filter/download/session paths unchanged except thumbnail mapping; focused regressions pass. Live authenticated download was not repeated.
-- [Runtime manifest](model-thumbnail-20261118/runtime.sha256) and [verification](model-thumbnail-20261118/runtime-check.log) preserve every non-index/assets file from the canonical base; old hashed assets retained. Served index equals candidate. [PNG headers](model-thumbnail-20261118/thumbnail.headers), [corrected JPEG-label headers](model-thumbnail-20261118/jpeg.headers).
+- [Runtime manifest](model-thumbnail-20261118/runtime.sha256) and verification (`runtime-check.log`, local only) preserve every non-index/assets file from the canonical base; old hashed assets retained. Served index equals candidate. [PNG headers](model-thumbnail-20261118/thumbnail.headers), [corrected JPEG-label headers](model-thumbnail-20261118/jpeg.headers).
 
 Index SHA-256 `4b483ff1c3e84c38ffb9be7fa25fa0ba79c497f89be01d8ad622d0d6f3bd0e6d`.
 

@@ -38,17 +38,17 @@ whitespace and Git checks only; it does not rerun builds or acceptance suites.
 
 ## Immutable candidate and inputs
 
-Exact candidate: [wasm/build/v250-browser-integration/candidate-gated](../../wasm/build/v250-browser-integration/candidate-gated/),
-recursively nonwritable. The following evidence is **ignored local evidence**,
-not source-controlled artifacts or a portable release package:
+Exact candidate: `wasm/build/v250-browser-integration/candidate-gated`,
+recursively nonwritable. The following evidence is **ignored local evidence**
+in `wasm/build/v250-browser-integration`, not source-controlled artifacts or a
+portable release package:
 
-- [Build inputs](../../wasm/build/v250-browser-integration/build-inputs.env)
-  and [input manifest](../../wasm/build/v250-browser-integration/input.sha256),
+- Build inputs `build-inputs.env` and input manifest `input.sha256`,
   manifest SHA256 `a67c9fca29a99079289ea919bff7f3d7e8922dcc975e0459fbfd92142e85290d`.
-- [Candidate manifest](../../wasm/build/v250-browser-integration/candidate.sha256),
+- Candidate manifest `candidate.sha256`,
   SHA256 `d666a64185fbe5801c8a6f955fa10e708672cd7d792c7b8fff863ac0e32089d8`;
-  [final manifest verification](../../wasm/build/v250-browser-integration/candidate-final.log).
-- [Build script](../../wasm/build/v250-browser-integration/build-candidate.sh)
+  final manifest verification `candidate-final.log`.
+- Build script `build-candidate.sh`
   binds source/data/module inputs, packages once, compares exact bytes and
   freezes outputs. Retries used this same candidate.
 
@@ -84,7 +84,7 @@ The accepted configure uses `SLIC3R_GUI=OFF`, `SLIC3R_CAD=OFF`,
 `ORCA_WASM_PREVIEW=ON`, `ORCA_WASM_SIZE_TIERS=ON`, `ORCA_WASM_NOLOG=ON` and
 `ORCA_WASM_MESH_BOOLEAN_OPTIMIZATION=-O1`. OCCT, OpenCV, Assimp, Draco,
 OpenSSL and FreeType are disabled in the main engine. The complete
-[configure script](../../wasm/build/v250-core-evidence/configure-wasm.sh)
+configure script (`wasm/build/v250-core-evidence/configure-wasm.sh`, local only)
 and [core report](dependency-core.md) record flags, prefix roots and commands.
 Heavy validation used the serialized 2 GiB, zero-swap runner. STEP uses its
 separate patched OCCT prefix `wasm/build/prefix-v250-occt-step` and isolated

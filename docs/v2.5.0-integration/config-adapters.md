@@ -29,10 +29,10 @@ Worktree: `/home/david/.t3/worktrees/OrcaSlicer/t3-c8aa6ae1`, base `709ff3ecd098
 | `node --check` for the six changed test files | Pass. |
 | Production-store action extraction/transformation | Pass after correcting the new restore helper's extraction boundary. |
 | Existing six pure slot/vector tests, selected with `--test-name-pattern` | 6 passed; these do not load or qualify a native module. |
-| Fresh memory64 Engine.cpp and ConfigRules.cpp translation units | Pass via core owner's serialized 2 GiB runner. [Log](../../wasm/build/v250-core-evidence/engine-adapter-units.log), peak 1,225,379,840 bytes, zero swap. Existing TextOps/ObjectOps PlateData tag warning only. |
-| ObjectOps.cpp after shared-Z flag migration | Pass in [engine-objects-fixed.log](../../wasm/build/v250-core-evidence/engine-objects-fixed.log), before that batch reached the subsequent PaintTools argument failure. PlateOps/PaintOps also compiled unchanged. |
-| PaintToolsOps.cpp with vertical-up argument | Pass in [engine-objects-final.log](../../wasm/build/v250-core-evidence/engine-objects-final.log), before the subsequent removed RepairOps API failure. |
-| RepairOps.cpp with native MeshRepair API | Initial pass in [repair-adapter.log](../../wasm/build/v250-core-evidence/repair-adapter.log); subsequent S2 compile/link/runtime evidence below covers the no-op annotation fix. |
+| Fresh memory64 Engine.cpp and ConfigRules.cpp translation units | Pass via core owner's serialized 2 GiB runner. Log `wasm/build/v250-core-evidence/engine-adapter-units.log` (this folder is local only), peak 1,225,379,840 bytes, zero swap. Existing TextOps/ObjectOps PlateData tag warning only. |
+| ObjectOps.cpp after shared-Z flag migration | Pass in `engine-objects-fixed.log`, before that batch reached the subsequent PaintTools argument failure. PlateOps/PaintOps also compiled unchanged. |
+| PaintToolsOps.cpp with vertical-up argument | Pass in `engine-objects-final.log`, before the subsequent removed RepairOps API failure. |
+| RepairOps.cpp with native MeshRepair API | Initial pass in `repair-adapter.log`; subsequent S2 compile/link/runtime evidence below covers the no-op annotation fix. |
 | `git diff --check` over owned changed files | Pass. |
 | Merged-source pack/layout generation | Pass; paths below. |
 
