@@ -484,7 +484,7 @@ export function createOctoEverywhereGateway(options: OctoEverywhereOptions = {})
           : text(req.headers['x-octoeverywhere-native-key'], 4096);
         await relay(req, res, {
           target, app: false, authHeader, nativeKey, secrets: extractSecrets({ authHeader, nativeKey }),
-          path: path + url.search, method, raw: !['GET', 'HEAD'].includes(method),
+          path: path + url.search, method, raw: ['POST', 'PUT'].includes(method),
           stream: false, maxBytes: FILE_LIMIT, streamMs: STREAM_MS
         });
         return true;

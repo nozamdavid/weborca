@@ -1,8 +1,21 @@
 import { spawn } from 'node:child_process';
+// The app shows no relayed image larger than this.
+const MAX_SIDE = 300;
+// The limits below cap PNG and JPEG near this size too, but do not cover the memory of the WebP decoder.
+const MAX_WEBP_PIXELS = 16_000_000;
+/** Width and height from the lossy, lossless or extended header of a WebP. */
+function webpSize(body) {
+  const kind = body.toString('ascii', 12, 16);
+  if (kind === 'VP8X') return [body.readUIntLE(24, 3) + 1, body.readUIntLE(27, 3) + 1];
+  if (kind === 'VP8L') return [(body.readUInt32LE(21) & 0x3fff) + 1, (body.readUInt32LE(21) >>> 14 & 0x3fff) + 1];
+  // A lossy key frame starts with these three bytes.
+  if (kind !== 'VP8 ' || body.readUIntBE(23, 3) !== 0x9d012a) throw new Error('Invalid WebP');
+  return [body.readUInt16LE(26) & 0x3fff, body.readUInt16LE(28) & 0x3fff];
+}
 // Decode and fit even when the CDN ignores its transform (notably JFIF).
-function normalize(body) {
+function normalize(body, format) {
   return new Promise((resolve, reject) => {
-    const child = spawn('/usr/bin/convert', ['-limit', 'memory', '64MiB', '-limit', 'map', '128MiB', '-limit', 'disk', '128MiB', '-limit', 'time', '10', '-[0]', '-auto-orient', '-thumbnail', '300x300>', '-strip', 'webp:-']);
+    const child = spawn('/usr/bin/convert', ['-limit', 'memory', '64MiB', '-limit', 'map', '128MiB', '-limit', 'disk', '128MiB', '-limit', 'time', '10', `${format}:-[0]`, '-auto-orient', '-thumbnail', `${MAX_SIDE}x${MAX_SIDE}>`, '-strip', 'webp:-']);
     const chunks = []; let size = 0;
     const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
     child.stdout.on('data', chunk => { size += chunk.length; if (size > 1024 * 1024) child.kill('SIGKILL'); else chunks.push(chunk); });
@@ -26,7 +39,7 @@ export function thumbnailUrl(value) {
 }
 export function createThumbnailHandler(fetchImage = fetch) {
   const cache = new Map();
-  let bytes = 0, active = 0;
+  let bytes = 0, active = 0, converting = Promise.resolve();
   const waiting = [];
   const limit = 24 * 1024 * 1024, budget = 64 * 1024 * 1024;
   return async (req, res) => {
@@ -69,9 +82,15 @@ export function createThumbnailHandler(fetchImage = fetch) {
         type = body.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) ? 'image/png' : body[0] === 255 && body[1] === 216 && body[2] === 255 ? 'image/jpeg' : /^GIF8[79]a$/.test(body.toString('ascii', 0, 6)) ? 'image/gif' : body.toString('ascii', 0, 4) === 'RIFF' && body.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp' : undefined;
         if (!type) throw new Error();
         // MakerWorld already returns a bounded 300px WebP for the transformed
-        // URL. Keep it directly so the deployment does not require ImageMagick.
-        if (type !== 'image/webp') {
-          body = await normalize(body);
+        // URL. Keep a small WebP directly; Printables also sends larger ones.
+        const [width, height] = type === 'image/webp' ? webpSize(body) : [];
+        if (width * height > MAX_WEBP_PIXELS) throw new Error();
+        if (type !== 'image/webp' || width > MAX_SIDE || height > MAX_SIDE) {
+          // One at a time: a photo takes up to 150 MB, and the container has 512 MB.
+          const source = body, format = type.slice('image/'.length);
+          const result = converting.then(() => normalize(source, format));
+          converting = result.catch(() => {});
+          body = await result;
           type = 'image/webp';
         }
         entry = { body, type, expires: Date.now() + 300000 };

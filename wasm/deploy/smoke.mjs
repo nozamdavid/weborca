@@ -21,7 +21,7 @@ function request(path, hostname = host) {
   });
 }
 const previewAssets = new Map();
-for (const path of ['/', '/calibration', '/engine/orca_engine.mjs', '/engine/orca_engine.wasm', '/engine/step/step_tessellate.mjs', '/engine/step/step_tessellate.wasm', '/engine-worker.js', '/step-worker.js', '/orca_preview.js', '/orca_preview.wasm', '/preview/orca_preview.js', '/preview/orca_preview.wasm', '/profiles/index.json', '/settings/layout.json']) {
+for (const path of ['/', '/calibration', '/engine/orca_engine.mjs', '/engine/orca_engine.wasm', '/engine/memory64/orca_engine.mjs', '/engine/memory64/orca_engine.wasm', '/engine/wasm32/orca_engine.mjs', '/engine/wasm32/orca_engine.wasm', '/engine/step/step_tessellate.mjs', '/engine/step/step_tessellate.wasm', '/engine-worker.js', '/step-worker.js', '/orca_preview.js', '/orca_preview.wasm', '/preview/orca_preview.js', '/preview/orca_preview.wasm', '/preview/wasm32/orca_preview.js', '/preview/wasm32/orca_preview.wasm', '/profiles/index.json', '/settings/layout.json']) {
   const res = await request(path);
   assert.equal(res.status, 200, path);
   assert.equal(res.headers['cross-origin-opener-policy'], 'same-origin', path);

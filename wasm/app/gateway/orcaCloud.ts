@@ -8,6 +8,8 @@ export const MAX_PUSH_BYTES = 1_048_576;
 const AUTH = 'https://auth.orcaslicer.com';
 const API = 'https://api.orcaslicer.com';
 const TTL = 300_000;
+const MAX_CLIENTS = 10_000;
+const UNUSED_SESSION = 30 * 86_400_000;
 export interface OrcaCloudOptions {
   enabled: boolean;
   presetWrites?: boolean;
@@ -20,7 +22,7 @@ export interface OrcaCloudOptions {
 interface Session { access: string; refresh: string; expires: number; accountId: string }
 interface Flow { state: string; verifier: string; expires: number; callback: string }
 export interface CloudIdentity { origin: string; credential: string }
-interface Client { identity: CloudIdentity; flow?: Flow; session?: Session; queue: Promise<unknown>; generation: number; outcome?: string }
+interface Client { identity: CloudIdentity; flow?: Flow; session?: Session; queue: Promise<unknown>; queued: number; used: number; generation: number; outcome?: string }
 
 export function callbackUrl(value: string): URL {
   let url: URL;
@@ -53,18 +55,33 @@ export function createOrcaCloudBridge(options: OrcaCloudOptions) {
   const request = options.fetch ?? fetch;
   const now = options.now ?? Date.now;
   const clients = new Map<string, Client>();
-  const client = (identity: CloudIdentity) => {
+  /** Drops browsers without a session, a sign-in or queued work. The second TTL lets the app read how a sign-in ended. */
+  const makeRoom = () => {
+    for (const [key, c] of clients) if (!c.session && !c.queued && c.used + 2 * TTL <= now()) clients.delete(key);
+    if (clients.size < MAX_CLIENTS) return;
+    for (const [key, c] of clients) if (!c.queued && c.used + UNUSED_SESSION <= now()) clients.delete(key);
+    if (clients.size >= MAX_CLIENTS) throw new GatewayError(503, 'Too many Orca Cloud sign-ins. Try again in a few minutes.');
+  };
+  /** Only starting a sign-in stores a new browser. Any other request from an unknown one gets a blank record. */
+  const client = (identity: CloudIdentity, store = false) => {
     if (!identity || typeof identity.origin !== 'string' || typeof identity.credential !== 'string' || !/^[a-f0-9]{64}$/.test(identity.credential)) {
       throw new GatewayError(401, 'A valid Orca browser session credential is required.');
     }
     const key = createHash('sha256').update(JSON.stringify([identity.origin, identity.credential])).digest('hex');
     let c = clients.get(key);
-    if (!c) { c = { identity: { ...identity }, queue: Promise.resolve(), generation: 0 }; clients.set(key, c); }
+    if (!c) {
+      c = { identity: { ...identity }, queue: Promise.resolve(), queued: 0, used: 0, generation: 0 };
+      if (store) { makeRoom(); clients.set(key, c); }
+    }
+    c.used = now();
     return c;
   };
   const serial = <T>(c: Client, work: () => Promise<T>): Promise<T> => {
+    c.queued++;
     const result = c.queue.then(work, work);
-    c.queue = result.then(() => {}, () => {});
+    // A sign-in can start long after it was requested, so its time counts from when the work ends.
+    const done = () => { c.queued--; c.used = now(); };
+    c.queue = result.then(done, done);
     return result;
   };
   function enabled() { if (!options.enabled) throw new GatewayError(403, 'Orca Cloud bridge is disabled.'); }
@@ -117,7 +134,7 @@ export function createOrcaCloudBridge(options: OrcaCloudOptions) {
     if (!['google', 'apple', 'github'].includes(provider)) throw new GatewayError(400, 'Unsupported OAuth provider.');
     if (!options.callback) throw new GatewayError(409, 'Configure a registered callback before signing in.');
     const callback = callbackUrl(options.callback);
-    const c = client(identity);
+    const c = client(identity, true);
     return serial(c, async () => {
     if (c.session) throw new GatewayError(409, 'Sign out before changing accounts.');
     const state = randomBytes(16).toString('hex');
@@ -174,7 +191,8 @@ export function createOrcaCloudBridge(options: OrcaCloudOptions) {
       return status(identity);
     });
   }
-  async function api(identity: CloudIdentity, accountId: string, method: string, path: string, body?: unknown) {
+  /** `left` tells whether the visitor is gone. A preset request that is still waiting then is not sent anymore. */
+  async function api(identity: CloudIdentity, accountId: string, method: string, path: string, body?: unknown, left = () => false) {
     enabled();
     const url = apiPath(method, path, !!options.presetWrites);
     const serialized = body === undefined ? undefined : JSON.stringify(body);
@@ -192,7 +210,10 @@ export function createOrcaCloudBridge(options: OrcaCloudOptions) {
     return serial(c, async () => {
       if (!c.session || c.session.accountId !== accountId) throw new GatewayError(401, 'Orca Cloud account changed.');
       if (c.session.expires <= now() + 30_000) await refresh(c);
-      const send = () => upstream(url, { method, headers: { Authorization: `Bearer ${c.session!.access}`, ...(serialized ? { 'content-type': 'application/json' } : {}) }, body: serialized });
+      const send = () => {
+        if (left()) throw new GatewayError(499, 'Request closed.');
+        return upstream(url, { method, headers: { Authorization: `Bearer ${c.session!.access}`, ...(serialized ? { 'content-type': 'application/json' } : {}) }, body: serialized });
+      };
       let response = await send();
       if (response.status === 401) { await refresh(c); response = await send(); }
       if (response.status === 401) { c.session = undefined; throw new GatewayError(401, 'Orca Cloud sign-in rejected.'); }
@@ -211,17 +232,19 @@ export function createOrcaCloudBridge(options: OrcaCloudOptions) {
       if (req.headers.origin !== origin || req.headers['x-orca-cloud'] !== '1') throw new GatewayError(403, 'Orca Cloud requires an allowed app Origin and request header.');
       const identity = { origin, credential: req.headers['x-orca-cloud-session'] as string };
       client(identity); // Reject missing/malformed credentials before reading any request body.
-      let body = '';
-      for await (const chunk of req) { body += chunk; if (Buffer.byteLength(body) > MAX_PUSH_BYTES + 4096) throw new GatewayError(413, 'Request too large.'); }
+      // Decoded as a whole: a character can be split between two chunks.
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req) { size += chunk.length; if (size > MAX_PUSH_BYTES + 4096) throw new GatewayError(413, 'Request too large.'); chunks.push(chunk); }
       let data: Record<string, any> = {};
-      try { if (body) data = JSON.parse(body); } catch { throw new GatewayError(400, 'Invalid request JSON.'); }
+      try { if (size) data = JSON.parse(Buffer.concat(chunks).toString()); } catch { throw new GatewayError(400, 'Invalid request JSON.'); }
       const route = `${req.method} ${req.url}`;
       let result: unknown;
       if (route === 'GET /_orca-cloud/status') result = status(identity);
       else if (route === 'POST /_orca-cloud/begin') result = await begin(identity, data.provider);
       else if (route === 'POST /_orca-cloud/complete') result = await complete(identity, data.callbackUrl);
       else if (route === 'POST /_orca-cloud/logout') result = await logout(identity);
-      else if (route === 'POST /_orca-cloud/api') result = await api(identity, data.accountId, data.method, data.path, data.body);
+      else if (route === 'POST /_orca-cloud/api') result = await api(identity, data.accountId, data.method, data.path, data.body, () => res.destroyed);
       else throw new GatewayError(404, 'Unknown Orca Cloud route.');
       res.end(JSON.stringify(result));
     } catch (error) {

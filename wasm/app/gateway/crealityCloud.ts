@@ -19,7 +19,7 @@
  */
 import * as http from 'node:http';
 import * as https from 'node:https';
-import { configFromEnv } from './policy.ts';
+import { announcesBody, configFromEnv } from './policy.ts';
 import type { GatewayConfig } from './policy.ts';
 
 export interface CrealityCloudGatewayOptions extends GatewayConfig {
@@ -174,7 +174,11 @@ export async function handleCrealityCloudRequest(
     }
   }
 
-  // 4. Read body with limit for POST requests
+  // 4. Read body with limit for POST requests; the allowlisted GETs have none
+  if (method === 'GET' && announcesBody(req.headers)) {
+    fail(res, 400, 'Unexpected request body.');
+    return false;
+  }
   let bodyBuffer: Buffer | undefined;
   if (method === 'POST') {
     const chunks: Buffer[] = [];
@@ -250,7 +254,8 @@ export async function handleCrealityCloudRequest(
     reqHeaders['content-length'] = bodyBuffer.length;
   }
 
-  // 7. Execute upstream request
+  // 7. Execute upstream request, unless the visitor left while the body was read
+  if (res.destroyed) return false;
   const requestFn: typeof https.request = targetProtocol === 'http' ? http.request : https.request;
   return new Promise<boolean>((resolve) => {
     const creq = requestFn(
@@ -295,10 +300,6 @@ export async function handleCrealityCloudRequest(
       }
     });
 
-    if (bodyBuffer) {
-      creq.end(bodyBuffer);
-    } else {
-      req.pipe(creq);
-    }
+    creq.end(bodyBuffer);
   });
 }

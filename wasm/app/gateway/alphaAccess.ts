@@ -3,6 +3,7 @@ import type { Duplex } from 'node:stream';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync,
   renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { BlockList, isIP } from 'node:net';
 import path from 'node:path';
 
 type Invite = { id: string; email: string; username: string; note: string; createdAt: string;
@@ -112,6 +113,7 @@ export function createAlphaAccess({ env = process.env, webRoot, forbiddenDataRoo
       }
     }
   }
+  const proxies = new BlockList(); // ORCA_TRUSTED_PROXY; only these may name the client in X-Forwarded-For.
   const attempts = new Map<string, { start: number; count: number }>();
   let total = { start: now(), count: 0 };
 
@@ -149,6 +151,14 @@ export function createAlphaAccess({ env = process.env, webRoot, forbiddenDataRoo
           !(origin.protocol === 'https:' || (origin.protocol === 'http:' &&
             ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)))) throw new Error();
     } catch { throw new Error('Alpha requires a canonical ORCA_PUBLIC_ORIGIN (HTTPS or HTTP loopback)'); }
+    for (const entry of (env.ORCA_TRUSTED_PROXY || '').split(',').map(value => value.trim()).filter(Boolean)) {
+      const [, address, prefix] = /^([\da-f.:]+)(?:\/(\d+))?$/i.exec(entry) ?? [];
+      const type = isIP(address) === 6 ? 'ipv6' : 'ipv4';
+      try {
+        if (prefix) proxies.addSubnet(address, Number(prefix), type);
+        else proxies.addAddress(address, type);
+      } catch { throw new Error('ORCA_TRUSTED_PROXY must list IP addresses or CIDR ranges'); }
+    }
     password = env.ORCA_ALPHA_ADMIN_PASSWORD || '';
     if (!password.trim()) throw new Error('Alpha requires env-only ORCA_ALPHA_ADMIN_PASSWORD');
     file = env.ORCA_ALPHA_DATA_FILE || '';
@@ -205,16 +215,24 @@ export function createAlphaAccess({ env = process.env, webRoot, forbiddenDataRoo
   function cookie(res: ServerResponse, raw: string, isAdmin: boolean, seconds: number) {
     res.setHeader('Set-Cookie', `${isAdmin ? 'orca_alpha_admin' : 'orca_alpha'}=${raw}; HttpOnly; SameSite=Strict; Path=${isAdmin ? '/_alpha' : '/'}; Max-Age=${seconds}${origin.protocol === 'https:' ? '; Secure' : ''}`);
   }
+  /** Behind trusted proxies, the client is the last forwarded address that is not a trusted proxy itself. */
+  function clientAddress(req: IncomingMessage) {
+    let address = req.socket.remoteAddress || 'unknown';
+    const hops = String(req.headers['x-forwarded-for'] ?? '').split(',').map(hop => hop.trim());
+    while (isIP(address) && proxies.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4') && isIP(hops.at(-1) ?? '')) address = hops.pop()!;
+    return address;
+  }
   function rate(req: IncomingMessage, res: ServerResponse) {
     const time = now();
     if (time - total.start >= 900000) { total = { start: time, count: 0 }; attempts.clear(); }
-    const address = req.socket.remoteAddress || 'unknown';
+    const address = clientAddress(req);
     let entry = attempts.get(address);
     if (!entry || time - entry.start >= 900000) {
       entry = { start: time, count: 0 };
       if (attempts.size < 1024) attempts.set(address, entry);
     }
-    if (++total.count > 100 || ++entry.count > 10) {
+    // A refused client stops counting towards the total, so it cannot lock everyone else out.
+    if (++entry.count > 10 || ++total.count > 100) {
       res.setHeader('Retry-After', '900'); error(res, 429, 'Too many attempts'); return false;
     }
     return true;
@@ -366,6 +384,8 @@ export function createAlphaAccess({ env = process.env, webRoot, forbiddenDataRoo
     }
     const session = resourceSession(req);
     if (session) { own(session, res); return true; }
+    // Tells the app that this 401 is not from a printer cloud: it ends no sign-in there.
+    res.setHeader('X-Orca-Tester-Session', 'required');
     error(res, 401, 'Tester session required'); return false;
   }
   async function guard(req: IncomingMessage, res: ServerResponse,

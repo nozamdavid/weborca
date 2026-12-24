@@ -1,11 +1,12 @@
 # syntax=docker/dockerfile:1
-# Build from the repository root; package the already-built Release WASM engines.
-FROM node:22-bookworm-slim AS build
+# Build from the repository root after wasm/scripts/build_all.sh. This packages the engines, previews and
+# STEP module it built, and fails when one of them does not match the source in the build context.
+# Pinned so a rebuild gets the Node version that was tested. Raise the digest to take Node and Debian updates.
+ARG NODE_IMAGE=node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+# The app is built for one embedder policy, and the server has to send the same one. Both stages use this value.
+ARG VITE_COEP=credentialless
+FROM ${NODE_IMAGE} AS build
 WORKDIR /workspace/wasm/app
-ARG WASM_ARCH=64
-ARG WASM_CFLAGS="-sMEMORY64=1 -pthread -fwasm-exceptions -O2"
-ARG ORCA_EMSCRIPTEN_VERSION=6.0.11
-ENV WASM_ARCH=${WASM_ARCH} WASM_CFLAGS=${WASM_CFLAGS} ORCA_EMSCRIPTEN_VERSION=${ORCA_EMSCRIPTEN_VERSION}
 COPY wasm/app/package.json wasm/app/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY wasm/app/ ./
@@ -23,23 +24,21 @@ COPY wasm/step/ /workspace/wasm/step/
 COPY wasm/deps/ /workspace/wasm/deps/
 COPY wasm/scripts/ /workspace/wasm/scripts/
 COPY wasm/build/runtime-identities/ /workspace/wasm/build/runtime-identities/
-COPY wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs wasm/build/orca-wasm64/wasm/engine/orca_engine.wasm /workspace/wasm/build/orca-wasm64/wasm/engine/
-COPY wasm/build/orca-wasm32/wasm/engine/orca_engine.mjs wasm/build/orca-wasm32/wasm/engine/orca_engine.wasm wasm/build/orca-wasm32/wasm/engine/runtime-manifest.json /workspace/wasm/build/orca-wasm32/wasm/engine/
-COPY wasm/build/orca-wasm64-8gb/wasm/engine/orca_engine.mjs wasm/build/orca-wasm64-8gb/wasm/engine/orca_engine.wasm wasm/build/orca-wasm64-8gb/wasm/engine/runtime-manifest.json /workspace/wasm/build/orca-wasm64-8gb/wasm/engine/
-COPY wasm/build/step-module/step_tessellate.mjs wasm/build/step-module/step_tessellate.wasm wasm/build/step-module/*.txt /workspace/wasm/build/step-module/
-COPY wasm/build/orca-wasm64-preview/wasm/preview/orca_preview.js wasm/build/orca-wasm64-preview/wasm/preview/orca_preview.wasm /workspace/wasm/build/orca-wasm64-preview/wasm/preview/
-COPY wasm/build/orca-wasm64/wasm/engine/runtime-manifest.json /workspace/wasm/build/orca-wasm64/wasm/engine/
-COPY wasm/build/step-module/runtime-manifest.json /workspace/wasm/build/step-module/
-COPY wasm/build/orca-wasm64-preview/wasm/preview/runtime-manifest.json /workspace/wasm/build/orca-wasm64-preview/wasm/preview/
-COPY wasm/build/web/profiles/ /workspace/wasm/build/web/profiles/
-COPY wasm/build/settings/layout.json /workspace/wasm/build/settings/layout.json
-COPY resources/calib/ /workspace/resources/calib/
-COPY resources/handy_models/ /workspace/resources/handy_models/
+# Dockerfile.dockerignore lets only the modules, their manifests and the OCCT licenses through.
+COPY wasm/build/orca-wasm64/wasm/engine/ /workspace/wasm/build/orca-wasm64/wasm/engine/
+COPY wasm/build/orca-wasm64-8gb/wasm/engine/ /workspace/wasm/build/orca-wasm64-8gb/wasm/engine/
+COPY wasm/build/orca-wasm32/wasm/engine/ /workspace/wasm/build/orca-wasm32/wasm/engine/
+COPY wasm/build/orca-wasm64-preview/wasm/preview/ /workspace/wasm/build/orca-wasm64-preview/wasm/preview/
+COPY wasm/build/orca-wasm32-preview/wasm/preview/ /workspace/wasm/build/orca-wasm32-preview/wasm/preview/
+COPY wasm/build/step-module/ /workspace/wasm/build/step-module/
+# The app build packs the printer profiles and the settings layout from the source.
+COPY wasm/settings/ /workspace/wasm/settings/
+COPY resources/ /workspace/resources/
 ARG MOBILE_SLICE_STEPS=layer_height,wall_loops,sparse_infill_density,sparse_infill_pattern,enable_support,support_type
 ENV MOBILE_SLICE_STEPS=${MOBILE_SLICE_STEPS}
 ARG VITE_ALPHA_GATE_ENABLED=0
 ENV VITE_ALPHA_GATE_ENABLED=${VITE_ALPHA_GATE_ENABLED}
-ARG VITE_COEP=credentialless
+ARG VITE_COEP
 ENV VITE_COEP=${VITE_COEP}
 ARG VITE_MODEL_CATALOG_API_URL=
 ENV VITE_MODEL_CATALOG_API_URL=${VITE_MODEL_CATALOG_API_URL}
@@ -48,28 +47,12 @@ COPY wasm/deploy/Dockerfile /workspace/wasm/deploy/Dockerfile
 RUN npm run build
 COPY wasm/deploy/precompress.mjs /workspace/wasm/deploy/precompress.mjs
 RUN node /workspace/wasm/deploy/precompress.mjs dist
-RUN node --input-type=module <<'JS'
-import assert from 'node:assert/strict';
-import { readFileSync, statSync } from 'node:fs';
-const required = [
-  'engine/orca_engine.mjs', 'engine/orca_engine.wasm',
-  'engine/step/step_tessellate.mjs', 'engine/step/step_tessellate.wasm', 'step-worker.js',
-  'orca_preview.js', 'orca_preview.wasm',
-  'preview/orca_preview.js', 'preview/orca_preview.wasm',
-  'profiles/index.json', 'settings/layout.json', 'engine-worker.js', 'orca-cloud-bridge.mjs', 'printer-cloud-bridge.mjs', 'octoeverywhere-bridge.mjs', 'alpha-access.mjs'
-];
-for (const file of required) {
-  const info = statSync(`dist/${file}`);
-  assert.ok(info.isFile() && info.size > 0, `Missing packaged asset: ${file}`);
-}
-for (const file of ['orca_preview.js', 'orca_preview.wasm']) {
-  assert.deepEqual(readFileSync(`dist/${file}`), readFileSync(`dist/preview/${file}`),
-    `Preview aliases differ: ${file}`);
-}
-JS
 
-FROM node:22-bookworm-slim AS web
-ENV NODE_ENV=production ORCA_HOST=weborca.noz.am
+FROM ${NODE_IMAGE} AS web
+ARG VITE_COEP
+ENV NODE_ENV=production ORCA_HOST=weborca.noz.am ORCA_COEP=${VITE_COEP}
+# The model thumbnail relay converts PNG, JPEG, GIF and large WebP images with /usr/bin/convert.
+RUN apt-get update && apt-get install -y --no-install-recommends imagemagick && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build --chown=node:node /workspace/wasm/app/dist/ ./dist/
 COPY --chown=node:node wasm/deploy/server.mjs ./server.mjs

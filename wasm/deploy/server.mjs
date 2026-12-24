@@ -7,6 +7,7 @@ import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { brotliCompress, constants as zc, gzip } from 'node:zlib';
+import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -95,14 +96,15 @@ const brotli = promisify(brotliCompress);
 const gz = promisify(gzip);
 // Compressed once per file version and kept in memory: the engine is 30 MB, so compressing per request would be far too slow.
 const compressed = new Map();
-let enginePair;
-// Bind the loader and binary together, including loader-only releases. Hash by
-// stream once per file version; deployment roots are immutable.
-async function engineVersion() {
-  const files = ['orca_engine.mjs', 'orca_engine.wasm'].map(name => path.join(root, 'engine', name));
+const enginePairs = new Map();
+// Bind the loader and binary of each runtime together, including loader-only releases.
+// Hash by stream once per file version; deployment roots are immutable.
+async function engineVersion(directory) {
+  const files = ['orca_engine.mjs', 'orca_engine.wasm'].map(name => path.join(directory, name));
   const infos = await Promise.all(files.map(file => stat(file)));
   const key = infos.map(info => `${info.size}:${info.mtimeMs}:${info.ctimeMs}`).join('|');
-  if (enginePair?.key !== key) {
+  let pair = enginePairs.get(directory);
+  if (pair?.key !== key) {
     const version = (async () => {
       const hash = createHash('sha256');
       for (const file of files) {
@@ -111,10 +113,11 @@ async function engineVersion() {
       }
       return hash.digest('hex');
     })();
-    enginePair = { key, version };
-    version.catch(() => { if (enginePair?.version === version) enginePair = undefined; });
+    pair = { key, version };
+    enginePairs.set(directory, pair);
+    version.catch(() => { if (enginePairs.get(directory)?.version === version) enginePairs.delete(directory); });
   }
-  return enginePair.version;
+  return pair.version;
 }
 function compressedBody(file, info, encoding) {
   const key = `${file}|${info.size}|${info.mtimeMs}|${encoding}`;
@@ -170,7 +173,16 @@ function validateCatalogOrigin(req) {
   }
   return req.headers.origin === publicOrigin.origin;
 }
+const BODY_TIMEOUT_MS = 5 * 60_000;
+const UPLOAD = new RegExp('^(?:PUT /_printer/prusa-connect/[^?]+/files/raw|(?:POST|PUT) /_octoeverywhere/' +
+  '(?:plugin/files/upload|native/(?:server/files/upload|api/files/local|api/v1/files/[^?]+)))(?:\\?|$)');
 const server = http.createServer(async (req, res) => {
+  // Only G-code uploads may use the long requestTimeout set below.
+  if (!UPLOAD.test(`${req.method} ${req.url}`)) {
+    const late = setTimeout(() => { if (!req.complete) req.destroy(); }, BODY_TIMEOUT_MS);
+    late.unref();
+    req.once('close', () => clearTimeout(late));
+  }
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Embedder-Policy', embedderPolicy(coep, req.headers['user-agent']));
   res.setHeader('Vary', 'User-Agent, Accept-Encoding');
@@ -258,8 +270,8 @@ const server = http.createServer(async (req, res) => {
     res.setHeader('Content-Type', mime[path.extname(file).toLowerCase()] || 'application/octet-stream');
     res.setHeader('Last-Modified', info.mtime.toUTCString());
     let pairVersion;
-    if (/^\/engine\/orca_engine\.(?:mjs|wasm)$/.test(pathname)) {
-      const version = pairVersion = await engineVersion();
+    if (/^\/engine\/(?:memory64\/|wasm32\/)?orca_engine\.(?:mjs|wasm)$/.test(pathname)) {
+      const version = pairVersion = await engineVersion(path.dirname(file));
       const requestedVersion = new URL(req.url, 'http://localhost').searchParams.get('v');
       if (requestedVersion && requestedVersion !== version) return reply(res, 409, 'Engine release changed; reload to retry');
       // The alpha guard above must run even for HEAD and conditional requests.
@@ -285,7 +297,7 @@ const server = http.createServer(async (req, res) => {
         res.setHeader('Content-Encoding', encoding);
         res.setHeader('Content-Length', pre.size);
         if (req.method === 'HEAD') return res.end();
-        return void createReadStream(file + ext).on('error', () => res.destroy()).pipe(res);
+        return void pipeline(createReadStream(file + ext), res, () => {});
       }
       const body = await compressedBody(file, info, encoding);
       res.setHeader('Content-Encoding', encoding);
@@ -294,12 +306,16 @@ const server = http.createServer(async (req, res) => {
     }
     res.setHeader('Content-Length', info.size);
     if (req.method === 'HEAD') return res.end();
-    createReadStream(file).on('error', () => res.destroy()).pipe(res);
+    // Unlike pipe(), pipeline() closes the file when the visitor leaves during a download.
+    pipeline(createReadStream(file), res, () => {});
   } catch (error) {
+    if (res.headersSent) return void res.destroy();
     reply(res, error instanceof URIError || error instanceof TypeError ? 400 : 500, 'Could not serve request');
   }
 });
 server.on('upgrade', (req, socket, head) => {
+  // Node removes its own listener before this event; without one, a dropped connection stops the server.
+  socket.on('error', () => socket.destroy());
   if (!allowedHost(req.headers.host)) {
     socket.end('HTTP/1.1 421 Misdirected Request\r\nConnection: close\r\n\r\n');
     return;
@@ -326,6 +342,8 @@ server.on('upgrade', (req, socket, head) => {
   }
   if (!printerCloud.handleUpgrade(req, socket, head)) socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
 });
+// Node's default of five minutes would cut a large G-code file sent over a slow connection.
+server.requestTimeout = 30 * 60_000;
 server.listen(port, bindAddress, () => console.log(`WebOrca staging listening on ${bindAddress}:${port}`));
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   alpha?.close();

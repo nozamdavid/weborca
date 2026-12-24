@@ -12,11 +12,10 @@ import { DEFAULT_COEP } from '../scripts/coep-policy.mjs';
  *    Both `server.headers` (dev) and `preview.headers` (vite preview) inject these headers.
  *
  * 2. Development Mode Asset Serving:
- *    During development (`npm run dev`), we do not duplicate heavy artifacts. A custom
- *    Vite middleware plugin maps:
- *      - `/engine/*`   -> `wasm/build/orca-wasm64/wasm/engine/*` (OCCT-free orca_engine.mjs, orca_engine.wasm)
- *      - `/engine/step/*` -> `wasm/build/step-module/*` (lazily loaded STEP module + OCCT license texts)
- *      - `/preview/*`  -> `wasm/build/orca-wasm64-preview/wasm/preview/*` (orca_preview.js, orca_preview.wasm)
+ *    During development (`npm run dev`), we do not duplicate heavy artifacts. The profiles and the
+ *    settings layout are generated from the source when the server starts. A custom Vite middleware
+ *    plugin maps:
+ *      - `/engine/*`, `/preview/*` and the variants below them -> the directories in `compiledModules`
  *      - `/profiles/*` -> `wasm/build/web/profiles/*` (packed vendor profiles and index.json)
  *      - `/web/*`      -> `wasm/web/*` (orca-engine.js, engine-worker.js, engine-core.js)
  *      - `/resources/calib/*` -> `resources/calib/*` (Draco calibration models)
@@ -29,13 +28,13 @@ import { DEFAULT_COEP } from '../scripts/coep-policy.mjs';
  * 3. Production Build (`vite build`):
  *    To ensure `dist/` is a completely self-contained static site that can be hosted on
  *    any static web server (or tested via `vite preview`), a custom `closeBundle` plugin hook
- *    copies:
- *      - the engine dir above -> `dist/engine`, the STEP module dir -> `dist/engine/step`
- *      - `wasm/build/orca-wasm64-preview/wasm/preview` -> `dist/preview` and root `dist/`
- *      - `wasm/build/web/profiles`           -> `dist/profiles`
+ *    checks the compiled modules (wasm/scripts/build_all.sh) against the source, fails when one is
+ *    missing or old, and writes:
+ *      - the compiled modules, under the same paths as above; the 64-bit preview also in root `dist/`
+ *      - the vendor profiles, packed from `resources/profiles` -> `dist/profiles`
+ *      - the settings layout, read from `src/slic3r/GUI/Tab.cpp` -> `dist/settings/layout.json` and `dist/layout.json`
  *      - `wasm/web` (worker & client libs)   -> `dist/web` and root `dist/`
  *      - `resources/calib` (.drc models only) -> `dist/resources/calib`
- *      - `wasm/build/settings/layout.json`   -> `dist/settings/layout.json` and `dist/layout.json`
  *    This allows zero-config deployment without runtime backend proxying.
  */
 
@@ -55,42 +54,44 @@ if (!['require-corp', 'credentialless'].includes(coep)) throw new Error('Invalid
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { buildSync } from 'esbuild';
 import { createOctoEverywhereGateway } from './gateway/octoEverywhere';
 import { createAlphaAccess } from './gateway/alphaAccess';
-import { verifyManifest } from '../scripts/runtime-manifest.mjs';
+import { moduleFiles, runtimes, verifyManifests } from '../scripts/runtime-manifest.mjs';
 
 const repoRoot = path.resolve(__dirname, '../..');
-// The main engine is built without OpenCASCADE (SLIC3R_WITH_OCCT=OFF, wasm/scripts/build_orca.sh).
-// STEP import lazily loads the separate tessellation module (wasm/scripts/build_step_module.sh) in
-// its own worker and hands the packed mesh to the engine's loadStepMesh op.
+// The main engine is built without OpenCASCADE (SLIC3R_WITH_OCCT=OFF). STEP import lazily loads the
+// separate tessellation module "step" in its own worker and hands the packed mesh to the engine's
+// loadStepMesh op.
 // Explicit directories bind dev serving and production packaging to the same inputs.
-const engineBuildDir = process.env.ORCA_ENGINE_DIR
-  ? path.resolve(process.env.ORCA_ENGINE_DIR)
-  : path.resolve(repoRoot, 'wasm/build/orca-wasm64/wasm/engine');
-const engineVariants = {
-  wasm32: path.resolve(
-    process.env.ORCA_ENGINE_WASM32_DIR || path.resolve(repoRoot, 'wasm/build/orca-wasm32/wasm/engine')
-  ),
-  memory64: path.resolve(
-    process.env.ORCA_ENGINE_MEMORY64_8GB_DIR || path.resolve(repoRoot, 'wasm/build/orca-wasm64-8gb/wasm/engine')
-  )
-};
-const stepModuleBuildDir = process.env.ORCA_STEP_MODULE_DIR
-  ? path.resolve(process.env.ORCA_STEP_MODULE_DIR)
-  : path.resolve(repoRoot, 'wasm/build/step-module');
-const previewBuildDir = process.env.ORCA_PREVIEW_DIR
-  ? path.resolve(process.env.ORCA_PREVIEW_DIR)
-  : path.resolve(repoRoot, 'wasm/build/orca-wasm64-preview/wasm/preview');
-const profilesBuildDir = process.env.ORCA_PROFILES_DIR
-  ? path.resolve(process.env.ORCA_PROFILES_DIR)
-  : path.resolve(repoRoot, 'wasm/build/web/profiles');
-const settingsBuildDir = process.env.ORCA_SETTINGS_DIR
-  ? path.resolve(process.env.ORCA_SETTINGS_DIR)
-  : path.resolve(repoRoot, 'wasm/build/settings');
+const moduleDir = (name: keyof typeof runtimes, override?: string) =>
+  override ? path.resolve(override) : path.resolve(repoRoot, runtimes[name].dir);
+// Names from wasm/scripts/runtime-manifest.mjs with the path each module is served from. A variant comes
+// before the main engine or preview, whose path is a prefix of its own.
+const compiledModules = [
+  { name: 'engine-memory64', route: 'engine/memory64', dir: moduleDir('engine-memory64', process.env.ORCA_ENGINE_MEMORY64_8GB_DIR) },
+  { name: 'engine-wasm32', route: 'engine/wasm32', dir: moduleDir('engine-wasm32', process.env.ORCA_ENGINE_WASM32_DIR) },
+  { name: 'step', route: 'engine/step', dir: moduleDir('step', process.env.ORCA_STEP_MODULE_DIR) },
+  { name: 'engine', route: 'engine', dir: moduleDir('engine', process.env.ORCA_ENGINE_DIR) },
+  { name: 'preview-wasm32', route: 'preview/wasm32', dir: moduleDir('preview-wasm32', process.env.ORCA_PREVIEW_WASM32_DIR) },
+  { name: 'preview', route: 'preview', dir: moduleDir('preview', process.env.ORCA_PREVIEW_DIR) }
+];
+const previewBuildDir = compiledModules.find(({ name }) => name === 'preview')!.dir;
+
+// Profiles and the settings layout take a fraction of a second to generate, so neither is ever reused.
+function packProfiles(outDir: string) {
+  execFileSync(process.execPath, [path.resolve(repoRoot, 'wasm/web/tools/pack_profiles.mjs'), repoRoot, outDir], { stdio: 'inherit' });
+}
+function extractSettingsLayout(file: string) {
+  execFileSync(process.execPath, [path.resolve(repoRoot, 'wasm/settings/extract_tab_layout.mjs'), repoRoot, file], { stdio: 'inherit' });
+}
+const devProfilesDir = path.resolve(repoRoot, 'wasm/build/web/profiles');
+const devSettingsDir = path.resolve(repoRoot, 'wasm/build/settings');
 const webDir = path.resolve(repoRoot, 'wasm/web');
 const calibBuildDir = path.resolve(repoRoot, 'resources/calib');
 const handyModelsDir = path.resolve(repoRoot, 'resources/handy_models');
+const webFiles = ['engine-worker.js', 'step-worker.js', 'engine-core.js', 'engine-assets.js', 'orca-engine.js', 'orca-engine.d.ts'];
 
 function buildAlphaBootstrap(outfile: string, write = true) {
   return buildSync({
@@ -153,6 +154,12 @@ function orcaAssetsPlugin() {
     },
 
     configureServer(server: any) {
+      packProfiles(path.dirname(devProfilesDir));
+      extractSettingsLayout(path.join(devSettingsDir, 'layout.json'));
+      const missing = compiledModules.filter(({ name, dir }) => moduleFiles(name).some((file) => !fs.existsSync(path.join(dir, file))));
+      if (missing.length) {
+        server.config.logger.warn(`Not built yet: ${missing.map(({ name }) => name).join(', ')}. Run wasm/scripts/build_all.sh ${missing.map(({ name }) => name).join(' ')}`);
+      }
       server.middlewares.use((req: any, res: any, next: () => void) => {
         const url = req.url ? req.url.split('?')[0] : '';
 
@@ -173,26 +180,10 @@ function orcaAssetsPlugin() {
           if (serveStaticFile(subPath, handyModelsDir, res)) return;
         }
 
-        // Serve the lazily loaded STEP module at /engine/step/
-        if (url.startsWith('/engine/step/')) {
-          const subPath = url.replace(/^\/engine\/step\//, '');
-          if (serveStaticFile(subPath, stepModuleBuildDir, res)) return;
-        }
-
-        // Serve engine module at /engine/
-        if (url.startsWith('/engine/')) {
-          const subPath = url.replace(/^\/engine\//, '');
-          for (const [variant, directory] of Object.entries(engineVariants)) {
-            if (subPath.startsWith(`${variant}/`) && serveStaticFile(subPath.slice(variant.length + 1), directory, res)) return;
-          }
-          if (serveStaticFile(subPath, engineBuildDir, res)) return;
-        }
-
-        // Serve preview module at /preview/
-        if (url.startsWith('/preview/')) {
-          const subPath = url.replace(/^\/preview\//, '');
-          if (serveStaticFile(subPath, previewBuildDir, res)) return;
-        }
+        // Serve the engines, the lazily loaded STEP module and the previews at /engine/ and /preview/. The first
+        // match decides: the folder of the main engine can hold an older copy of a variant.
+        const module = compiledModules.find(({ route }) => url.startsWith(`/${route}/`));
+        if (module && serveStaticFile(url.slice(module.route.length + 2), module.dir, res)) return;
 
         // Serve preview files directly at root if requested
         if (url === '/orca_preview.js' || url === '/orca_preview.wasm') {
@@ -200,15 +191,22 @@ function orcaAssetsPlugin() {
           if (serveStaticFile(fileName, previewBuildDir, res)) return;
         }
 
+        // Vite answers unknown paths with the page, which the browser would then try to run as a module.
+        if (/^\/(?:engine|preview)\/.*\.\w+$|^\/orca_preview\.(?:js|wasm)$/.test(url)) {
+          res.statusCode = 404;
+          res.end('Not found. Build the compiled modules with wasm/scripts/build_all.sh');
+          return;
+        }
+
         // Serve packed profiles at /profiles/
         if (url.startsWith('/profiles/')) {
           const subPath = decodeURIComponent(url.replace(/^\/profiles\//, '').split('?')[0]);
-          if (serveStaticFile(subPath, profilesBuildDir, res)) return;
+          if (serveStaticFile(subPath, devProfilesDir, res)) return;
         }
 
         // Serve settings layout at /settings/layout.json or /layout.json
         if (url === '/settings/layout.json' || url === '/layout.json') {
-          if (serveStaticFile('layout.json', settingsBuildDir, res)) return;
+          if (serveStaticFile('layout.json', devSettingsDir, res)) return;
         }
 
         // Serve worker and client files at /web/
@@ -236,125 +234,47 @@ function orcaAssetsPlugin() {
     closeBundle() {
       const distDir = resolvedDistDir;
       if (!fs.existsSync(distDir)) return;
-      for (const [kind, dir] of [['engine', engineBuildDir], ['preview', previewBuildDir], ['step', stepModuleBuildDir]]) {
-        verifyManifest(repoRoot, dir, kind);
-      }
+      const missing = [...webFiles.map((file) => path.join(webDir, file)), calibBuildDir, handyModelsDir].filter((source) => !fs.existsSync(source));
+      if (missing.length) throw new Error(`The app needs these files, which are not in the source: ${missing.join(', ')}`);
+      verifyManifests(repoRoot, compiledModules.map(({ name, dir }) => [name, dir]));
 
       console.log('[orca-assets] Packaging engine, preview, profiles, and worker into dist/...');
 
-      const copyRuntimeAsset = (source: string, destinations: string[]) => {
-        // Native linking can temporarily truncate these files. Capture once and fail
-        // rather than silently publish an empty runtime during a concurrent build.
-        const bytes = fs.readFileSync(source);
-        if (bytes.length === 0 || (source.endsWith('.wasm') && (bytes.length < 8 || !bytes.subarray(0, 8).equals(Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]))))) {
-          throw new Error(`Invalid runtime asset ${source}; finish the native build before packaging`);
-        }
-        for (const destination of destinations) fs.writeFileSync(destination, bytes);
-      };
-
-      // 1. Copy engine module into dist/engine
-      const distEngine = path.join(distDir, 'engine');
-      fs.mkdirSync(distEngine, { recursive: true });
-      fs.copyFileSync(path.join(engineBuildDir, 'runtime-manifest.json'), path.join(distEngine, 'runtime-manifest.json'));
-      if (fs.existsSync(engineBuildDir)) {
-        fs.mkdirSync(distEngine, { recursive: true });
-        for (const file of fs.readdirSync(engineBuildDir)) {
-          if (file.endsWith('.mjs') || file.endsWith('.wasm') || file.endsWith('.txt')) {
-            copyRuntimeAsset(path.join(engineBuildDir, file), [path.join(distEngine, file)]);
-          }
+      // 1. Copy the compiled modules with their manifests and, for STEP, the OCCT license texts.
+      for (const { name, route, dir } of compiledModules) {
+        for (const file of [...moduleFiles(name), 'runtime-manifest.json']) {
+          fs.cpSync(path.join(dir, file), path.join(distDir, route, file));
         }
       }
-      for (const [variant, directory] of Object.entries(engineVariants)) {
-        const manifest = path.join(directory, 'runtime-manifest.json');
-        if (!fs.existsSync(directory) || !fs.existsSync(manifest)) {
-          throw new Error(`Missing ${variant} engine runtime or manifest at ${directory}`);
-        }
-        const destination = path.join(distEngine, variant);
-        fs.mkdirSync(destination, { recursive: true });
-        fs.copyFileSync(manifest, path.join(destination, 'runtime-manifest.json'));
-        for (const file of fs.readdirSync(directory)) {
-          if (file.endsWith('.mjs') || file.endsWith('.wasm') || file.endsWith('.txt')) {
-            copyRuntimeAsset(path.join(directory, file), [path.join(destination, file)]);
-          }
-        }
-      }
+      // A build running at the same time can replace a file while it is copied.
+      verifyManifests(repoRoot, compiledModules.map(({ name, route }) => [name, path.join(distDir, route)]));
+      // The 64-bit preview is also served from the root.
+      for (const file of moduleFiles('preview')) fs.copyFileSync(path.join(distDir, 'preview', file), path.join(distDir, file));
 
-      // 1b. Copy the lazily loaded STEP module (and the OCCT license texts it embeds) into dist/engine/step
-      const distStep = path.join(distEngine, 'step');
-      fs.mkdirSync(distStep, { recursive: true });
-      fs.copyFileSync(path.join(stepModuleBuildDir, 'runtime-manifest.json'), path.join(distStep, 'runtime-manifest.json'));
-      if (fs.existsSync(stepModuleBuildDir)) {
-        fs.mkdirSync(distStep, { recursive: true });
-        for (const file of fs.readdirSync(stepModuleBuildDir)) {
-          if (file.endsWith('.mjs') || file.endsWith('.wasm') || file.endsWith('.txt')) {
-            copyRuntimeAsset(path.join(stepModuleBuildDir, file), [path.join(distStep, file)]);
-          }
-        }
-      }
+      // 2. Pack the vendor profiles into dist/profiles
+      packProfiles(distDir);
 
-      // 2. Copy preview module into dist/preview and dist/ root
-      const distPreview = path.join(distDir, 'preview');
-      fs.mkdirSync(distPreview, { recursive: true });
-      fs.copyFileSync(path.join(previewBuildDir, 'runtime-manifest.json'), path.join(distPreview, 'runtime-manifest.json'));
-      if (fs.existsSync(previewBuildDir)) {
-        fs.mkdirSync(distPreview, { recursive: true });
-        for (const file of fs.readdirSync(previewBuildDir)) {
-          if (file.endsWith('.js') || file.endsWith('.wasm')) {
-            copyRuntimeAsset(path.join(previewBuildDir, file), [path.join(distPreview, file), path.join(distDir, file)]);
-          }
-        }
-      }
-
-      // 3. Copy profiles into dist/profiles
-      const distProfiles = path.join(distDir, 'profiles');
-      if (fs.existsSync(profilesBuildDir)) {
-        fs.mkdirSync(distProfiles, { recursive: true });
-        for (const file of fs.readdirSync(profilesBuildDir)) {
-          if (file.endsWith('.json')) {
-            fs.copyFileSync(path.join(profilesBuildDir, file), path.join(distProfiles, file));
-          }
-        }
-        for (const directory of ['covers', 'assets']) {
-          const source = path.join(profilesBuildDir, directory);
-          if (fs.existsSync(source)) fs.cpSync(source, path.join(distProfiles, directory), { recursive: true });
-        }
-      }
-
-      // 4. Copy web worker & orca-engine files into dist/web and dist/ root
+      // 3. Copy web worker & orca-engine files into dist/web and dist/ root
       const distWeb = path.join(distDir, 'web');
       fs.mkdirSync(distWeb, { recursive: true });
-      const webFiles = ['engine-worker.js', 'step-worker.js', 'engine-core.js', 'engine-assets.js', 'orca-engine.js', 'orca-engine.d.ts'];
       for (const file of webFiles) {
-        const src = path.join(webDir, file);
-        if (fs.existsSync(src)) {
-          fs.copyFileSync(src, path.join(distWeb, file));
-          fs.copyFileSync(src, path.join(distDir, file));
-        }
+        fs.copyFileSync(path.join(webDir, file), path.join(distWeb, file));
+        fs.copyFileSync(path.join(webDir, file), path.join(distDir, file));
       }
 
-      // 5. Copy the calibration models (.drc only) into dist/resources/calib
-      if (fs.existsSync(calibBuildDir)) {
-        fs.cpSync(calibBuildDir, path.join(distDir, 'resources/calib'), {
-          recursive: true,
-          filter: (src) => fs.statSync(src).isDirectory() || src.endsWith('.drc')
-        });
-      }
+      // 4. Copy the calibration models (.drc only) and the handy models into dist/resources
+      fs.cpSync(calibBuildDir, path.join(distDir, 'resources/calib'), {
+        recursive: true,
+        filter: (src) => fs.statSync(src).isDirectory() || src.endsWith('.drc')
+      });
+      fs.cpSync(handyModelsDir, path.join(distDir, 'resources/handy_models'), {
+        recursive: true,
+        filter: (src) => fs.statSync(src).isDirectory() || src.endsWith('.drc') || src.endsWith('.3mf')
+      });
 
-      if (fs.existsSync(handyModelsDir)) {
-        fs.cpSync(handyModelsDir, path.join(distDir, 'resources/handy_models'), {
-          recursive: true,
-          filter: (src) => fs.statSync(src).isDirectory() || src.endsWith('.drc') || src.endsWith('.3mf')
-        });
-      }
-
-      // 6. Copy layout.json into dist/settings/layout.json and dist/layout.json
-      const distSettings = path.join(distDir, 'settings');
-      fs.mkdirSync(distSettings, { recursive: true });
-      const layoutSrc = path.join(settingsBuildDir, 'layout.json');
-      if (fs.existsSync(layoutSrc)) {
-        fs.copyFileSync(layoutSrc, path.join(distSettings, 'layout.json'));
-        fs.copyFileSync(layoutSrc, path.join(distDir, 'layout.json'));
-      }
+      // 5. Write the settings layout to dist/settings/layout.json and dist/layout.json
+      extractSettingsLayout(path.join(distDir, 'settings/layout.json'));
+      fs.copyFileSync(path.join(distDir, 'settings/layout.json'), path.join(distDir, 'layout.json'));
 
       // The hosted server loads only this restricted cloud bridge, without printer routes.
       buildSync({
@@ -396,11 +316,6 @@ function orcaAssetsPlugin() {
         logLevel: 'warning'
       });
 
-      for (const [kind, dir] of [['engine', distEngine], ['preview', distPreview], ['step', distStep]]) {
-        // Compare the packaged bytes too, detecting a linker replacing inputs during copying.
-        // STEP has its own manifest and is verified separately from the main engine.
-        verifyManifest(repoRoot, dir, kind);
-      }
       console.log('[orca-assets] Assets successfully copied to dist/.');
     }
   };
@@ -460,6 +375,8 @@ export default defineConfig(({ mode }) => {
     // Other gateways own their upgrade listeners. Observe only this provider's route.
     server.httpServer?.prependListener('upgrade', (req: any, socket: any, head: Buffer) => {
       if (req.url?.startsWith('/_octoeverywhere/')) {
+        // The HTTP server hands the socket over without an error listener; a dropped connection would stop the server.
+        socket.on('error', () => socket.destroy());
         void Promise.resolve(gateway.handleUpgrade(req, socket, head)).then(handled => {
           if (!handled && !socket.destroyed) socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
         }, () => { if (!socket.destroyed) socket.destroy(); });

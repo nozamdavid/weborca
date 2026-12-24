@@ -38,9 +38,9 @@ import type { MqttClient } from 'mqtt';
 import type { Plugin, PreviewServer, ViteDevServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
-  CLOUD_SERVICES, GATEWAY_OFF_MESSAGE, GatewayError, bambuRequestAllowed, bambuRequestAllowedInReadOnly, checkRpcFrame, configFromEnv,
+  CLOUD_SERVICES, GATEWAY_OFF_MESSAGE, GatewayError, announcesBody, bambuRequestAllowed, bambuRequestAllowedInReadOnly, checkRpcFrame, configFromEnv,
   digestAuthorization, httpAllowedInReadOnly, parseDigestChallenge, resolveTarget,
-  isPrivateAddress
+  checkCaller, isPrivateAddress, uploadLimit
 } from './gateway/policy.ts';
 import type { DigestChallenge, GatewayConfig, Resolver, Target } from './gateway/policy.ts';
 
@@ -52,7 +52,7 @@ export interface GatewayOptions extends GatewayConfig, CrealityCloudGatewayOptio
 }
 
 const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'upgrade'];
-const NOT_FORWARDED = ['host', 'origin', 'referer', 'cookie', 'x-orca-auth', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-http-method-override', 'x-method-override', 'x-http-method'];
+const NOT_FORWARDED = ['host', 'origin', 'referer', 'cookie', 'x-orca-auth', 'x-orca-gateway', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-http-method-override', 'x-method-override', 'x-http-method'];
 const UPSTREAM_IDLE_MS = 60_000;
 const MAX_QUEUED_WS_FRAMES = 200;
 
@@ -162,15 +162,7 @@ export interface ProxyMode {
 
 /** Validate the browser's two-part FormData while spooling, before connecting upstream. */
 async function readUpload(req: http.IncomingMessage, config: GatewayConfig) {
-  const limit = config.uploadMaxBytes ?? 1024 ** 3;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 8 * 1024 ** 3) {
-    throw new GatewayError(503, 'Upload byte limit must be an integer from 1 to 8589934592.');
-  }
-  const declared = req.headers['content-length'];
-  if (declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) > limit)) {
-    req.resume();
-    throw new GatewayError(413, 'Upload exceeds the configured byte limit.');
-  }
+  const limit = uploadLimit(config, req.headers);
   const type = req.headers['content-type'];
   const match = typeof type === 'string' ? /^multipart\/form-data;\s*boundary=(?:"([A-Za-z0-9_-]{1,70})"|([A-Za-z0-9_-]{1,70}))$/i.exec(type) : null;
   const invalid = () => { throw new GatewayError(400, 'Invalid plain-upload multipart body.'); };
@@ -273,6 +265,9 @@ async function handleProxy(
   const config = { ...configFromEnv(), ...options };
   const target = await resolveTarget(hostPort, scheme === 'https' ? 443 : 80, config, options.resolver);
   const method = req.method ?? 'GET';
+  // A printer that ignores the body, or that cannot read its framing, would take it for another request, past the read-only checks.
+  if ((['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method) && announcesBody(req.headers)) ||
+    !['chunked', undefined].includes(req.headers['transfer-encoding']?.toLowerCase())) throw new GatewayError(400, 'Unexpected request body.');
   const override = req.headers['x-http-method-override'] ?? req.headers['x-method-override'] ?? req.headers['x-http-method'];
   const effectiveMethod = (typeof override === 'string' ? override : Array.isArray(override) ? override[0] : method).trim();
   let uploadBody: Awaited<ReturnType<typeof readUpload>> | undefined;
@@ -294,11 +289,12 @@ async function handleProxy(
       delete headers.expect;
     }
     const creds = parseDigestCredentials(req.headers['x-orca-auth']);
-    if (creds) {
+    if (creds && !res.destroyed) {
       const authorization = await digestHeader(scheme, target, creds, method, path);
       if (authorization) headers.authorization = authorization;
     }
 
+    if (res.destroyed) return; // The visitor left during a wait above: their command must not reach the printer anymore.
     const upstream = upstreamRequest(scheme, target, method, path, headers);
     upstream.on('response', (up) => {
       // A rejected Digest nonce is probably stale: drop it so the next request asks for a new challenge.
@@ -323,8 +319,8 @@ async function handleProxy(
     upstream.on('error', (err) => fail(res, 502, errorMessage(err)));
     res.on('close', () => upstream.destroy());
     if (uploadBody) await pipeline(createReadStream(uploadBody.path), upstream);
-    else req.pipe(upstream);
-
+    else if (announcesBody(req.headers)) req.pipe(upstream);
+    else upstream.end();
   } finally {
     await uploadBody?.cleanup();
   }
@@ -385,7 +381,8 @@ const SERIAL = /^[A-Za-z0-9]{6,32}$/;
 /**
  * MQTT bridge. The client opens the websocket, then sends `{type:'connect', serial, accessCode}`.
  * The bridge answers `{type:'connected'}`, forwards printer reports as `{type:'report', payload}` and
- * publishes `{type:'publish', payload}` to device/<serial>/request. Clients cannot choose topics.
+ * publishes `{type:'publish', payload}` to device/<serial>/request. Clients cannot choose topics. What it does not
+ * publish is answered with `{type:'error', message, refused:true}`.
  */
 function handleBambuMqtt(wss: WebSocketServer, req: http.IncomingMessage, socket: Duplex, head: Buffer, target: Target, options: GatewayOptions) {
   const readOnly = !!{ ...configFromEnv(), ...options }.readOnly;
@@ -444,16 +441,11 @@ function handleBambuMqtt(wss: WebSocketServer, req: http.IncomingMessage, socket
           client.close(1011);
         });
         broker.on('close', () => client.close());
-      } else if (message.type === 'publish' && broker?.connected) {
+      } else if (message.type === 'publish') {
+        const refuse = (reason: string) => send({ type: 'error', message: reason, refused: true });
+        if (!broker?.connected) return refuse('MQTT broker is not connected.');
         const allowed = readOnly ? bambuRequestAllowedInReadOnly(message.payload) : bambuRequestAllowed(message.payload);
-        if (!allowed) {
-          if (readOnly) {
-            send({ type: 'error', message: 'Refused by the printer gateway in read-only mode' });
-          } else {
-            send({ type: 'error', message: 'Refused: command not allowed by gateway policy' });
-          }
-          return;
-        }
+        if (!allowed) return refuse(readOnly ? 'Refused by the printer gateway in read-only mode' : 'Refused: command not allowed by gateway policy');
         broker.publish(`device/${serial}/request`, JSON.stringify(message.payload));
       }
     });
@@ -478,7 +470,9 @@ async function handleBambuFtp(req: http.IncomingMessage, res: http.ServerRespons
   if (!FTP_NAME.test(name)) throw new GatewayError(400, 'The file name must be a plain .gcode or .3mf name.');
   if (!accessCode) throw new GatewayError(400, 'The access code is required.');
 
+  if (res.destroyed) return;
   const client = new ftp.Client(60_000);
+  res.on('close', () => client.close()); // A visitor who leaves during the login must not start the upload.
   try {
     await client.access({
       host: target.address,
@@ -589,6 +583,7 @@ const BAMBU_CLOUD_ROUTE = /^\/_printer\/bambu-cloud\/(api|mqtt)\/([^?]+)/;
 export function createGateway(options: GatewayOptions = {}) {
   const sockets = new WebSocketServer({ noServer: true });
   const snapmakerMonitor = createSnapmakerMonitor(options);
+  const approvedHosts = () => [...configFromEnv().hosts ?? [], ...options.hosts ?? []];
 
   function status() {
     const config = { ...configFromEnv(), ...options };
@@ -608,6 +603,7 @@ export function createGateway(options: GatewayOptions = {}) {
     const url = req.url ?? '';
     if (!url.startsWith('/_printer/')) return false;
     try {
+      checkCaller(req, approvedHosts());
       if (url === '/_printer/status') {
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify(status()));
@@ -665,10 +661,13 @@ export function createGateway(options: GatewayOptions = {}) {
   async function handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): Promise<boolean> {
     const url = req.url ?? '';
     if (!url.startsWith('/_printer/')) return false;
+    // Node removes its own listener before this event; without one, a dropped connection stops the server.
+    socket.on('error', () => socket.destroy());
     const refuse = (statusCode: number, message: string) => {
       socket.end(`HTTP/1.1 ${statusCode} ${http.STATUS_CODES[statusCode] ?? 'Error'}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${message}`);
     };
     try {
+      checkCaller(req, approvedHosts());
       const config = { ...configFromEnv(), ...options };
       if (snapmakerMonitor.handleUpgrade(req, socket, head)) return true;
       if (url.startsWith('/_printer/creality-cloud/')) {
@@ -706,10 +705,13 @@ export function createGateway(options: GatewayOptions = {}) {
 }
 
 export function printerGatewayPlugin(options: GatewayOptions = {}): Plugin {
-  const gateway = createGateway(options);
   const attached = new WeakSet<object>();
 
-  function attach(server: ViteDevServer | PreviewServer) {
+  // The gateway checks Host itself: Vite's own check runs after this middleware and skips the gateway's websockets.
+  function attach(server: ViteDevServer | PreviewServer, allowedHosts: string[] | true | undefined) {
+    const { origin } = server.config.server; // Vite serves the app under this name too.
+    const hosts = [...(Array.isArray(allowedHosts) ? allowedHosts : []), ...(origin ? [new URL(origin).hostname] : [])];
+    const gateway = createGateway({ hosts, ...options });
     server.middlewares.use(async (req, res, next) => {
       if (!(await gateway.handleRequest(req, res))) next();
     });
@@ -722,7 +724,7 @@ export function printerGatewayPlugin(options: GatewayOptions = {}): Plugin {
 
   return {
     name: 'printer-gateway',
-    configureServer: attach,
-    configurePreviewServer: attach
+    configureServer: (server) => attach(server, server.config.server.allowedHosts),
+    configurePreviewServer: (server) => attach(server, server.config.preview.allowedHosts)
   };
 }

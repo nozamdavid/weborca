@@ -5,6 +5,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
+import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import { BlockList, isIP } from 'node:net';
 
 export interface GatewayConfig {
@@ -18,6 +19,8 @@ export interface GatewayConfig {
   uploadMaxBytes?: number;
   /** Comma list of cloud services (keys of CLOUD_SERVICES) to enable (dedicated bridges or restricted HTTPS hosts). */
   cloud?: string;
+  /** Extra names the LAN gateway may be opened under. A leading dot includes subdomains. */
+  hosts?: string[];
 }
 
 /** Cloud printer services the gateway can be told to reach, with the only hosts each one may use. */
@@ -45,8 +48,14 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): GatewayConf
     allowUpload: env.ORCA_PRINTER_PROXY_ALLOW_UPLOAD === '1',
     uploadMaxBytes: env.ORCA_PRINTER_PROXY_UPLOAD_MAX_BYTES === undefined ? 1024 ** 3
       : /^[1-9]\d*$/.test(env.ORCA_PRINTER_PROXY_UPLOAD_MAX_BYTES) ? Number(env.ORCA_PRINTER_PROXY_UPLOAD_MAX_BYTES) : NaN,
-    cloud: env.ORCA_PRINTER_CLOUD?.trim() || undefined
+    cloud: env.ORCA_PRINTER_CLOUD?.trim() || undefined,
+    hosts: [hostOf(env.ORCA_PUBLIC_ORIGIN), ...(env.ORCA_GATEWAY_HOSTS ?? '').split(',').map((s) => s.trim().toLowerCase())].filter(Boolean)
   };
+}
+
+/** The host name or address in a URL, without brackets or port; empty when there is none. */
+function hostOf(url = ''): string {
+  try { return new URL(url).hostname.replace(/^\[|\]$/g, ''); } catch { return ''; }
 }
 
 export class GatewayError extends Error {
@@ -54,6 +63,63 @@ export class GatewayError extends Error {
   constructor(status: number, message: string) {
     super(message);
     this.status = status;
+  }
+}
+
+/** The configured upload limit, checked against the length the request announces. */
+export function uploadLimit(config: GatewayConfig, headers: IncomingHttpHeaders): number {
+  const limit = config.uploadMaxBytes ?? 1024 ** 3;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 8 * 1024 ** 3) {
+    throw new GatewayError(503, 'Upload byte limit must be an integer from 1 to 8589934592.');
+  }
+  const declared = headers['content-length'];
+  if (declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) > limit)) {
+    throw new GatewayError(413, 'Upload exceeds the configured byte limit.');
+  }
+  return limit;
+}
+
+/**
+ * Whether a request announces a body. Node writes the body of a relayed GET upstream without framing, where a
+ * shared connection reads it as the start of the next visitor's request, so gateways refuse such a GET.
+ * Older Node versions hide headers after the first 1000 or so, so only relay a body when this is true.
+ */
+export function announcesBody(headers: IncomingHttpHeaders): boolean {
+  return headers['transfer-encoding'] !== undefined || Number(headers['content-length'] ?? 0) > 0;
+}
+
+/** Names no public website can own: single labels and the suffixes kept for local networks. */
+const LOCAL_NAME = /^[^.]+$|\.(?:localhost|local|lan|home\.arpa|internal)$/;
+
+/**
+ * Refuses a LAN gateway request that neither this app nor a script sent.
+ *
+ * The Host must be an address, a local name or an approved one. Otherwise a website could point its own name at this
+ * server (DNS rebinding) and pass as the app.
+ *
+ * Browsers name the website behind a request in Origin, Referer or Sec-Fetch-Site, but another website's image over
+ * plain http can arrive with none of them. So at least one must name this app, and none another website. Scripts send
+ * X-Orca-Gateway instead: a website cannot add it without a CORS preflight, which this check refuses.
+ */
+export function checkCaller({ headers }: IncomingMessage, approved: string[]): void {
+  const { host: hostPort = '', origin, 'sec-fetch-site': site } = headers;
+  const host = /[/?#@\\]/.test(hostPort) ? '' : hostOf(`http://${hostPort}`);
+  const names = approved.map((name) => name.trim().toLowerCase());
+  if (!host || (!isIP(host) && !LOCAL_NAME.test(host) && !names.some((name) => host === name || (name.startsWith('.') && `.${host}`.endsWith(name))))) {
+    throw new GatewayError(403, `The printer gateway does not answer to the name "${hostPort}". Add it to ORCA_GATEWAY_HOSTS on the server.`);
+  }
+  // A proxy may add https. Each form drops the default port of its own scheme, as Origin and Referer do.
+  const own = ['http', 'https'].map((scheme) => new URL(`${scheme}://${hostPort}`).origin);
+  const proofs: boolean[] = [];
+  if (origin !== undefined) proofs.push(own.includes(origin));
+  // Privacy tools empty the Referer or cut it down to the site.
+  const { referer } = headers;
+  if (referer) proofs.push(own.some((app) => `${referer}/`.startsWith(`${app}/`)));
+  // 'none' is an address opened directly, which may be a link in a mail. It proves nothing either way.
+  if (site !== undefined && site !== 'none') proofs.push(site === 'same-origin');
+  if (headers['x-orca-gateway'] === '1') proofs.push(true);
+  if (proofs.length === 0 || proofs.includes(false)) {
+    throw new GatewayError(403, 'The printer gateway only serves this app. A proxy in front of it must keep the Host header. A script must send the header "X-Orca-Gateway: 1".');
   }
 }
 

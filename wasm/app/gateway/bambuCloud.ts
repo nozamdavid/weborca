@@ -3,13 +3,14 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { configFromEnv } from './policy.ts';
+import { announcesBody, configFromEnv } from './policy.ts';
 import type { GatewayConfig } from './policy.ts';
 
 export interface BambuCloudGatewayOptions extends GatewayConfig {
   bambuCloud?: { apiHost?: string; apiPort?: number; apiProtocol?: 'http' | 'https'; apiRejectUnauthorized?: boolean; mqttHost?: string; mqttPort?: number; mqttProtocol?: 'mqtt' | 'mqtts'; mqttRejectUnauthorized?: boolean };
 }
 
+const MAX_BODY_BYTES = 64 * 1024;
 const BAMBU_CLOUD_API_ALLOWLIST = new Set([
   'POST /v1/user-service/user/login',
   'POST /v1/user-service/user/refreshtoken',
@@ -25,6 +26,18 @@ function fail(res: http.ServerResponse, status: number, message: string) {
   res.statusCode = status;
   res.setHeader('content-type', 'text/plain; charset=utf-8');
   res.end(message);
+}
+
+/** The whole body as bytes: a character can be split between two chunks. Answers 413 and returns nothing above the limit. */
+async function readBody(req: http.IncomingMessage, res: http.ServerResponse, limit: number): Promise<Buffer | undefined> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) { fail(res, 413, 'Request body exceeds limit.'); return undefined; }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
 }
 
 export function makerWorldDestination(value: string): URL {
@@ -53,13 +66,10 @@ async function relayModel(req: http.IncomingMessage, res: http.ServerResponse) {
   res.on('close', disconnect);
   req.on('aborted', disconnect);
   try {
-    let body = '';
-    for await (const chunk of req) {
-      body += chunk.toString();
-      if (body.length > 16_384) { fail(res, 413, 'Model request exceeds limit.'); return; }
-    }
+    const body = await readBody(req, res, 16_384);
+    if (!body) return;
     let url: URL;
-    try { url = makerWorldDestination(JSON.parse(body).url); }
+    try { url = makerWorldDestination(JSON.parse(body.toString()).url); }
     catch { fail(res, 400, 'Unsupported model destination.'); return; }
     await new Promise<void>((resolve, reject) => {
       // Deliberately create fresh headers: account authorization and cookies never reach the CDN.
@@ -97,6 +107,13 @@ export async function handleBambuCloudApi(req: http.IncomingMessage, res: http.S
     fail(res, 403, 'Cloud API endpoint not in allowlist');
     return;
   }
+  if (method === 'GET' && announcesBody(req.headers)) {
+    fail(res, 400, 'Unexpected request body.');
+    return;
+  }
+  // Read the small login body first. Relayed as it arrives, its late bytes could follow an early answer onto the shared connection.
+  const body = method === 'POST' ? await readBody(req, res, MAX_BODY_BYTES) : Buffer.alloc(0);
+  if (!body || res.destroyed) return; // Too large, or the visitor left.
 
   const apiHost = options.bambuCloud?.apiHost ?? 'api.bambulab.com';
   const reqHeaders: http.OutgoingHttpHeaders = {
@@ -105,7 +122,7 @@ export async function handleBambuCloudApi(req: http.IncomingMessage, res: http.S
   };
 
   if (req.headers['content-type']) reqHeaders['content-type'] = req.headers['content-type'];
-  if (req.headers['content-length']) reqHeaders['content-length'] = req.headers['content-length'];
+  if (method === 'POST') reqHeaders['content-length'] = body.length;
   if (req.headers['authorization']) reqHeaders['authorization'] = req.headers['authorization'];
 
   const requestFn: typeof https.request = options.bambuCloud?.apiProtocol === 'http' ? http.request : https.request;
@@ -119,6 +136,8 @@ export async function handleBambuCloudApi(req: http.IncomingMessage, res: http.S
     rejectUnauthorized: options.bambuCloud?.apiRejectUnauthorized ?? true
   }, (cres) => {
     res.setHeader('cache-control', 'no-store');
+    // Without a listener a cut-off answer would leave the visitor waiting forever.
+    cres.on('error', () => { if (!res.writableEnded) fail(res, 502, 'Bambu Cloud cut its answer off.'); });
     if (modelRead) {
       // Account metadata only: never relay redirects or model bytes.
       if (cres.statusCode !== 200 || !String(cres.headers['content-type']).includes('application/json')) {
@@ -151,5 +170,5 @@ export async function handleBambuCloudApi(req: http.IncomingMessage, res: http.S
     fail(res, 502, message);
   });
   res.on('close', () => { if (!res.writableFinished) creq.destroy(); });
-  req.pipe(creq);
+  creq.end(body);
 }

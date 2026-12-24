@@ -15,16 +15,18 @@
  *   - Only allowlisted Connect endpoints can be called.
  *   - Job control only: PAUSE_PRINT, RESUME_PRINT, STOP_PRINT.
  *   - Camera snapshot proxying with trusted host verification.
- *   - 401 automatic token refresh and retry.
+ *   - Requests go out once, with the token they came with, and Prusa's answer is passed on. The browser holds the
+ *     sign-in: it renews it through /auth/refresh and decides whether to repeat a request.
  *   - Trusted-host rule: HTTPS on prusa3d.com or *.prusa3d.com only (SSRF-safe).
  *   - Upstream timeouts, abort on client disconnect, request body size limits.
+ *   - Uploads are streamed: nothing of them is kept on disk or in memory.
  *   - Never logs or echoes authentication tokens.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { URL } from 'node:url';
-import { configFromEnv } from './policy.ts';
+import { configFromEnv, uploadLimit } from './policy.ts';
 import type { GatewayConfig } from './policy.ts';
 import { PrusaAccountLogin } from './prusaAccountLogin.ts';
 
@@ -48,6 +50,9 @@ export const DEFAULT_PRUSA_GRAPHQL_URL = 'https://connect-api.prusa3d.com/graphq
 const MAX_JSON_BODY_BYTES = 64 * 1024; // 64 KB
 const UPSTREAM_TIMEOUT_MS = 30_000;
 const UPSTREAM_UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
+const UPLOAD_IDLE_MS = 60_000;
+/** An answer is held in memory. Camera pictures are the largest, at a few megabytes. */
+const MAX_ANSWER_BYTES = 8 * 1024 * 1024;
 
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const RICH_TOOL_ID = /^(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$/;
@@ -240,6 +245,8 @@ interface PendingLogin {
   accountUrl: string;
   clientId: string;
   login?: PrusaAccountLogin;
+  /** The request that is running the sign-in now. */
+  visitor?: http.ServerResponse;
   busy?: boolean;
 }
 const pendingLogins = new Map<string, PendingLogin>();
@@ -462,6 +469,7 @@ export async function handlePrusaConnectRequest(
     }
     if (fullSubpath === '/auth/password' || fullSubpath === '/auth/otp') {
       pending.busy = true;
+      pending.visitor = res;
       try {
         if (fullSubpath === '/auth/password') {
           if (pending.login || typeof parsed.email !== 'string' || !parsed.email || parsed.email.length > 320 ||
@@ -474,7 +482,7 @@ export async function handlePrusaConnectRequest(
             async (url, method, headers, body) => {
               const remaining = pending.expires - Date.now();
               if (remaining <= 0) throw new Error();
-              return doFetch(url, { method, headers, body, timeoutMs: Math.min(UPSTREAM_TIMEOUT_MS, remaining),
+              return doFetch(url, { visitor: pending.visitor!, method, headers, body, timeoutMs: Math.min(UPSTREAM_TIMEOUT_MS, remaining),
                 rejectUnauthorized, allowRedirectResponse: true, maxResponseBytes: 512 * 1024 });
             });
           pasted = await pending.login.password(parsed.email, parsed.password);
@@ -531,6 +539,7 @@ export async function handlePrusaConnectRequest(
     pendingLogins.delete(passedState);
     try {
       const tokenRes = await doFetch(tokenUrl, {
+        visitor: res,
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -606,13 +615,15 @@ export async function handlePrusaConnectRequest(
     }
 
     try {
-      const refreshed = await exchangeRefreshToken(accountUrl, clientId, refreshToken, rejectUnauthorized, allowedOrigins);
+      const refreshed = await exchangeRefreshToken(res, accountUrl, clientId, refreshToken, rejectUnauthorized, allowedOrigins);
       res.statusCode = 200;
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify(refreshed));
       return true;
     } catch (e: any) {
-      fail(res, 401, `Failed to refresh token: ${e.message}`);
+      // Only 401 ends the sign-in. An outage or a rate limit at Prusa says nothing about the token.
+      const status = [400, 401].includes(e.status) ? 401 : e.status === 429 || e.status >= 500 ? e.status : 502;
+      fail(res, status, `Failed to refresh token: ${e.message}`);
       return false;
     }
   }
@@ -624,7 +635,7 @@ export async function handlePrusaConnectRequest(
     const query = new URLSearchParams(queryString || '');
     const uuid = query.get('uuid');
     const camId = query.get('cam_id');
-    const token = (req.headers['authorization']?.replace(/^Bearer\s+/i, '') || query.get('token') || '').trim();
+    const token = (req.headers['authorization']?.replace(/^Bearer\s+/i, '') || '').trim();
 
     if (!uuid || !camId || !/^[a-zA-Z0-9_-]+$/.test(uuid) || !/^[a-zA-Z0-9_-]+$/.test(camId)) {
       fail(res, 400, 'Invalid camera or printer parameters');
@@ -646,6 +657,7 @@ export async function handlePrusaConnectRequest(
 
     try {
       let snapRes = await doFetch(targetUrl, {
+        visitor: res,
         method: 'GET',
         headers: {
           'Authorization': `Bearer ${token}`,
@@ -659,6 +671,7 @@ export async function handlePrusaConnectRequest(
       if (snapRes.statusCode === 404) {
         const thumbUrl = new URL(`/thumbnail/camera/${camId}?printer_uuid=${encodeURIComponent(uuid)}`, connectUrl).toString();
         snapRes = await doFetch(thumbUrl, {
+          visitor: res,
           method: 'GET',
           headers: {
             'Authorization': `Bearer ${token}`,
@@ -698,40 +711,23 @@ export async function handlePrusaConnectRequest(
     // Also consume an unframed/empty body rather than accepting browser input.
     try { if ((await readBody(req, 0)).length) throw new Error(); }
     catch { fail(res, 400, 'Invalid materials request'); return false; }
-    let token = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
-    const refresh = req.headers['x-prusa-refresh-token'];
+    const token = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
     if (!token) { fail(res, 401, 'Missing authorization token'); return false; }
     const printerId = match[1];
-    let cancelled = res.destroyed;
-    let abortUpstream: (() => void) | undefined;
-    const cancel = () => {
-      if (!res.writableFinished) {
-        cancelled = true;
-        abortUpstream?.();
-      }
-    };
-    res.once('close', cancel);
-    const ensureConnected = () => { if (cancelled || res.destroyed) throw new Error(); };
-    const onClientAbort = (abort: () => void) => {
-      abortUpstream = abort;
-      if (cancelled || res.destroyed) abort();
-    };
     const read = async (url: string, body?: string) => {
-      ensureConnected();
       if (!isTrustedPrusaHost(url, allowedOrigins)) throw new Error();
       const upstream = await doFetch(url, {
+        visitor: res,
         method: body === undefined ? 'GET' : 'POST',
         headers: { authorization: `Bearer ${token}`, accept: 'application/json',
           ...(body === undefined ? {} : { 'content-type': 'application/json', 'graphql-client-name': 'connect-web' }) },
-        body, timeoutMs: UPSTREAM_TIMEOUT_MS, totalTimeout: true, maxResponseBytes: 1024 * 1024, rejectUnauthorized,
-        onClientAbort
+        body, timeoutMs: UPSTREAM_TIMEOUT_MS, maxResponseBytes: 1024 * 1024, rejectUnauthorized
       });
-      ensureConnected();
       if (upstream.statusCode === 401) throw new Error('unauthorized');
       if (upstream.statusCode !== 200) throw new Error();
       return JSON.parse(upstream.body.toString('utf8'));
     };
-    const resolve = async () => {
+    try {
       const list = await read(new URL('/app/printers', connectUrl).toString());
       if (!Array.isArray(list?.printers) || list.printers.length > 1000 ||
           list.printers.some((p: any) => !p || typeof p.uuid !== 'string' || !CANONICAL_UUID.test(p.uuid))) throw new Error();
@@ -739,34 +735,14 @@ export async function handlePrusaConnectRequest(
       if (matches.length !== 1 || !Number.isSafeInteger(matches[0].team_id) || matches[0].team_id < 0) throw new Error();
       const team = await read(new URL(`/app/users/teams/${matches[0].team_id}`, connectUrl).toString());
       if (typeof team?.organization_id !== 'string' || !CANONICAL_UUID.test(team.organization_id)) throw new Error();
-      return richAssignments(await read(graphqlUrl, JSON.stringify({ query: MATERIALS_QUERY,
+      const result = richAssignments(await read(graphqlUrl, JSON.stringify({ query: MATERIALS_QUERY,
         variables: { organizationId: team.organization_id, printerId } })), printerId);
-    };
-    try {
-      let result;
-      try { result = await resolve(); }
-      catch (error) {
-        if (!(error instanceof Error) || error.message !== 'unauthorized' || typeof refresh !== 'string' || !refresh.trim()) throw error;
-        ensureConnected();
-        const rotated = await exchangeRefreshToken(accountUrl, clientId, refresh.trim(), rejectUnauthorized, allowedOrigins, onClientAbort);
-        ensureConnected();
-        if (typeof rotated.access_token !== 'string' || !rotated.access_token || typeof rotated.refresh_token !== 'string') throw new Error();
-        token = rotated.access_token;
-        // Set immediately: downstream membership/GraphQL failure must not lose rotation.
-        res.setHeader('x-prusa-access-token', rotated.access_token);
-        res.setHeader('x-prusa-refresh-token', rotated.refresh_token);
-        res.setHeader('access-control-expose-headers', 'x-prusa-access-token, x-prusa-refresh-token');
-        result = await resolve();
-      }
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify(result));
       return true;
     } catch (error) {
-      if (!cancelled && !res.destroyed) fail(res, error instanceof Error && error.message === 'unauthorized' ? 401 : 502, 'Prusa material assignments unavailable');
+      fail(res, error instanceof Error && error.message === 'unauthorized' ? 401 : 502, 'Prusa material assignments unavailable');
       return false;
-    } finally {
-      res.off('close', cancel);
-      abortUpstream = undefined;
     }
   }
   const routeValidation = validateConnectRoute(method, fullSubpath);
@@ -785,16 +761,34 @@ export async function handlePrusaConnectRequest(
 
   // Token from request header
   const authHeader = req.headers['authorization'];
-  let token = (authHeader ? authHeader.replace(/^Bearer\s+/i, '') : '').trim();
-  const refreshToken = (req.headers['x-prusa-refresh-token'] as string | undefined)?.trim();
+  const token = (authHeader ? authHeader.replace(/^Bearer\s+/i, '') : '').trim();
 
   // Read request body if present
   let bodyBuffer: Buffer | undefined;
-  const maxBytes = routeValidation.isUploadRaw ? (options?.uploadMaxBytes ?? (1024 ** 3)) : MAX_JSON_BODY_BYTES;
 
-  if (method === 'POST' || method === 'PUT') {
+  if (routeValidation.isUploadRaw) {
+    if (!token) {
+      fail(res, 401, 'Missing authorization token for upload');
+      return false;
+    }
+    const size = req.headers['content-length'];
+    if (size === undefined) {
+      fail(res, 411, 'An upload must announce its size in Content-Length');
+      return false;
+    }
     try {
-      bodyBuffer = await readBody(req, maxBytes);
+      uploadLimit({ ...configFromEnv(), ...options }, req.headers);
+    } catch (e: any) {
+      fail(res, e.status, e.message);
+      return false;
+    }
+    if ((req.headers['upload-size'] ?? size) !== size) {
+      fail(res, 400, 'Upload-Size differs from Content-Length');
+      return false;
+    }
+  } else if (method === 'POST') {
+    try {
+      bodyBuffer = await readBody(req, MAX_JSON_BODY_BYTES);
     } catch (e: any) {
       fail(res, 413, e.message);
       return false;
@@ -818,63 +812,34 @@ export async function handlePrusaConnectRequest(
   }
 
   // Forwarding headers
-  const buildHeaders = (currentToken: string): http.OutgoingHttpHeaders => {
-    const headers: http.OutgoingHttpHeaders = {
-      'accept': req.headers['accept'] || 'application/json, */*'
-    };
-    if (currentToken) {
-      headers['authorization'] = `Bearer ${currentToken}`;
-    }
-    if (req.headers['content-type']) {
-      headers['content-type'] = req.headers['content-type'];
-    }
-    if (req.headers['upload-size']) {
-      headers['upload-size'] = req.headers['upload-size'];
-    }
-    if (bodyBuffer) {
-      headers['content-length'] = bodyBuffer.length;
-    }
-    return headers;
+  const headers: http.OutgoingHttpHeaders = {
+    'accept': req.headers['accept'] || 'application/json, */*'
   };
+  if (token) {
+    headers['authorization'] = `Bearer ${token}`;
+  }
+  if (req.headers['content-type']) {
+    headers['content-type'] = req.headers['content-type'];
+  }
+  if (req.headers['upload-size']) {
+    headers['upload-size'] = req.headers['upload-size'];
+  }
+  if (routeValidation.isUploadRaw) {
+    headers['content-length'] = req.headers['content-length'];
+  } else if (bodyBuffer) {
+    headers['content-length'] = bodyBuffer.length;
+  }
 
-  const timeoutMs = routeValidation.isUploadRaw ? UPSTREAM_UPLOAD_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS;
-
-  // Execute upstream request with 401 refresh-and-retry
   try {
-    let upstreamRes = await doFetch(targetUrl, {
+    const upstreamRes = await doFetch(targetUrl, {
+      visitor: res,
       method,
-      headers: buildHeaders(token),
+      headers,
       body: bodyBuffer,
-      timeoutMs,
-      rejectUnauthorized,
-      onClientAbort: (abort) => {
-        res.on('close', () => {
-          if (!res.writableFinished) abort();
-        });
-      }
+      upload: routeValidation.isUploadRaw ? req : undefined,
+      timeoutMs: routeValidation.isUploadRaw ? UPSTREAM_UPLOAD_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS,
+      rejectUnauthorized
     });
-
-    let newTokens: { access_token: string; refresh_token: string } | undefined;
-
-    // 401 retry with refresh token
-    if (upstreamRes.statusCode === 401 && refreshToken) {
-      try {
-        const refreshed = await exchangeRefreshToken(accountUrl, clientId, refreshToken, rejectUnauthorized, allowedOrigins);
-        token = refreshed.access_token;
-        newTokens = { access_token: refreshed.access_token, refresh_token: refreshed.refresh_token };
-
-        // Retry with refreshed token
-        upstreamRes = await doFetch(targetUrl, {
-          method,
-          headers: buildHeaders(token),
-          body: bodyBuffer,
-          timeoutMs,
-          rejectUnauthorized
-        });
-      } catch {
-        // Refresh failed: proceed to return original 401
-      }
-    }
 
     res.statusCode = upstreamRes.statusCode;
     if (upstreamRes.headers['content-type']) {
@@ -882,11 +847,6 @@ export async function handlePrusaConnectRequest(
     }
     if (upstreamRes.headers['content-length']) {
       res.setHeader('content-length', upstreamRes.headers['content-length']);
-    }
-    if (newTokens) {
-      res.setHeader('x-prusa-access-token', newTokens.access_token);
-      res.setHeader('x-prusa-refresh-token', newTokens.refresh_token);
-      res.setHeader('access-control-expose-headers', 'x-prusa-access-token, x-prusa-refresh-token');
     }
     res.setHeader('cache-control', 'no-store');
     res.end(upstreamRes.body);
@@ -898,15 +858,15 @@ export async function handlePrusaConnectRequest(
 }
 
 /**
- * Exchanges a refresh token for a fresh token pair.
+ * Exchanges a refresh token for a fresh token pair. When Prusa answers with an error, that error has its `status`.
  */
 async function exchangeRefreshToken(
+  visitor: http.ServerResponse,
   accountUrl: string,
   clientId: string,
   refreshToken: string,
   rejectUnauthorized: boolean,
-  allowedOrigins: string[],
-  onClientAbort?: (abort: () => void) => void
+  allowedOrigins: string[]
 ): Promise<{ access_token: string; refresh_token: string; expires_in: number; expiry: number }> {
   const tokenUrl = new URL('/o/token/', accountUrl).toString();
   if (!isTrustedPrusaHost(tokenUrl, allowedOrigins)) {
@@ -920,6 +880,7 @@ async function exchangeRefreshToken(
   });
 
   const res = await doFetch(tokenUrl, {
+    visitor,
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
@@ -928,13 +889,11 @@ async function exchangeRefreshToken(
     body: form.toString(),
     timeoutMs: UPSTREAM_TIMEOUT_MS,
     maxResponseBytes: MAX_JSON_BODY_BYTES,
-    totalTimeout: true,
-    onClientAbort,
     rejectUnauthorized
   });
 
   if (res.statusCode !== 200) {
-    throw new Error(`Refresh token endpoint returned ${res.statusCode}: ${res.body.toString('utf8')}`);
+    throw Object.assign(new Error(`Refresh token endpoint returned ${res.statusCode}: ${res.body.toString('utf8')}`), { status: res.statusCode });
   }
 
   const data = JSON.parse(res.body.toString('utf8'));
@@ -952,15 +911,17 @@ async function exchangeRefreshToken(
 }
 
 interface FetchOptions {
+  /** Who waits for the answer. Once they have left, nothing more is sent for them and a running request ends. */
+  visitor: http.ServerResponse;
   method: string;
   headers?: http.OutgoingHttpHeaders;
   body?: Buffer | string;
+  /** A request whose body is passed on as it arrives, in place of `body`. */
+  upload?: http.IncomingMessage;
   timeoutMs: number;
   rejectUnauthorized: boolean;
   allowRedirectResponse?: boolean;
   maxResponseBytes?: number;
-  totalTimeout?: boolean;
-  onClientAbort?: (abort: () => void) => void;
 }
 
 interface FetchResult {
@@ -974,6 +935,8 @@ interface FetchResult {
  */
 function doFetch(targetUrl: string, opts: FetchOptions): Promise<FetchResult> {
   return new Promise((resolve, reject) => {
+    const { visitor } = opts;
+    if (visitor.destroyed) throw new Error('The visitor left');
     const parsed = new URL(targetUrl);
     const isHttps = parsed.protocol === 'https:';
     const requestFn = isHttps ? https.request : http.request;
@@ -996,7 +959,7 @@ function doFetch(targetUrl: string, opts: FetchOptions): Promise<FetchResult> {
       // Disallow off-site redirects
       const status = cres.statusCode || 500;
       if (!opts.allowRedirectResponse && status >= 300 && status < 400 && cres.headers.location) {
-        cres.resume();
+        creq.destroy();
         reject(new Error(`Redirects not followed: ${status} to ${cres.headers.location}`));
         return;
       }
@@ -1006,25 +969,36 @@ function doFetch(targetUrl: string, opts: FetchOptions): Promise<FetchResult> {
       cres.on('data', (c) => {
         const chunk = Buffer.isBuffer(c) ? c : Buffer.from(c);
         size += chunk.length;
-        if (opts.maxResponseBytes && size > opts.maxResponseBytes) {
+        if (size > (opts.maxResponseBytes ?? MAX_ANSWER_BYTES)) {
           cres.destroy(new Error('Upstream response exceeded size limit'));
           return;
         }
         chunks.push(chunk);
       });
       cres.on('end', () => {
-        resolve({
-          statusCode: status,
-          headers: cres.headers,
-          body: Buffer.concat(chunks)
+        const answer = { statusCode: status, headers: cres.headers, body: Buffer.concat(chunks) };
+        if (!opts.upload || creq.writableFinished) {
+          resolve(answer);
+          return;
+        }
+        // Answered before the whole file was sent, for example with a 401: stop sending. An answer to the last
+        // bytes can also overtake the confirmation that they were sent, so give a complete file time to finish.
+        if (status >= 300 || !opts.upload.complete) creq.destroy();
+        creq.once('close', () => {
+          if (status >= 300 || creq.writableFinished) resolve(answer);
+          else reject(new Error('it answered before the file was complete'));
         });
       });
       cres.on('error', (err) => reject(err));
     });
 
-    // Account HTML requests have a total deadline as well as socket inactivity
-    // timeout, so a trickling response cannot retain a credential submission.
-    if (opts.allowRedirectResponse || opts.totalTimeout) {
+    const leave = () => creq.destroy();
+    visitor.once('close', leave);
+    creq.once('close', () => visitor.off('close', leave));
+
+    // A total deadline as well as the socket inactivity timeout, so a trickling response
+    // cannot retain a credential submission. An upload has its own timer below.
+    if (!opts.upload) {
       const deadline = setTimeout(() => creq.destroy(new Error('Upstream request timed out')), opts.timeoutMs);
       deadline.unref();
       creq.once('close', () => clearTimeout(deadline));
@@ -1038,11 +1012,21 @@ function doFetch(targetUrl: string, opts: FetchOptions): Promise<FetchResult> {
       reject(err);
     });
 
-    if (opts.onClientAbort) {
-      opts.onClientAbort(() => creq.destroy());
-    }
-
-    if (opts.body) {
+    if (opts.upload) {
+      const { upload } = opts;
+      // Runs out when either side stops moving; not while Prusa works on the complete file.
+      const idle = setTimeout(() => creq.destroy(new Error('the upload stalled')), UPLOAD_IDLE_MS);
+      upload.on('data', () => idle.refresh());
+      creq.once('finish', () => clearTimeout(idle));
+      creq.once('close', () => {
+        clearTimeout(idle);
+        // Read the rest and drop it: closing on a browser that is still sending would cost it the answer.
+        upload.unpipe(creq);
+        upload.resume();
+      });
+      // Not pipeline(): that would close the visitor's connection when Prusa fails.
+      upload.pipe(creq);
+    } else if (opts.body) {
       creq.end(opts.body);
     } else {
       creq.end();
