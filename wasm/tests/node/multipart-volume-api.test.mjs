@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createEngineCore } from '../../web/engine-core.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const modulePath = path.resolve(process.env.ORCA_ENGINE_MODULE || 'wasm/build/multipart-volume-api-runtime/wasm/engine/orca_engine.mjs');
+const modulePath = path.resolve(process.env.ORCA_ENGINE_MODULE || 'wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs');
 const hash = value => createHash('sha256').update(value).digest('hex');
 const near = (actual, expected, tolerance = 1e-9) => actual.forEach((v, i) => assert.ok(Math.abs(v - expected[i]) < tolerance, `${actual} != ${expected}`));
 

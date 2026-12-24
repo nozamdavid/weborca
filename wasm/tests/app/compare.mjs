@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Browser test of the preset compare dialog: two process presets list their differing settings. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -49,7 +49,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'compare');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All compare tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Compare tests FAILED:', err);

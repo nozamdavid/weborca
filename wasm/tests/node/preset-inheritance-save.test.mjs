@@ -11,13 +11,17 @@ const stubs = {
   appStore: `import {useSyncExternalStore} from 'react';
     let state={};const listeners=new Set();
     export const useAppStore=Object.assign(()=>useSyncExternalStore(fn=>{listeners.add(fn);return()=>listeners.delete(fn)},()=>state),{
-      getState:()=>state,setState:update=>{state={...state,...(typeof update==='function'?update(state):update)};listeners.forEach(fn=>fn())}});`,
-  i18n: `export const useTranslation=()=>({t:(key,args)=>key.replace(/{{(.*?)}}/g,(_,k)=>args?.[k]??k)});`,
+      getState:()=>state,setState:update=>{state={...state,...(typeof update==='function'?update(state):update)};listeners.forEach(fn=>fn())}});
+    export const changeParent=(preset,inherits)=>window.changeParent(preset,inherits);`,
+  history: `export const assertInStep=()=>{};`,
+  calibrationChanges: `export const withoutCalibration=state=>state;`,
+  i18n: `export const useTranslation=()=>({t:(key,args)=>key.replace(/{{(.*?)}}/g,(_,k)=>args?.[k]??k)});export const translate=key=>key;`,
+  toastStore: `export const showToast=()=>{};`,
   Dialog: `import React from 'react';export const Dialog=({children})=><div role="dialog">{children}</div>;`,
   systemProfiles: `export const systemProfiles=async()=>[];`,
   orcaEngine: `export const getEngine=async()=>({call:async(method,args)=>{
     if(method==='getConfig')return args.keys?Object.fromEntries(args.keys.map(k=>[k,window.slotConfig[k]])):window.slotConfig;
-    if(method==='getOption')return {value:args.serializedValue??window.slotConfig[args.key]};
+    if(method==='getOption')return {value:args.serializedValue??window.slotConfig[args.key]};if(method==='getPresetConfig')return {inherited:'system',shadow:'system',manual:'system'};
     throw Error(method)}});export const getCompatiblePresets=async()=>({compatibleUserPresets:[]});`,
   presetArchive: `export const parsePresetsFromUniversalInput=()=>{};export const exportDesktopPrinterBundle=()=>{};export const exportDesktopFilamentBundle=()=>{};export const exportDesktopPresetsZip=()=>{};`,
 };
@@ -57,19 +61,21 @@ for (const kind of ['process','filament','printer']) for (const scenario of ['in
       await page.addScriptTag({content:bundle.outputFiles.find(f=>f.path.endsWith('.js')).text});
       await page.evaluate(kind=>{
         const memory=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>memory.get(k)??null,setItem:(k,v)=>memory.set(k,v)}});
-        Object.defineProperty(navigator,'locks',{value:{request:async(_name,work)=>work()}});
+        Object.defineProperty(navigator,'locks',{value:{request:async(_name,...args)=>args.at(-1)()}});
         const users=[
           {kind,name:'Parent',inherits:'System',values:{inherited:'parent',shadow:'parent'}},
           {kind,name:'Child',inherits:'Parent',values:{shadow:'child'},cloudRef:{accountId:'identity',id:'same'}},
           {kind,name:'Descendant',inherits:'Child',values:{}},
           {kind,name:'Other parent',inherits:'Other system',values:{inherited:'new parent'}},
-        ];
+        ].map((preset,index)=>({...preset,id:`local-${index}`}));
         localStorage.setItem('orca_user_presets',JSON.stringify(users));
         window.slotConfig={inherited:'parent',shadow:'edited',manual:'edit'};
-        window.store.setState({userPresets:users,selectedVendor:'',isSelectingPreset:false,
+        window.store.setState({userPresets:users,selectedVendor:'',isSelectingPreset:false,configDefs:{},calibrationChanges:{},applyUserPresets:async userPresets=>window.store.setState({userPresets}),
+          selectedUserPresets:{process:{id:'local-1',system:'System'},printer:{id:'local-1',system:'System'},filaments:[undefined,{id:'local-1',system:'System'}]},
           processes:[{name:'System'},{name:'Other system'}],filaments:[{name:'System'},{name:'Other system'}],printers:[{name:'System'},{name:'Other system'}],
           selectedProcess:'Child',selectedPrinter:'Child',selectedFilament:'Sibling',selectedFilaments:['Sibling','Child'],activeFilamentSlot:1,
-          activeUserPreset:{process:'Child',printer:'Child',filament:null},presetConfig:{inherited:'parent',shadow:'child',manual:'default'},
+          presetConfig:{inherited:'parent',shadow:'child',manual:'default'},
+          currentConfig:{inherited:'parent',shadow:'edited',manual:'edit'},
           processOverrides:{inherited:'parent',shadow:'edited',manual:'edit'},printerOverrides:{inherited:'parent',shadow:'edited',manual:'edit'},filamentOverrides:{shadow:'edited',manual:'edit',project:'exclude'},
           closeSavePresetDialog:()=>window.store.setState({savePresetDialogTarget:null}),
           saveCurrentUserPreset:window.save,
@@ -97,18 +103,17 @@ for (const kind of ['process','filament','printer']) for (const scenario of ['in
       const options=await page.locator('#preset-parent option').evaluateAll(nodes=>nodes.map(n=>n.value));
       assert.ok(options.includes('Other parent'),'custom bases must be selectable');
       assert.ok(!options.includes('Child')&&!options.includes('Descendant'),'cycles must be excluded');
+      // The store changes the parent. Here it stores what it is asked to, and then refuses.
+      await page.evaluate(()=>{window.changeParent=async({id},inherits)=>{
+        window.store.setState({userPresets:window.store.getState().userPresets.map(p=>p.id===id?{...p,inherits}:p)});
+        window.changeParent=async()=>{throw new Error("'Child' was deleted in another tab.")};
+      }});
       await page.selectOption('#preset-parent','Other parent');
-      await page.waitForFunction(()=>window.store.getState().userPresets.find(p=>p.name==='Child').inherits==='Other parent');
-      assert.deepEqual(await page.evaluate(()=>window.applied),{preset:'Other system',values:{inherited:'new parent',shadow:'child'}});
-      await page.evaluate(kind=>{
-        const s=window.store.getState();
-        window.store.setState({activeUserPreset:{...s.activeUserPreset,[kind]:'Descendant'},selectedFilaments:['Sibling','Descendant']});
-        window.renderInheritance(kind,'Child');window.applied=null;
-      },kind);
-      await page.waitForFunction(()=>document.querySelector('#preset-parent')?.value==='Other parent');
+      await page.waitForFunction(()=>document.querySelectorAll('#preset-inheritance li')[1]?.innerText==='Other parent');
+      assert.deepEqual(await page.locator('#preset-inheritance li').allInnerTexts(),['Child','Other parent','Other system']);
       await page.selectOption('#preset-parent','Parent');
-      await page.waitForFunction(()=>window.applied!==null);
-      assert.deepEqual(await page.evaluate(()=>window.applied),{preset:'System',values:{inherited:'parent',shadow:'child'}},'rebasing an ancestor refreshes the selected child and preserves each level of overrides');
+      assert.equal(await page.locator('#preset-inheritance [role=alert]').innerText({timeout:5000}),"'Child' was deleted in another tab.");
+      assert.equal(await page.inputValue('#preset-parent'),'Other parent');
       return;
       }
       // Restore the original parent before testing a save of a nested child.
@@ -116,7 +121,7 @@ for (const kind of ['process','filament','printer']) for (const scenario of ['in
         const s=window.store.getState();s.userPresets.find(p=>p.name==='Child').inherits='Parent';
         if (kind !== 'filament') {
           s.userPresets.find(p=>p.name==='Parent').values.inherited='0.2000';
-          s.presetConfig.inherited='0.2';
+          s.presetConfig.inherited=s.currentConfig.inherited='0.2';
           s[kind === 'process' ? 'processOverrides' : 'printerOverrides'].inherited='0.2000';
         }
         window.store.setState({savePresetDialogTarget:{kind,baseName:'Child'}});window.renderSave();

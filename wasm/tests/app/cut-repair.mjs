@@ -26,18 +26,13 @@ import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { startServer, stopServer } from './lib/dist.mjs';
+import { clickTool } from './lib/ui.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
 const PORT = parseInt(process.env.PORT || '5092', 10);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -121,8 +116,7 @@ async function runBrowserCutRepairSuite(browserType, browserName) {
 
     // 4. Test mutual tool exclusion and Cut panel open/close
     console.log(`[${browserName}] Testing mutual tool exclusion and Cut panel...`);
-    const cutBtn = await page.waitForSelector('#tool-cut-btn', { timeout: 5000 });
-    await cutBtn.click();
+    await clickTool(page, '#tool-cut-btn');
     await page.waitForSelector('#cut-tool-panel', { state: 'visible', timeout: 5000 });
 
     // Verify literal implementation field labels are absent
@@ -263,7 +257,7 @@ async function runBrowserCutRepairSuite(browserType, browserName) {
     });
 
     // Open cut panel and add connector
-    await page.click('#tool-cut-btn');
+    await clickTool(page, '#tool-cut-btn');
     await page.waitForSelector('#cut-tool-panel', { state: 'visible', timeout: 5000 });
     await page.fill('#cut-z-input', '10.0');
 
@@ -431,12 +425,12 @@ async function runBrowserCutRepairSuite(browserType, browserName) {
     });
 
     // Open text tool
-    const textBtn = await page.waitForSelector('#tool-text-btn', { timeout: 5000 });
-    await textBtn.click();
+    await clickTool(page, '#tool-text-btn');
     await page.waitForSelector('#text-emboss-panel, #text-tool-panel', { state: 'visible', timeout: 5000 });
 
-    // Trigger repair while text tool is active
-    await page.click('#repair-object-btn');
+    // The selection panel is hidden now, so repair from the object's menu in the list
+    await page.click('[data-testid^="object-more-btn-"]');
+    await page.click('#menu-action-repair');
     await page.waitForSelector('#repair-badge-manifold', { timeout: 15000 });
 
     // Verify text tool was safely closed
@@ -593,7 +587,7 @@ async function main() {
 
   try {
     await runBrowserCutRepairSuite(chromium, 'chromium');
-    await runBrowserCutRepairSuite(firefox, 'firefox');
+    if (process.env.SKIP_FIREFOX !== '1') await runBrowserCutRepairSuite(firefox, 'firefox');
     console.log(`\n🎉 All Cut & Repair browser tests passed successfully on Chromium and Firefox!`);
   } finally {
     await stopServer(PORT);

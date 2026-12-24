@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Browser test of the flushing volumes dialog: it needs two filaments, edits the matrix and multiplier, and can auto-calculate. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -80,7 +80,8 @@ async function runSuite(browserType, name) {
     await page.evaluate(() => window.__releaseSave());
     await page.waitForSelector('[data-testid="save-preset-dialog"]', { state: 'detached', timeout: 10000 });
     const saved = await page.evaluate(() => window.__appStore.getState().userPresets.find((p) => p.name === 'Flush test filament'));
-    assert.equal(saved.values.nozzle_temperature, '237');
+    // The system preset has values for six nozzle variants. The printer shows the first.
+    assert.equal(saved.values.nozzle_temperature, '237,220,220,220,220,220');
     assert.equal(saved.values.flush_volumes_matrix, undefined);
     assert.equal(saved.values.flush_multiplier, undefined);
     const afterSave = await page.evaluate(() => window.__orcaEngine.getConfig());
@@ -93,10 +94,24 @@ async function runSuite(browserType, name) {
     await page.getByTestId('close-dialog-btn').click();
     await page.click('#flush-open');
     assert.equal(await page.inputValue('#flush-0-1'), '500');
+    // Desktop allows multipliers from 0 to 3.
+    for (const [typed, kept] of [['-1', '0'], ['4', '3'], ['0', '0']]) {
+      await page.fill('#flush-multiplier', typed);
+      assert.equal(await page.inputValue('#flush-multiplier'), kept);
+    }
     await page.click('#flush-auto');
     assert.notEqual(await page.inputValue('#flush-0-1'), '500');
-    await page.click('#flush-cancel');
+    await page.click('#flush-apply');
     await page.waitForSelector('#flush-dialog', { state: 'detached' });
+    assert.equal(await cfg('flush_multiplier'), '0');
+
+    log('in the fast purge mode the dialog works on the multiplier of that mode');
+    await page.evaluate(() => window.__appStore.getState().applyOptionChange('prime_volume_mode', 'Fast', 'print'));
+    await page.click('#flush-open');
+    await page.fill('#flush-multiplier', '1.6');
+    await page.click('#flush-apply');
+    await page.waitForSelector('#flush-dialog', { state: 'detached' });
+    assert.deepEqual([parseFloat(await cfg('flush_multiplier_fast')), await cfg('flush_multiplier')], [1.6, '0']);
     log('all checks passed');
   } finally {
     await browser.close();
@@ -106,7 +121,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'flush');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All flush volume tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Flush volume tests FAILED:', err);

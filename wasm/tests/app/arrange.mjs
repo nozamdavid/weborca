@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Browser test of the arrange options dialog: spacing and rotation are saved and used by Arrange. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -21,7 +21,7 @@ async function runSuite(browserType, name) {
     await page.mouse.click(1000, 300, { button: 'right' });
     await page.hover('#plate-menu-primitive');
     await page.click('#plate-menu-cube');
-    await page.waitForFunction((n) => window.__plateStore.getState().objects.length === n, count, { timeout: 120000 });
+    await page.waitForFunction((n) => window.__plateStore.getState().objects.length === n && !window.__appStore.getState().isModelLoading, count, { timeout: 120000 });
   };
 
   try {
@@ -48,7 +48,7 @@ async function runSuite(browserType, name) {
     assert.ok((await gap()) >= 34, `gap ${await gap()}`);
 
     log('the settings are remembered, and an invalid spacing is refused');
-    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('orca.arrange'))), { spacing: 35, allowRotations: false });
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('orca.arrange'))), { spacing: 35, allowRotations: false, plateScope: 'all' });
     await page.locator('.menu-label', { hasText: 'Edit' }).first().click();
     await page.locator('.menu.open .menu-item', { hasText: 'Arrange options' }).first().click();
     assert.equal(await page.inputValue('#arrange-spacing'), '35');
@@ -64,7 +64,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'arrange');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All arrange tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Arrange tests FAILED:', err);

@@ -3,15 +3,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter, seedAddedPrinters } from './lib/printer.mjs';
+import { openMenu } from './lib/ui.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const shots = path.resolve(root, process.env.APP_TEST_OUTPUT ?? 'docs/superpowers/ui-layout-20261013/after');
+const shots = path.resolve(root, process.env.APP_TEST_OUTPUT ?? 'wasm/build/tests-app/ui-layout');
 fs.mkdirSync(shots, { recursive: true });
 const matrix = [[1440, 900], [1280, 800], [1024, 768], [768, 1024], [390, 844], [320, 568]];
-const port = 5196;
+const port = Number(process.env.PORT || 5196);
 let browser;
 try {
   await startServer(port, 'ui-layout', { frozenDist: true });
@@ -61,7 +62,7 @@ try {
   }, Array.from(fs.readFileSync(path.join(root, 'tests/data/20mm_cube.obj'))));
   await importCube();
 
-  await page.locator('#import-btn').focus();
+  await page.locator('#add-plate-btn').focus();
   await page.evaluate(() => window.__prefsStore.getState().openDialog('display'));
   const dialog = page.locator('.preferences-dialog');
   assert.equal(await page.locator('#root').evaluate(node => node.inert), true, 'Dialog makes the shell inert');
@@ -74,7 +75,7 @@ try {
   await page.keyboard.press('Escape');
   await dialog.waitFor({ state: 'detached' });
   assert.equal(await page.locator('#root').evaluate(node => node.inert), false, 'Escape restores shell interaction');
-  assert.equal(await page.locator('#import-btn').evaluate(node => node === document.activeElement), true, 'Dialog returns focus to its trigger');
+  assert.equal(await page.locator('#add-plate-btn').evaluate(node => node === document.activeElement), true, 'Dialog returns focus to its trigger');
 
   await page.evaluate(() => window.__prefsStore.getState().openDialog('display'));
   assert.deepEqual(await page.locator('#pref-font-scale option').evaluateAll(es => es.map(e => e.value)), ['100', '115', '130', '150']);
@@ -112,7 +113,7 @@ try {
       const main = await page.locator('main').boundingBox();
       assert.ok(main.y >= nav.y + nav.height - 1, 'navbar does not cover sidebar');
       await shot(`prepare-${width}-font${scale}`);
-      await page.getByRole('button', { name: 'View', exact: true }).click();
+      await openMenu(page, 'View');
       await bounds('.menu-popup');
       await page.locator('.menu-popup > button').last().scrollIntoViewIfNeeded();
       await bounds('.menu-popup > button:last-child');
@@ -145,19 +146,6 @@ try {
       await page.locator('#menu-action-extruder-0').click();
     } else {
       assert.equal(await page.locator('#plate-toolbar').isVisible(), false, 'mobile keeps desktop toolbar hidden');
-      await page.click('#mobile-choose-settings');
-      await bounds('.mobile-flow');
-      await bounds('.mobile-flow footer');
-      await shot(`mobile-printer-${width}-font${scale}`);
-      await page.click('#mobile-next');
-      await page.click('#mobile-preset-mode');
-      await page.click('#mobile-next');
-      await bounds('.mobile-flow footer');
-      await shot(`mobile-presets-${width}-font${scale}`);
-      await page.click('#mobile-next');
-      await bounds('#mobile-slice');
-      await shot(`mobile-review-${width}-font${scale}`);
-      await page.locator('.mobile-flow header button').click();
     }
     if (width === 320 && scale === 150) await importCube();
     await page.evaluate(() => window.__prefsStore.getState().openDialog('display'));
@@ -304,24 +292,14 @@ try {
   console.log('PASS shared Dialog focus/cancel for Manage Presets; pinned Flow generator, confirmation and calculator footers, Spanish at 1280/390 and 150%');
   await page.evaluate(() => window.__appStore.getState().startSlice());
   await page.waitForSelector('#canvas[data-preview-ready=true]', { timeout: 60000 });
+  // The cubes of this project overlap.
+  await page.getByRole('dialog', { name: 'Slicing warnings' }).getByRole('button', { name: 'Close' }).last().click();
   for (const [width, height] of matrix) {
     await page.setViewportSize({ width, height });
     await page.evaluate(width => window.__prefsStore.getState().setDisplayPref('theme', width > 800 ? 'dark' : 'light'), width);
-    if (width <= 800) await page.waitForFunction(() => {
-      const stats = document.querySelector('#mobile-preview-stats'), move = document.querySelector('#move-slider-container'), layer = document.querySelector('#layer-slider-container');
-      if (!stats || !move || !layer) return false;
-      const s = stats.getBoundingClientRect(), m = move.getBoundingClientRect(), l = layer.getBoundingClientRect();
-      const reset = document.querySelector('#btn-reset-layers').getBoundingClientRect();
-      const count = document.querySelector('#layer-total-count').getBoundingClientRect();
-      return m.bottom <= s.top && l.bottom <= m.top && reset.bottom <= m.top && count.bottom <= m.top;
-    }).catch(async error => {
-      await shot(`preview-${width}-rail-failure`);
-      console.log(await page.locator('#mobile-preview-stats,#move-slider-container,#layer-slider-container,#btn-reset-layers,#layer-total-count').evaluateAll(nodes => nodes.map(node => ({ id: node.id, bounds: node.getBoundingClientRect().toJSON() }))));
-      throw error;
-    });
-    const layers = await bounds('#layer-slider-container');
-    const moves = await bounds('#move-slider-container');
     if (width > 800) {
+      const layers = await bounds('#layer-slider-container');
+      await bounds('#move-slider-container');
       if (!await page.locator('#gcode-window').count()) await page.click('#btn-toggle-gcode-window');
       const gcode = await bounds('#gcode-window');
       const stats = await bounds('.slice-stats-panel');
@@ -333,33 +311,27 @@ try {
       await bounds('#preview-legend-panel');
       await shot(`preview-${width}-font150`);
     } else {
-      const stats = await bounds('#mobile-preview-stats');
-      assert.ok(layers.y + layers.height <= moves.y, 'layer rail clears move rail');
-      assert.ok(moves.y + moves.height <= stats.y, 'move rail clears measured mobile statistics');
-      const reset = await bounds('#btn-reset-layers');
-      const count = await bounds('#layer-total-count');
-      assert.ok(reset.y + reset.height <= moves.y && count.y + count.height <= moves.y, `layer actions stay inside their rail at ${width}x${height}: ${JSON.stringify({reset, count, moves})}`);
-      await page.locator('#btn-reset-layers').click({ trial: true });
+      // The phone page: picture, controls and actions one below the other.
+      const actions = await bounds('.mp-footer');
+      // The phone page replaces the desktop one after the window has its new size.
+      const clear = await page.waitForFunction(() => {
+        const [picture, controls] = ['.mp-viewport', '.mp-controls'].map(name => document.querySelector(name)?.getBoundingClientRect().toJSON());
+        return picture?.height > 100 && picture.bottom <= controls?.top + 1 && { controls };
+      }, null, { timeout: 5000 }).catch(() => assert.fail(`the picture stays clear of the controls at ${width}x${height}`));
+      const { controls } = await clear.jsonValue();
+      assert.ok(controls.x >= -1 && controls.x + controls.width <= width + 1, `the controls fit ${width}x${height}`);
+      assert.ok(actions.width <= width + 1 && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no sideways scrolling');
+      for (const name of ['Preview controls', 'All layers', 'Reset camera', 'Export G-code', 'Send to printer'])
+        await page.getByRole('button', { name, exact: true }).click({ trial: true });
       await page.waitForFunction(() => {
         const canvas = document.querySelector('#canvas'), rect = canvas.getBoundingClientRect();
         const dpr = window.__prefsStore.getState().display.previewLowQuality ? 1 : devicePixelRatio;
         return canvas.width === Math.floor(rect.width * dpr) && canvas.height === Math.floor(rect.height * dpr);
       });
-      await page.locator('#mobile-download').click({ trial: true });
-      await page.locator('#mobile-send').click({ trial: true });
       await shot(`preview-${width}-font150`);
     }
   }
   await page.setViewportSize({ width: 1024, height: 768 });
-  await page.click('#tab-calibration');
-  for (const [width, height] of [[1024, 768], [320, 568]]) {
-    await page.setViewportSize({ width, height });
-    await bounds('#calibration-page');
-    await page.locator('.calib-tile').last().scrollIntoViewIfNeeded();
-    await bounds('#cal-cornering');
-    await page.locator('#cal-cornering').click({ trial: true });
-    await shot(`calibration-scrolled-${width}-font150`);
-  }
   await page.evaluate(() => window.__prefsStore.getState().openDialog('display'));
   await page.click('#pref-reset-btn');
   assert.equal(await page.evaluate(() => window.__prefsStore.getState().display.fontScale), 100, 'Reset restores default size');

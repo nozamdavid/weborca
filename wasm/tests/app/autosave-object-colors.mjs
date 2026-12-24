@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
-const port = 5280;
+const port = Number(process.env.PORT || 5280);
 const cube = readFileSync(new URL('../../../tests/data/20mm_cube.obj', import.meta.url), 'utf8');
 async function snapshot(page) {
   await page.waitForFunction(() => window.__plateScene?.objectMeshes.size === 2);
@@ -24,7 +24,7 @@ async function suite(browserType) {
       const app = window.__appStore.getState();
       await app.chooseVendor('Snapmaker'); await app.choosePrinter('Snapmaker U1 (0.4 nozzle)');
       const preset = window.__appStore.getState().filaments.find(p => p.isCompatible && p.name.startsWith('Generic PLA'));
-      await app.chooseFilament(preset.name); await app.addFilamentSlot(preset.name);
+      await app.chooseFilament(preset.name);
       await app.setSlotColor(0, '#CC1122'); await app.setSlotColor(1, '#0047BB');
       await app.importModelFile(new File([text], 'red.obj'));
       await app.importModelFile(new File([text], 'blue.obj'));
@@ -35,7 +35,7 @@ async function suite(browserType) {
     }, cube);
     const before = await snapshot(page);
     assert.deepEqual(before.assignments, [[1], [2]]);
-    assert.equal(before.palette, '#CC1122;#0047BB');
+    assert.match(before.palette, /^#CC1122;#0047BB;/);
     assert.notDeepEqual(before.colors[0], before.colors[1], 'objects have distinct rendered vertex colors');
     await page.reload();
     await page.waitForSelector('#recovery-restore', {timeout: 90000}); await page.click('#recovery-restore');
@@ -65,4 +65,4 @@ async function suite(browserType) {
   } finally { await browser.close(); }
 }
 await startServer(port, 'autosave-object-colors');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

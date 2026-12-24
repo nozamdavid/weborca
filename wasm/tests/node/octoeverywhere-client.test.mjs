@@ -384,6 +384,29 @@ test('disposal aborts in-flight operations and suppresses delayed JSON results a
   await assert.rejects(api.getInfo(), { name: 'AbortError' });
 });
 
+test('a request that never answers ends; uploads and streams have no limit', async t => {
+  let expire;
+  const limits = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    limits.push(ms);
+    const controller = new AbortController();
+    expire = () => controller.abort(new DOMException('Synthetic limit', 'TimeoutError'));
+    return controller.signal;
+  });
+  const hang = (_url, { signal }) => new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason)));
+  t.mock.method(globalThis, 'fetch', hang);
+  const api = make(t);
+  const failed = new Promise(resolve => api.connect(() => assert.fail('no state'), resolve));
+  expire?.();
+  assert.equal((await Promise.race([failed, new Promise(resolve => setTimeout(resolve, 200, {}))])).code, 600);
+  assert.ok(limits[0] > 45_000, "the gateway's own answer after 45 seconds comes first");
+
+  const started = limits.length;
+  void api.printerCall('files/upload?path=a.gcode', { method: 'PUT', body: 'G28' }).catch(() => {});
+  void api.printerCall('webcam/stream?index=0').catch(() => {});
+  assert.equal(limits.length, started);
+});
+
 test('HTTP errors do not auto-retry reads or mutations and sanitize secrets', async t => {
   let reads = 0, mutations = 0;
   t.mock.method(globalThis, 'fetch', async (url) => {
@@ -421,6 +444,24 @@ test('plugin Status errors and service errors are safe and retain actionable rec
     assert.equal(err.message, expectedMessage);
     assert.equal(err.message.includes('secret'), false);
   }
+});
+
+test('a reading says which job it is from, and a command waits for a new one', async t => {
+  const now = structuredClone(status);
+  mockGateway(t, undefined, { status: now });
+  const api = make(t), states = [];
+  const stop = api.connect(state => states.push(state), assert.fail, { pollIntervalMs: 1e6 });
+  while (!states.length) await new Promise(resolve => setImmediate(resolve));
+  // The same file is printed again.
+  now.OctoEverywhereStatus.MostRecentPrintIdStr = 'next-print';
+  await api.refreshState();
+  now.OctoEverywhereStatus = { PrintStartTimeSec: 1000 };
+  await api.refreshState();
+  now.OctoEverywhereStatus.PrintStartTimeSec = 2000;
+  await api.refreshState();
+  assert.deepEqual(states.map(state => state.file), Array(4).fill('example-print'));
+  assert.deepEqual(states.map(state => state.jobId), ['synthetic-print', 'next-print', '1000:example-print', '2000:example-print']);
+  stop();
 });
 
 test('controls gate on runtime features/state and send only exact common payloads and temperature ranges', async t => {
@@ -468,6 +509,9 @@ test('new upload-and-print adapter queries runtime status then starts returned p
   await api.upload({ filename: 'fixture.gcode', gcode: new Uint8Array([1]), print: true, onProgress: p => { progress = p; } });
   assert.equal(progress, 1); assert.deepEqual(JSON.parse(calls.find(c => c.url.endsWith('/start')).init.body), { Path: 'gcode/returned.gcode' });
   assert.equal(calls.filter(c => c.init.method === 'PUT').length, 1);
+  const starts = calls.filter(c => c.url.endsWith('/start')).length;
+  await assert.rejects(api.upload({ filename: 'fixture.gcode', gcode: new Uint8Array([1]), print: true, beforeStart: () => { throw Error('removed'); } }), /removed/);
+  assert.equal(calls.filter(c => c.url.endsWith('/start')).length, starts, 'the check right before the start stops it');
   await assert.rejects(api.upload({ filename: 'pretend.3mf', gcode: new Uint8Array([1]), print: false }));
 });
 

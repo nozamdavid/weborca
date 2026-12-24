@@ -6,7 +6,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
-import { chromium } from '../node_modules/playwright/index.mjs';
+import { chromium } from './lib/browser.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const app = path.join(root, 'wasm/app');

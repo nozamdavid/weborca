@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const port = Number(process.env.PORT || 5291);
@@ -25,10 +25,11 @@ async function suite(browserType) {
   };
   const backup = () => page.evaluate(async () => {
     const record = await window.__autosave.readAutosave();
-    return record && { savedAt: record.savedAt, notes: record.setup.options.notes, bytes: record.bytes?.length };
+    return record && { savedAt: record.savedAt, notes: record.setup.options.notes, bytes: record.bytes?.size };
   });
   const waitForBackup = async predicate => {
-    const deadline = Date.now() + 15000;
+    // Autosave waits for calm: 3 seconds, or ten times as long as the last save took.
+    const deadline = Date.now() + 60000;
     do {
       const record = await backup();
       if (predicate(record)) return record;
@@ -68,6 +69,8 @@ async function suite(browserType) {
     await page.waitForSelector('#recovery-dialog');
     await page.click('#recovery-restore');
     await page.waitForSelector('#recovery-dialog', { state: 'detached' });
+    // The next import or slice ends the restored state; until then the app keeps Prepare in front.
+    await page.evaluate(() => window.__appStore.setState({ sessionRecovery: 'idle' }));
     assert.equal(await page.evaluate(() => window.__appStore.getState().currentConfig.notes), second.notes);
     await preview();
     assert.equal(await page.locator('#view-type-select').inputValue(), 'Speed');
@@ -120,4 +123,4 @@ async function suite(browserType) {
 }
 
 await startServer(port, 'preview-scheme-persistence');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

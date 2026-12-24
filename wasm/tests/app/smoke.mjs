@@ -25,21 +25,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
 // Import G-code hasher
 const { hashGcode } = await import('../lib/gcode_hash.mjs');
 
-const PORT = 5058;
+const PORT = Number(process.env.PORT || 5058);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
-const REFERENCE_PATH = path.resolve(repoRoot, 'wasm/tests/parity/refs-portable/cube-voron.json');
-const reference = JSON.parse(fs.readFileSync(REFERENCE_PATH, 'utf8'));
+const REFERENCE_PATH = path.resolve(repoRoot, 'wasm/tests/parity/refs-current-native/cube-voron.gcode');
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const BENCHY_MODEL_PATH = path.resolve(repoRoot, 'wasm/build/models/3DBenchy.stl');
 const SCREENSHOT_DIR = path.resolve(repoRoot, 'wasm/build/tests-app');
@@ -119,12 +112,12 @@ async function runBrowserSuite(browserType, browserName) {
 
     // Wait for Slice button to enable
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && !btn.disabled;
     }, null, { timeout: 15000 });
 
     console.log(`[${browserName}] Slicing cube...`);
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
 
     // Verify progress bar appears
     await page.waitForSelector('#preview-slicing-overlay', { state: 'visible', timeout: 15000 });
@@ -133,7 +126,7 @@ async function runBrowserSuite(browserType, browserName) {
     // Wait for slicing completion & stats
     await page.waitForFunction(() => {
       const stats = document.getElementById('stats-section');
-      const sliceBtn = document.getElementById('slice-btn');
+      const sliceBtn = document.getElementById('slice-plate-btn');
       return stats !== null && sliceBtn && !sliceBtn.disabled;
     }, null, { timeout: 60000 });
 
@@ -156,7 +149,7 @@ async function runBrowserSuite(browserType, browserName) {
     });
 
     const computedHash = hashGcode(gcodeText);
-    const expectedHash = reference.normalizedSha256;
+    const expectedHash = hashGcode(fs.readFileSync(REFERENCE_PATH, 'utf8'));
     console.log(`[${browserName}] G-Code Hash: ${computedHash}`);
     console.log(`[${browserName}] Expected Hash: ${expectedHash}`);
 
@@ -166,7 +159,6 @@ async function runBrowserSuite(browserType, browserName) {
     results.push({ name: 'Voron Cube Parity Slice (SHA-256 match)', pass: true });
 
     // -------------------------------------------------------------------------
-    await page.click("#tab-prepare"); await page.waitForSelector("#printer-select", { state: "visible", timeout: 5000 });
     // Step 3: Bambu Lab X1 Carbon Slicing (100 Layers)
     // -------------------------------------------------------------------------
     await page.click("#tab-prepare"); await page.waitForSelector("#printer-select", { state: "visible", timeout: 5000 });
@@ -196,15 +188,15 @@ async function runBrowserSuite(browserType, browserName) {
 
     // Wait for slice button
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && !btn.disabled;
     }, null, { timeout: 15000 });
 
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
 
     // Wait for slice completion
     await page.waitForFunction(() => {
-      const sliceBtn = document.getElementById('slice-btn');
+      const sliceBtn = document.getElementById('slice-plate-btn');
       const status = document.getElementById('status-text');
       return sliceBtn && !sliceBtn.disabled && status && status.textContent?.includes('complete');
     }, null, { timeout: 60000 });
@@ -230,12 +222,12 @@ async function runBrowserSuite(browserType, browserName) {
 
     // Wait for model load & arrangement to complete and slice button to be ready
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && !btn.disabled;
     }, null, { timeout: 15000 });
 
     // Trigger slice
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
 
     // Slicing switches to Preview; its overlay exposes the visible Cancel control.
     await page.waitForSelector('#preview-cancel-btn', { state: 'visible', timeout: 5000 });
@@ -245,10 +237,10 @@ async function runBrowserSuite(browserType, browserName) {
 
     // Wait for cancel to settle
     await page.waitForFunction(() => {
-      const sliceBtn = document.getElementById('slice-btn');
+      const sliceBtn = document.getElementById('slice-plate-btn');
       const state = window.__appStore.getState();
       return !document.getElementById('preview-slicing-overlay') && sliceBtn && !sliceBtn.disabled &&
-        !state.isSlicing && state.sliceStatusText === 'Slicing canceled.' && state.engineError === null;
+        !state.isSlicing && state.sliceStatusText.startsWith('Slicing canceled') && state.engineError === null;
     }, null, { timeout: 5000, polling: 10 });
 
     const cancelDurationMs = Date.now() - cancelStart;
@@ -284,7 +276,7 @@ async function main() {
   try {
     await startServer(PORT, 'smoke');
 
-    for (const [bType, bName] of [[chromium, 'chromium'], [firefox, 'firefox']]) {
+    for (const [bType, bName] of [[chromium, 'chromium'], ...(process.env.SKIP_FIREFOX === '1' ? [] : [[firefox, 'firefox']])]) {
       const res = await runBrowserSuite(bType, bName);
       suiteResults.push(res);
       if (!res.pass) {

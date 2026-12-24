@@ -10,8 +10,8 @@ const bundled = await build({ entryPoints: [new URL('../../app/src/shell/archive
 await writeFile(out, bundled.outputFiles[0].text);
 const { readArchiveModels } = await import(pathToFileURL(out.pathname));
 
-test('ZIP import extracts supported models from folders and ignores documents', async () => {
-  const files = { 'models/cube.obj': strToU8('cube geometry'), 'parts/cube.stl': new Uint8Array([1, 2, 3]), 'README.txt': strToU8('ignored') };
+test('ZIP import extracts supported models from folders and ignores documents and sliced packages', async () => {
+  const files = { 'models/cube.obj': strToU8('cube geometry'), 'parts/cube.stl': new Uint8Array([1, 2, 3]), 'README.txt': strToU8('ignored'), 'cube.gcode.3mf': strToU8('sliced') };
   const models = await readArchiveModels(zipSync(files));
   assert.deepEqual(models.map(model => model.name), ['cube.obj', 'cube.stl']);
   assert.deepEqual(models[0].bytes, files['models/cube.obj']);

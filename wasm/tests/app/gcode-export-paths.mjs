@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const port = Number(process.env.PORT || 5258);
-const fixture = readFileSync(new URL('../parity/refs-macos-x86_64/cube-voron.gcode', import.meta.url), 'utf8');
 const cube = readFileSync(new URL('../../../tests/data/20mm_cube.obj', import.meta.url), 'utf8');
 
 async function suite(browserType) {
@@ -20,7 +19,8 @@ async function suite(browserType) {
     }, cube);
     await page.click('#tab-preview');
     await page.waitForFunction(() => window.__previewStore?.getState().isInitialized);
-    await page.evaluate(async text => window.__appStore.getState().openGcodeFile(new File([text], 'cube.gcode')), fixture);
+    await page.evaluate(() => window.__appStore.getState().startSlice());
+    await page.waitForFunction(() => window.__appStore.getState().sliceResult?.gcode);
     const downloadPromise = page.waitForEvent('download');
     await page.locator('.slice-stats-panel #download-link').click();
     const download = await downloadPromise;
@@ -65,4 +65,4 @@ async function suite(browserType) {
 }
 
 await startServer(port, 'gcode-export-paths');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

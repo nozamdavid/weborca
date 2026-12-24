@@ -5,7 +5,8 @@
  * object, Ctrl+D removes all, and dragging moves the whole selection together.
  */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
+import { clipboardSourceTest } from './lib/clipboard-source.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const PORT = parseInt(process.env.PORT || '5117', 10);
@@ -24,7 +25,7 @@ async function runSuite(browserType, name) {
     await page.mouse.click(1000, 300, { button: 'right' });
     await page.hover('#plate-menu-primitive');
     await page.click('#plate-menu-cube');
-    await page.waitForFunction((n) => window.__plateStore.getState().objects.length === n, count, { timeout: 120000 });
+    await page.waitForFunction((n) => window.__plateStore.getState().objects.length === n && !window.__appStore.getState().isModelLoading, count, { timeout: 120000 });
   };
   const screenOf = (index) => page.evaluate((i) => {
     const scene = window.__plateScene;
@@ -73,6 +74,7 @@ async function runSuite(browserType, name) {
       assert.deepEqual(await meshSnapshot(pastedId), originalMesh, `${modifier}+C from ${focus} preserves exact native mesh`);
       await page.keyboard.press(`${modifier}+z`);
       await page.waitForFunction(() => !window.__historyStore.getState().isRestoring && window.__plateStore.getState().objects.length === 2);
+      await page.waitForTimeout(200); // the restored cubes can be clicked once they are drawn
       await page.evaluate(() => document.getElementById('copy-focus-input').remove());
     }
 
@@ -165,18 +167,15 @@ async function runSuite(browserType, name) {
   }
 }
 
-if (process.argv.includes('--source-focused')) {
-  await (await import('./lib/clipboard-source.mjs')).clipboardSourceTest();
-} else {
+await clipboardSourceTest();
 await startServer(PORT, 'multiselect');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All multi-select tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Multi-select tests FAILED:', err);
   process.exitCode = 1;
 } finally {
   await stopServer(PORT);
-}
 }

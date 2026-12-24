@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const CUBE = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../tests/data/20mm_cube.obj'));
@@ -216,7 +216,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'shell');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All shell tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Shell tests FAILED:', err);

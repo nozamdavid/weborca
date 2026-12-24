@@ -1,7 +1,7 @@
 /** Large-toolpath performance measurements and display-only quality regressions. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { detailedGcode } from '../lib/preview-performance-fixtures.mjs';
 const port = Number(process.env.PORT || 5296);
@@ -339,7 +339,7 @@ async function suite(browserType) {
           const saved = await window.__autosave.writeAutosave();
           const writeMs = performance.now() - started;
           const record = await window.__autosave.readAutosave();
-          return { saved, writeMs, bytes: record?.bytes?.length ?? 0, objects: record?.objects ?? 0,
+          return { saved, writeMs, bytes: record?.bytes?.size ?? 0, objects: record?.objects ?? 0,
             expectedObjects: window.__plateStore.getState().objects.length };
         });
         assert.equal(autosave.saved, true, 'the full project autosave completes');
@@ -374,6 +374,6 @@ async function suite(browserType) {
 await startServer(port, 'preview-performance', { frozenDist: baseline || process.env.PREVIEW_PERF_FROZEN_DIST === '1' });
 try {
   if (process.env.PREVIEW_PERF_BROWSER !== 'firefox') await suite(chromium);
-  if (process.env.PREVIEW_PERF_BROWSER === 'firefox' || process.env.PREVIEW_PERF_FIREFOX !== '0') await suite(firefox);
+  if (process.env.PREVIEW_PERF_BROWSER === 'firefox' || process.env.SKIP_FIREFOX !== '1') await suite(firefox);
 } finally { await stopServer(port); }
 if (process.env.PREVIEW_PERF_OUTPUT) fs.writeFileSync(process.env.PREVIEW_PERF_OUTPUT, JSON.stringify(reports, null, 2));

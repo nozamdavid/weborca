@@ -1,7 +1,7 @@
 // STEP import against the OCCT-free main engine.
 //
 // STEP files are tessellated by the standalone module (wasm/step, built by
-// wasm/scripts/build_step_module.sh) and handed to the engine as a packed mesh
+// wasm/scripts/build_all.sh step) and handed to the engine as a packed mesh
 // through the loadStepMesh op, which is what the app does in its STEP worker.
 // The engine under test has no STEP reader (SLIC3R_WITH_OCCT=OFF).
 

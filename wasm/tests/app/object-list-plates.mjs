@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const PORT = parseInt(process.env.PORT || '5131', 10);
@@ -31,17 +31,17 @@ try {
   const count = () => page.evaluate(() => window.__plateStore.getState().objects.length);
   const groupRows = (key) => page.evaluate((k) => [...document.querySelectorAll(`[data-testid=plate-group-${k}] [data-testid^=object-row-]`)].map((el) => Number(el.dataset.testid.replace('object-row-', ''))), key);
   await page.setInputFiles('#model-file', { name: 'first.obj', mimeType: 'text/plain', buffer: fs.readFileSync(cube) });
-  await page.waitForFunction(() => window.__plateStore.getState().objects.length === 1);
+  await page.waitForFunction(() => window.__plateStore.getState().objects.length === 1 && !window.__appStore.getState().isModelLoading);
   await page.waitForSelector('[data-testid=plate-group-0] [data-testid^=object-row-]');
   assert.deepEqual(await groupRows('0'), await page.evaluate(() => window.__plateStore.getState().objects.map((o) => o.id)), 'plain normal import appears on Plate 1 without a test-side membership refresh');
   assert.deepEqual(await groupRows('unassigned'), []);
   await page.screenshot({ path: path.resolve(here, '../../build/ui-night3-membership-normal-import.png') });
   await page.evaluate(() => window.__platesStore.getState().addPlate('Second'));
   await page.setInputFiles('#model-file', { name: 'second.obj', mimeType: 'text/plain', buffer: fs.readFileSync(cube) });
-  await page.waitForFunction(() => window.__plateStore.getState().objects.length === 2);
+  await page.waitForFunction(() => window.__plateStore.getState().objects.length === 2 && !window.__appStore.getState().isModelLoading);
   await page.evaluate(() => window.__platesStore.getState().setActivePlate(0));
   await page.setInputFiles('#model-file', { name: 'third.obj', mimeType: 'text/plain', buffer: fs.readFileSync(cube) });
-  await page.waitForFunction(() => window.__plateStore.getState().objects.length === 3);
+  await page.waitForFunction(() => window.__plateStore.getState().objects.length === 3 && !window.__appStore.getState().isModelLoading);
   // Set up plate membership through real instance coordinates, as plates.mjs does.
   await page.evaluate(async () => {
     const store = window.__plateStore.getState();
@@ -85,7 +85,7 @@ try {
 
   console.log('context menu reorders inside the plate group');
   await page.click(`[data-testid=object-row-${first[0]}]`, { button: 'right' });
-  await page.click('[data-testid=menu-action-move-down]');
+  await page.click('[data-testid=menu-action-move-down]', { force: true });
   await page.waitForFunction((ids) => {
     const rows = [...document.querySelectorAll('[data-testid=plate-group-0] [data-testid^=object-row-]')].map((el) => Number(el.dataset.testid.replace('object-row-', '')));
     return rows[0] === ids[1] && rows[1] === ids[0];
@@ -96,12 +96,12 @@ try {
   const [lastOfFirst] = (await groupRows('0')).slice(-1);
   await page.click(`[data-testid=object-row-${lastOfFirst}]`, { button: 'right' });
   assert.equal(await page.getAttribute('[data-testid=menu-action-move-down]', 'aria-disabled'), 'true', 'last of its group cannot move down');
-  await page.click('[data-testid=menu-action-move-down]');
+  await page.click('[data-testid=menu-action-move-down]', { force: true });
   const [onlyOnSecond] = await groupRows('1');
   await page.click(`[data-testid=object-row-${onlyOnSecond}]`, { button: 'right' });
   assert.equal(await page.getAttribute('[data-testid=menu-action-move-up]', 'aria-disabled'), 'true', 'a lone object cannot move up');
   assert.equal(await page.getAttribute('[data-testid=menu-action-move-down]', 'aria-disabled'), 'true', 'a lone object cannot move down');
-  await page.click('[data-testid=menu-action-move-up]');
+  await page.click('[data-testid=menu-action-move-up]', { force: true });
   assert.deepEqual(await page.evaluate(() => window.__objectListStore.getState().objects.map((o) => o.id)), before, 'disabled moves change nothing');
 
   console.log('a modifier nests under its object in the same group');
@@ -190,6 +190,8 @@ try {
   console.log('slicing warning, title and beforeunload');
   const originalTitle = await page.title();
   const unloadPrevented = () => page.evaluate(() => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; });
+  // Unsaved work asks as well, so the backup of the last edit comes first.
+  await page.waitForFunction(() => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return !e.defaultPrevented; }, null, { timeout: 15000 });
   assert.equal(await unloadPrevented(), false);
   await page.evaluate(() => window.__appStore.setState({ isSlicing: true }));
   await page.waitForSelector('[data-testid=slicing-warning]');

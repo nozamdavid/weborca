@@ -33,18 +33,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../../app/node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
 const PORT = parseInt(process.env.PORT || '5138', 10);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
-const SCREENSHOT_DIR = path.resolve(__dirname, 'screenshots');
+const SCREENSHOT_DIR = path.resolve(__dirname, '../../build/tests-app');
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
 async function runBrowserSuite(browserType, browserName) {
@@ -107,11 +101,11 @@ async function runBrowserSuite(browserType, browserName) {
 
     log('3. Slicing plate with Voron profile...');
     await page.waitForFunction(
-      () => !document.getElementById('slice-btn')?.disabled,
+      () => !document.getElementById('slice-plate-btn')?.disabled,
       null,
       { timeout: 15000 }
     );
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(
       () => {
         const s = window.__appStore.getState();
@@ -437,13 +431,13 @@ async function run() {
 
   try {
     const chromiumRes = await runBrowserSuite(chromium, 'chromium');
-    const firefoxRes = await runBrowserSuite(firefox, 'firefox');
+    const firefoxRes = process.env.SKIP_FIREFOX === '1' ? null : await runBrowserSuite(firefox, 'firefox');
 
     console.log(`\n==================================================`);
     console.log(`SUMMARY: All browser thumbnail tests passed on Chromium & Firefox!`);
     console.log(`Screenshots:`);
     console.log(`- ${chromiumRes.screenshotPath}`);
-    console.log(`- ${firefoxRes.screenshotPath}`);
+    if (firefoxRes) console.log(`- ${firefoxRes.screenshotPath}`);
     console.log(`==================================================\n`);
   } finally {
     console.log('Stopping preview server...');

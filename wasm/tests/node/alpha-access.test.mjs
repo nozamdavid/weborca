@@ -295,7 +295,9 @@ test('spoofed local state/tokens never unlock protected assets, APIs or callback
   const f = await fixture(t);
   for (const route of ['/assets/app.js', '/engine/x.wasm', '/engine-worker.js', '/orca_preview.wasm',
     '/_printer/status', '/_orca-cloud/config', '/_octoeverywhere/config', '/orca-cloud/callback?code=synthetic', '/app-config.json']) {
-    assert.equal((await f.call(route, { token: 'A'.repeat(43), headers: { 'x-localstorage': 'authenticated' } })).status, 401, route);
+    const refused = await f.call(route, { token: 'A'.repeat(43), headers: { 'x-localstorage': 'authenticated' } });
+    // The header tells the app that this 401 is not from a printer cloud.
+    assert.deepEqual([refused.status, refused.headers['x-orca-tester-session']], [401, 'required'], route);
   }
   const doc = await f.call('/orca-cloud/callback?code=synthetic', { headers: { accept: 'text/html' } });
   assert.equal(doc.status, 200); assert.match(doc.text, /PUBLIC_LOGIN/); assert.doesNotMatch(doc.text, /PROTECTED_APP/);
@@ -356,6 +358,29 @@ test('same origin, request bounds, strict labels and guess rate limits', async t
   const limited = await f.call('/_alpha/admin/login', { method: 'POST', body: { password: PASSWORD }, headers: { 'x-forwarded-for': 'new-ip' } });
   assert.equal(limited.status, 429); assert.equal(limited.headers['retry-after'], '900');
   f.advance(900001); assert.equal((await f.call('/_alpha/admin/login', { method: 'POST', body: { password: PASSWORD } })).status, 200);
+});
+
+test('guess limits follow the client address only behind a configured trusted proxy', async t => {
+  const f = await fixture(t);
+  const guess = (forwarded, password = 'wrong') => f.call('/_alpha/admin/login', { method: 'POST', body: { password },
+    headers: forwarded ? { 'x-forwarded-for': forwarded } : {} }).then(res => res.status);
+  // Not configured: the header is ignored, so everyone behind the proxy shares one limit.
+  for (let i = 0; i < 10; i++) assert.equal(await guess(`203.0.113.${i}`), 401);
+  assert.equal(await guess('203.0.113.99', PASSWORD), 429);
+
+  f.env.ORCA_TRUSTED_PROXY = '127.0.0.1, 10.0.0.0/8'; f.restart();
+  // The client is the last address no trusted proxy wrote; what the visitor puts before it does not matter.
+  for (let i = 0; i < 10; i++) assert.equal(await guess(`198.51.100.${i}, 203.0.113.7, 10.1.2.3`), 401);
+  for (let i = 0; i < 100; i++) assert.equal(await guess(`198.51.100.${i}, 203.0.113.7, 10.1.2.3`), 429);
+  assert.equal(await guess('203.0.113.8', PASSWORD), 200, 'one refused client does not lock out the others');
+  assert.equal(await guess('garbage', PASSWORD), 200, 'an unreadable header counts against the proxy');
+
+  f.env.ORCA_TRUSTED_PROXY = '10.0.0.0/8'; f.restart();
+  for (let i = 0; i < 10; i++) assert.equal(await guess(`203.0.113.${i}`), 401);
+  assert.equal(await guess('203.0.113.99', PASSWORD), 429, 'an untrusted peer cannot name the client');
+  for (const value of ['proxy.lan', '10.0.0.0/', '10.0.0.0/40', '10.0.0.0/8/8', '127.0.0.1 10.0.0.1']) {
+    assert.throws(() => createAlphaAccess({ webRoot: f.root, env: { ...f.env, ORCA_TRUSTED_PROXY: value } }), /ORCA_TRUSTED_PROXY/, value);
+  }
 });
 
 test('concurrent invite/validation commits survive restart without losing metadata or tokens', async t => {

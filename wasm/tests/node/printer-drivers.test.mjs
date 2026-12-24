@@ -4,6 +4,7 @@
  * Browser globals the drivers use (window, relative fetch URLs) are shimmed to point at the gateway.
  */
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import { after, before, describe, test } from 'node:test';
@@ -11,7 +12,7 @@ import { Aedes } from 'aedes';
 import mqtt from 'mqtt';
 import { loadDrivers, restoreGlobals, useGateway } from './lib/driverHarness.mjs';
 import { listen, sleep, startGateway } from './lib/gatewayHarness.mjs';
-import { startMockMoonraker, startMockOctoPrint, startMockPrusaLink } from './lib/mockPrinters.mjs';
+import { startMockBambuFtp, startMockMoonraker, startMockOctoPrint, startMockPrusaLink } from './lib/mockPrinters.mjs';
 
 const until = async (predicate, what, ms = 4000) => {
   for (let waited = 0; !predicate() && waited < ms; waited += 20) await sleep(20);
@@ -55,6 +56,44 @@ describe('printer drivers', () => {
     test('test() describes the printer', async () => {
       useGateway(gateway);
       assert.equal(await createPrinterApi(printerOf('moonraker', mock.port)).test(), 'Moonraker v0.9.0-mock on mockhost, Klipper ready');
+    });
+
+    test('a Klipper that is busy for a while stays connected, one that stays silent does not', async (t) => {
+      useGateway(gateway);
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const queries = [];
+      const results = { 'printer.objects.list': { objects: ['print_stats'] }, 'printer.objects.subscribe': { status: { print_stats: { state: 'standby' } } },
+        'printer.objects.query': { status: {} }, 'server.webcams.list': { webcams: [] }, 'server.files.list': [] };
+      let socket;
+      t.mock.property(globalThis, 'WebSocket', class {
+        constructor() { socket = this; }
+        answer({ id, method }) {
+          this.onmessage({ data: JSON.stringify({ id, result: results[method] ?? {} }) });
+        }
+        send(data) {
+          const message = JSON.parse(data);
+          if (message.method === 'printer.objects.query') queries.push(message);
+          else queueMicrotask(() => this.answer(message));
+        }
+        close() { this.onclose?.(); }
+      });
+      const w = watch(createPrinterApi(printerOf('moonraker', 1)));
+      t.after(w.stop);
+      const wait = async (seconds) => { t.mock.timers.tick(seconds * 1000); await new Promise(setImmediate); };
+      socket.onopen();
+      await wait(0);
+      // Homing blocks Klipper for longer than the ten seconds one question may take.
+      await wait(10);
+      await wait(10.5);
+      assert.deepEqual([queries.length, w.errors], [2, []]);
+      socket.answer(queries[1]);
+      await wait(0);
+      await wait(10);
+      assert.equal(queries.length, 3, 'the next question comes at the usual time');
+      await wait(10);
+      assert.deepEqual(w.errors, []);
+      await wait(10);
+      assert.match(w.errors[0], /not responding/);
     });
 
     test('missing Moonraker API ports default to 7125 and explicit ports are preserved', async (t) => {
@@ -240,6 +279,19 @@ describe('printer drivers', () => {
       assert.deepEqual(mock.started, ['go.gcode']);
     });
 
+    test('upload() says when the print was queued, only stored, or not mentioned', async (t) => {
+      useGateway(gateway);
+      t.after(() => { mock.print = { print_started: true, print_queued: false }; });
+      const api = createPrinterApi(printerOf('moonraker', mock.port));
+      const print = (print = true) => api.upload({ filename: 'a.gcode', gcode: new Uint8Array([71]), print });
+      for (const [answer, outcome] of [[{ print_started: true, print_queued: false }, undefined], [{ print_started: false, print_queued: true }, 'queued'],
+        [{ print_started: false, print_queued: false }, 'stored'], [{}, 'unknown']]) {
+        mock.print = answer;
+        assert.equal(await print(), outcome);
+      }
+      assert.equal(await print(false), undefined, 'no print was asked for');
+    });
+
     test('read-only gateway: the dashboard works and no request could change the printer', async () => {
       useGateway(readOnlyGateway);
       mock.rpcMethods.length = 0;
@@ -384,6 +436,30 @@ describe('printer drivers', () => {
       assert.ok(Buffer.from(gcode).equals(up.content));
       await api.upload({ filename: 'b.gcode', gcode, print: false });
       assert.equal(mock.uploads.at(-1).printAfter, '?0');
+      // The file starts with the upload here, so the check comes before it.
+      await assert.rejects(api.upload({ filename: 'c.gcode', gcode, print: true, beforeStart: () => { throw new Error('The printer was removed.'); } }), /was removed/);
+      assert.equal(mock.uploads.at(-1).path, '/api/v1/files/usb/b.gcode');
+    });
+
+    test('a command goes to the job that was reported last, even when the next one has started', async (t) => {
+      useGateway(gateway);
+      const api = createPrinterApi(printerOf('prusalink', mock.port, { printhost_user: 'maker', printhost_password: 'secret' }));
+      const states = [];
+      let report = () => {};
+      const stop = api.connect((state) => { states.push(state); report(); }, () => {}, { pollIntervalMs: 60 });
+      t.after(stop);
+      const nextState = () => new Promise((resolve) => { report = resolve; });
+      await nextState();
+      assert.equal(states.at(-1).jobId, 7);
+      mock.jobId = 8;
+      await api.cancelPrint();
+      await until(() => states.at(-1).jobId === 8, 'the next job is reported');
+      await api.pausePrint();
+      assert.deepEqual(mock.commands, ['DELETE /api/v1/job/7', 'PUT /api/v1/job/8/pause']);
+      mock.jobId = undefined;
+      await until(() => states.at(-1).jobId === undefined, 'no job is reported');
+      await assert.rejects(api.cancelPrint(), /No active job/);
+      assert.equal(mock.commands.length, 2);
     });
 
     test('a wrong password is reported as rejected credentials', async () => {
@@ -398,6 +474,7 @@ describe('printer drivers', () => {
     let broker;
     let tcp;
     let brokerPort;
+    let ftp;
     let bambuGateway;
     let received;
     const sockets = new Set();
@@ -409,11 +486,13 @@ describe('printer drivers', () => {
       tcp = net.createServer(broker.handle);
       tcp.on('connection', (s) => sockets.add(s));
       brokerPort = await listen(tcp);
-      bambuGateway = await startGateway({ proxy: 'private', bambu: { mqttProtocol: 'mqtt', mqttPort: brokerPort } });
+      ftp = await startMockBambuFtp('12345678');
+      bambuGateway = await startGateway({ proxy: 'private', bambu: { mqttProtocol: 'mqtt', mqttPort: brokerPort, ftpPort: ftp.port, ftpSecure: false } });
     });
 
     after(async () => {
       await bambuGateway.close();
+      await ftp.close();
       sockets.forEach((s) => s.destroy());
       await Promise.race([new Promise((r) => broker.close(r)), sleep(2000)]);
       await new Promise((r) => tcp.close(r));
@@ -465,5 +544,143 @@ describe('printer drivers', () => {
       await assert.rejects(createPrinterApi(bambu({ printhost_apikey: 'wrong' })).test(), /./);
     });
 
+    test('a command succeeds only when the printer accepts it', async (t) => {
+      useGateway(bambuGateway);
+      const printer = mqtt.connect({ protocol: 'mqtt', host: '127.0.0.1', port: brokerPort, username: 'bblp', password: '12345678' });
+      t.after(() => printer.end(true));
+      await new Promise((resolve) => printer.on('connect', resolve));
+      await new Promise((resolve) => printer.subscribe(`device/${SERIAL}/request`, resolve));
+      let verdict = { result: 'success' };
+      const asked = [];
+      printer.on('message', (_topic, data) => {
+        const { print } = JSON.parse(data);
+        if (!print) return;
+        asked.push(print.command);
+        printer.publish(`device/${SERIAL}/report`, JSON.stringify({ print: { command: print.command, sequence_id: print.sequence_id, ...verdict } }));
+      });
+      const api = createPrinterApi(bambu());
+      // A control goes over the monitoring connection only: without one, nothing is sent.
+      await assert.rejects(api.pausePrint(), /not connected\. Nothing was sent/);
+      assert.deepEqual(asked, []);
+
+      // The file goes over FTP. A transfer that fails starts nothing.
+      const cube = { filename: 'cube.gcode', gcode: randomBytes(300_000), print: true };
+      await assert.rejects(createPrinterApi(bambu({ printhost_apikey: 'wrong' })).upload(cube), /FTP upload failed: .*Login incorrect/);
+      ftp.refusal = '552 No space left';
+      await assert.rejects(api.upload(cube), /FTP upload failed: .*No space left/);
+      ftp.refusal = '';
+      assert.deepEqual([asked, ftp.files], [[], []]);
+
+      verdict = { result: 'fail', reason: 'nothing is printing' };
+      await assert.rejects(api.upload(cube), /^Error: The file was uploaded\. The printer refused the command: nothing is printing$/);
+      assert.deepEqual([asked, ftp.files.map(({ name }) => name)], [['gcode_file'], ['cube.gcode']]);
+      assert.ok(ftp.files[0].content.equals(cube.gcode), 'the printer has the file byte for byte');
+      // Checked right before the start: the file is there by then, and is not started.
+      asked.length = 0;
+      const removed = () => { throw new Error('The printer was removed.'); };
+      await assert.rejects(api.upload({ ...cube, beforeStart: removed }), /The printer was removed/);
+      assert.deepEqual([asked, ftp.files.length], [[], 2]);
+
+      // The open monitoring connection carries the controls and reads the replies.
+      const w = watch(api);
+      try {
+        await until(() => api.activeBridge?.socket.readyState === 1, 'the monitoring connection opens');
+        await assert.rejects(api.cancelPrint(), /refused the command: nothing is printing/);
+        verdict = { result: 'SUCCESS' };
+        asked.length = 0;
+        await api.pausePrint();
+        await api.resumePrint();
+        assert.deepEqual(asked, ['pause', 'resume']);
+      } finally { w.stop(); }
+      await assert.rejects(api.resumePrint(), /not connected\. Nothing was sent/);
+    });
+
+    /** A monitored printer whose bridge and clock the test controls. */
+    function quietPrinter(t) {
+      useGateway(bambuGateway);
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+      const sent = [];
+      let socket;
+      t.mock.property(globalThis, 'WebSocket', class {
+        static OPEN = 1;
+        readyState = 1;
+        constructor() { socket = this; }
+        send(data) { sent.push(JSON.parse(data).payload); }
+        close() { this.readyState = 3; this.onclose?.(); }
+      });
+      const api = createPrinterApi(bambu());
+      const w = watch(api);
+      t.after(w.stop);
+      const receive = (message) => socket.onmessage({ data: JSON.stringify(message) });
+      const report = (print) => receive({ type: 'report', payload: { print } });
+      report({ gcode_state: 'RUNNING', nozzle_temper: 215 });
+      return { api, w, receive, report, wait: (seconds) => t.mock.timers.tick(seconds * 1000), asked: () => sent.filter((payload) => payload?.pushing).length,
+        /** The clock goes on while no timer runs. */
+        sleep: (seconds) => t.mock.timers.setTime(Date.now() + seconds * 1000) };
+    }
+
+    test('empty reports and command replies are no sign of life', (t) => {
+      const { w, report, wait, asked } = quietPrinter(t);
+      wait(15);
+      assert.equal(asked(), 1);
+      for (const print of [{}, { command: 'pause', result: 'success' }, { command: 'push_status', msg: 1, sequence_id: '7' }]) report(print);
+      wait(10);
+      assert.match(w.errors[0], /not responding/);
+      assert.equal(w.states.length, 1);
+    });
+
+    test('after the computer slept, the printer is asked once more before it counts as silent', (t) => {
+      const { w, report, wait, asked, sleep: nap } = quietPrinter(t);
+      wait(15);
+      nap(60);
+      wait(10);
+      assert.deepEqual([asked(), w.errors], [2, []]);
+      report({ gcode_state: 'RUNNING' });
+      wait(30);
+      nap(60);
+      wait(10);
+      assert.deepEqual([asked(), w.errors], [4, []]);
+      // A second nap does not buy it a third question.
+      nap(60);
+      wait(10);
+      assert.equal(asked(), 4);
+      assert.match(w.errors[0], /not responding/);
+    });
+
+    test('a command the gateway refuses fails, and monitoring goes on', async (t) => {
+      const { api, w, receive } = quietPrinter(t);
+      const refused = assert.rejects(api.pausePrint(), (error) => error.refused && /gateway policy/.test(error.message));
+      receive({ type: 'error', message: 'Refused: command not allowed by gateway policy', refused: true });
+      await refused;
+      assert.deepEqual(w.errors, []);
+    });
+
+    test('before a command, a reading older than 25 seconds is asked for again', async (t) => {
+      const { api, w, report, wait, asked } = quietPrinter(t);
+      wait(15);
+      report({ gcode_state: 'RUNNING' });
+      // This printer only speaks when asked, so the next regular question comes after 30 seconds.
+      wait(24);
+      await api.refreshState();
+      assert.equal(asked(), 1, 'a recent reading is good enough');
+      wait(1);
+      let fresh = false;
+      const refresh = api.refreshState().then(() => { fresh = true; });
+      assert.equal(asked(), 2);
+      report({});
+      await new Promise(setImmediate);
+      assert.equal(fresh, false);
+      report({ gcode_state: 'PAUSE' });
+      await refresh;
+      assert.equal(w.states.at(-1).state, 'paused');
+
+      // No answer: the command is not sent, and the printer counts as gone.
+      wait(25);
+      const unanswered = assert.rejects(api.refreshState(), /Nothing was sent/);
+      wait(10);
+      await unanswered;
+      assert.match(w.errors[0], /not responding/);
+      await assert.rejects(api.refreshState(), /not connected/);
+    });
   });
 });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { detailedGcode } from '../lib/preview-performance-fixtures.mjs';
 
@@ -8,7 +8,7 @@ const port = Number(process.env.PORT || 5372);
 const palette = ['#0088ff', '#ff3300', '#ffd000', '#22cc66'];
 await startServer(port, 'preview-color-print');
 try {
-  for (const browserType of process.env.PREVIEW_COLOR_CHROMIUM_ONLY === '1' ? [chromium] : [chromium, firefox]) {
+  for (const browserType of process.env.SKIP_FIREFOX === '1' ? [chromium] : [chromium, firefox]) {
     const browser = await browserType.launch({
       headless: process.env.APP_TEST_HEADED !== '1',
       args: browserType === chromium ? ['--enable-unsafe-swiftshader'] : []

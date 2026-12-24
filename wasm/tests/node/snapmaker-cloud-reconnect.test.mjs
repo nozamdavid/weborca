@@ -41,7 +41,7 @@ const printer = {
   cloud_region: 'global', cloud_account: 'fixture@example.invalid', printhost_apikey: 'access',
   cloud_refresh_token: 'refresh', cloud_device_id: 'D', use_gateway: true
 };
-store.setState({ printers: [printer], selectedPrinterId: printer.id, snapmakerSessions: [], deviceTabActive: true });
+store.setState({ printers: [printer], selectedPrinterId: printer.id, deviceTabActive: true });
 startPrinterSession();
 await new Promise(resolve => setImmediate(resolve));
 assert.equal(Socket.all.length, 1);

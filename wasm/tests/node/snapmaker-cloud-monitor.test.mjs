@@ -127,7 +127,7 @@ async function fixture(settings = {}) {
     server.on('upgrade', (req, socket, head) => { if (!bridge.handleUpgrade(req, socket, head)) socket.end('HTTP/1.1 404 Not Found\r\n\r\n'); });
     const gatewayPort = await listen(server);
     f.gateway = { port: gatewayPort, wsUrl: `ws://127.0.0.1:${gatewayPort}`, close: () => close(server) };
-  } else f.gateway = await startGateway(options);
+  } else f.gateway = await startGateway(options, { prepare() {} });
   f.open = async (connect = true, path = route, headers = {}) => {
     const ws = new WebSocket(f.gateway.wsUrl + path, { origin: `http://127.0.0.1:${f.gateway.port}`, ...headers });
     sockets.push(ws);
@@ -751,9 +751,10 @@ test('packaged deployment server accepts only the exact configured same-origin m
       for (const target of [route + '?', route + '?accessToken=synthetic', route + '/', '/_printer/snapmaker-cloud/%6donitor', '/_printer/ws/localhost/', '/_printer/bambu-cloud/mqtt/example']) {
         assert.equal(await rejection(f, target, headers), 404);
       }
-      for (const bad of [{ origin: undefined }, { origin: 'https://evil.invalid' }, { headers: { host: 'evil.invalid' } }, { ...headers, headers: { host: 'weborca.example', 'sec-fetch-site': 'cross-site' } }]) {
+      for (const bad of [{ origin: undefined }, { origin: 'https://evil.invalid' }, { ...headers, headers: { host: 'weborca.example', 'sec-fetch-site': 'cross-site' } }]) {
         assert.equal(await rejection(f, route, bad), 403);
       }
+      assert.equal(await rejection(f, route, { headers: { host: 'evil.invalid' } }), 421);
       if (cloud !== 'snapmaker-cloud') assert.equal(await rejection(f, route, headers), 403);
       else {
         const ws = new WebSocket(f.gateway.wsUrl + route, headers);

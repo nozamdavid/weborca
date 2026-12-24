@@ -32,7 +32,7 @@ const threads = Number(process.env.BENCH_THREADS || 4);
 const saveArgs = JSON.parse(process.env.BENCH_SAVE_ARGS || '{}');
 
 const modulePath = path.resolve(process.env.ORCA_ENGINE_MODULE ||
-  path.join(repoRoot, 'wasm/build/orca-step-runtime/wasm/engine/orca_engine.mjs'));
+  path.join(repoRoot, 'wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs'));
 const corePath = path.resolve(process.env.ORCA_ENGINE_CORE || path.join(repoRoot, 'wasm/web/engine-core.js'));
 const bundleDir = path.join(repoRoot, 'wasm/build/tests-node');
 const vendors = (process.env.BENCH_VENDORS || 'OrcaFilamentLibrary,BBL').split(',');

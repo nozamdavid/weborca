@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startMockMoonraker } from '../node/lib/mockPrinters.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
@@ -31,7 +31,7 @@ async function runSuite(browserType, name, mock) {
   page.on('pageerror', (err) => console.error(`[${name} pageerror]`, err));
   const log = (msg) => console.log(`[${name}] ${msg}`);
   const text = (selector) => page.locator(selector).innerText();
-  const heaterRow = (id) => page.locator(`[data-heater="${id}"]`);
+  const nozzle = (index) => page.locator('#device-extruders .device-extruder-card').nth(index).locator('dd').allInnerTexts();
 
   try {
     await page.goto(BASE_URL);
@@ -48,15 +48,18 @@ async function runSuite(browserType, name, mock) {
     await page.waitForSelector('#printer-connection-dialog');
 
     log('the dialog validates before it saves');
-    assert.ok(await page.locator('#pc-save').isDisabled());
+    await page.click('#pc-next');
     assert.match(await text('#pc-validation'), /name/i);
     await page.fill('#pc-name', 'Mock Voron');
+    await page.click('#pc-next');
+    assert.ok(await page.locator('#pc-save').isDisabled());
     assert.match(await text('#pc-validation'), /hostname/i);
     await page.fill('#pc-host', 'not a host');
     assert.match(await text('#pc-validation'), /not valid/i);
 
     log('the dialog reports the gateway and tests the connection');
     await page.fill('#pc-host', `127.0.0.1:${mock.port}`);
+    await page.locator('#pc-connection-step summary', { hasText: 'Device UI' }).click();
     await page.fill('#pc-webui', `http://127.0.0.1:${mock.port}/ui`);
     assert.match(await text('#pc-gateway-status'), /Gateway on: private networks only/);
     await page.click('#pc-test');
@@ -76,9 +79,8 @@ async function runSuite(browserType, name, mock) {
     await page.waitForSelector('#device-connection-dot[data-status="online"]');
     assert.equal(await text('#device-connection-status'), 'Connected');
     assert.match(await text('#device-state'), /^ready$/i);
-    assert.match(await text('#device-temps'), /Extruder 0/);
-    assert.equal(await text('[data-heater="extruder"] .device-row span:last-child'), '210.2 / 215 °C');
-    assert.equal(await heaterRow('extruder1').count(), 1, 'every extruder is listed');
+    assert.equal(await page.locator('#device-extruders .device-extruder-card').count(), 2, 'every extruder is listed');
+    assert.deepEqual(await nozzle(0), ['210.2 °C', '215 °C']);
     assert.equal(await text('[data-heater="heater_bed"] .device-row span:last-child'), '60.1 / 60 °C');
     assert.match(await text('#device-motion'), /Part cooling\s*50%/);
     assert.match(await text('#device-files'), /new\.gcode/);
@@ -100,19 +102,18 @@ async function runSuite(browserType, name, mock) {
     assert.match(await text('#device-job'), /25\.0%/);
     assert.match(await text('#device-job'), /Layer\s*12 \/ 40/);
     assert.match(await text('#device-job'), /Remaining\s*15m/);
-    assert.equal(await text('[data-heater="extruder"] .device-row span:last-child'), '214.9 / 215 °C');
+    assert.deepEqual(await nozzle(0), ['214.9 °C', '215 °C']);
     mock.push({ print_stats: { state: 'standby', filename: '' }, virtual_sdcard: { progress: 0 }, extruder: { temperature: 210.2 } });
     await page.waitForFunction(() => document.getElementById('device-state')?.textContent === 'ready');
-
-    log('the sidebar shows the connection');
-    await page.click('#tab-prepare');
-    await page.locator('#printer-connection-btn .status-dot[data-status="online"]').waitFor();
 
     log('the printer survives a reload');
     await page.reload();
     await page.waitForFunction(() => window.__appStore?.getState().isEngineReady, null, { timeout: 90000 });
+    // Its status is read while the Device page is open.
+    await page.click('#tab-device');
     await page.waitForFunction(() => window.__printerStore?.getState().status === 'online');
     assert.equal(await page.evaluate(() => window.__printerStore.getState().printers[0].name), 'Mock Voron');
+    await page.click('#tab-prepare');
 
     log('send to printer uploads the exact G-code and starts a print only after a confirmation');
     await selectAddedPrinter(page, 'Voron');
@@ -123,8 +124,8 @@ async function runSuite(browserType, name, mock) {
       await window.__appStore.getState().importModelFile(new File([new Uint8Array(bytes)], 'cube.obj'));
     }, Array.from(CUBE));
     await page.waitForFunction(() => window.__plateStore.getState().objects.length === 1);
-    await page.waitForFunction(() => !document.getElementById('slice-btn')?.disabled);
-    await page.click('#slice-btn');
+    await page.waitForFunction(() => !document.getElementById('slice-plate-btn')?.disabled);
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => {
       const s = window.__appStore.getState();
       return !s.isSlicing && s.sliceResult;
@@ -134,15 +135,6 @@ async function runSuite(browserType, name, mock) {
       const digest = await crypto.subtle.digest('SHA-256', bytes);
       return { length: bytes.length, sha256: [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('') };
     });
-
-    // A finished slice on a connected printer replaces the Slice button with Send to printer.
-    assert.equal(await page.locator('#slice-btn').count(), 0);
-    assert.equal(await text('#send-to-printer-btn'), 'Send to printer');
-    assert.match(await page.locator('#send-to-printer-btn').getAttribute('class'), /ds-btn|btn-slice/);
-    await page.evaluate(() => window.__printerStore.setState({ status: 'error' }));
-    await page.waitForSelector('#slice-btn', { state: 'attached' });
-    await page.evaluate(() => window.__printerStore.setState({ status: 'online' }));
-    await page.waitForSelector('#slice-btn', { state: 'detached' });
 
     await page.click('#tab-preview');
     await page.getByRole('button', { name: /Send to Printer/ }).click();
@@ -222,6 +214,7 @@ async function runBambuCloudSuite(browserType, name) {
     log('configure bambu cloud');
     await page.fill('#pc-name', 'Mock Bambu Cloud');
     await page.selectOption('#pc-host-type', 'bambu-cloud');
+    await page.click('#pc-next');
 
     await page.fill('#pc-cloud-account', 'test@example.com');
     await page.fill('#pc-cloud-password', 'wrong');
@@ -247,7 +240,7 @@ async function runBambuCloudSuite(browserType, name) {
 
     // Test connection with valid token
     await page.click('#pc-test');
-    await page.waitForFunction(() => document.getElementById('pc-test-result')?.textContent.includes('Connected to My Cloud Printer'));
+    await page.waitForFunction(() => document.getElementById('pc-test-result')?.textContent.includes('My Cloud Printer belongs to this account.'));
 
     assert.equal(await page.inputValue('#pc-cloud-account'), 'test@example.com');
     assert.doesNotMatch(await text('#pc-gateway-status'), /does not allow Prusa Connect/);
@@ -297,6 +290,7 @@ async function runFlashforgeSuite(browserType, name, mock) {
     log('configure flashforge');
     await page.fill('#pc-name', 'Mock Flashforge');
     await page.selectOption('#pc-host-type', 'flashforge');
+    await page.click('#pc-next');
     await page.fill('#pc-host', `127.0.0.1:${mock.port}`);
     await page.fill('#pc-apikey', 'CODE');
     await page.fill('#pc-serial', 'FF123');
@@ -316,7 +310,7 @@ async function runFlashforgeSuite(browserType, name, mock) {
 
     await page.waitForFunction(() => document.getElementById('device-state')?.textContent === 'ready');
     assert.equal(await text('[data-heater="bed"] .device-row span:last-child'), '60.0 / 60 °C');
-    assert.equal(await text('[data-heater="extruder"] .device-row span:last-child'), '210.0 / 210 °C');
+    assert.deepEqual(await page.locator('#device-extruders dd').allInnerTexts(), ['210.0 °C', '210 °C']);
     log('verified status and temperatures');
 
     // Test rejection

@@ -16,13 +16,7 @@ import { selectAddedPrinter } from './lib/printer.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
 function countInnerWallMoves(gcode) {
   let inInner = false;
@@ -36,7 +30,7 @@ function countInnerWallMoves(gcode) {
   }
   return moves;
 }
-const PORT = 5063;
+const PORT = Number(process.env.PORT || 5063);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const SCREENSHOT_DIR = path.resolve(repoRoot, 'wasm/build/tests-app');
@@ -136,6 +130,7 @@ async function runBrowserSuite(browserType, browserName) {
     // Verify row appears and change value to 4
     await page.waitForSelector('#override-input-wall_loops', { timeout: 5000 });
     await page.fill('#override-input-wall_loops', '4');
+    await page.press('#override-input-wall_loops', 'Enter');
 
     // Verify value saved in store
     await page.waitForFunction(() => {
@@ -144,14 +139,28 @@ async function runBrowserSuite(browserType, browserName) {
     }, null, { timeout: 5000 });
     console.log(`[${browserName}] Per-object override wall_loops 4 verified in store`);
 
+    // A new override starts with the value of the process, and an object's own 0 wins over 1 there.
+    await page.evaluate(() => window.__appStore.getState().applyOptionChange('precise_z_height', '1', 'print'));
+    await page.click('#btn-add-setting');
+    await page.click('#add-setting-opt-precise_z_height');
+    const precise = page.locator('#override-input-precise_z_height');
+    await precise.waitFor();
+    if (!await precise.isChecked()) throw new Error('A new override does not start with the value of the process');
+    await precise.click();
+    await page.waitForFunction(() => window.__objectListStore.getState().objects[0].config.precise_z_height === '0', null, { timeout: 5000 });
+    if (await precise.isChecked()) throw new Error("The object shows the value of the process instead of its own 0");
+    await page.click('#override-remove-precise_z_height');
+    await precise.waitFor({ state: 'detached' });
+    await page.evaluate(() => window.__appStore.getState().applyOptionChange('precise_z_height', '0', 'print'));
+
         // 5. Slice and verify G-code reflects wall_loops 4
     console.log(`[${browserName}] Slicing with override...`);
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
 
     // Wait for slicing completion & stats
     await page.waitForFunction(() => {
       const stats = document.getElementById('stats-section');
-      const sliceBtn = document.getElementById('slice-btn');
+      const sliceBtn = document.getElementById('slice-plate-btn');
       return stats !== null && sliceBtn && !sliceBtn.disabled;
     }, null, { timeout: 60000 });
 
@@ -238,7 +247,7 @@ async function main() {
 
     // Run Chromium first, then Firefox
     await runBrowserSuite(chromium, 'chromium');
-    await runBrowserSuite(firefox, 'firefox');
+    if (process.env.SKIP_FIREFOX !== '1') await runBrowserSuite(firefox, 'firefox');
 
     console.log(`\nAll Object List browser tests passed!`);
   } finally {

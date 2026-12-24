@@ -26,15 +26,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5061;
+const PORT = Number(process.env.PORT || 5061);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const BENCHY_MODEL_PATH = path.resolve(repoRoot, 'wasm/build/models/3DBenchy.stl');
@@ -252,9 +246,9 @@ async function runBrowserSuite(browserType, browserName) {
       }
     });
 
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => {
-      const sliceBtn = document.getElementById('slice-btn');
+      const sliceBtn = document.getElementById('slice-plate-btn');
       const stats = document.getElementById('stats-section');
       return stats !== null && sliceBtn && !sliceBtn.disabled;
     }, null, { timeout: 60000 });
@@ -310,7 +304,7 @@ async function main() {
 
     for (const [bType, bName] of [
       [chromium, 'chromium'],
-      [firefox, 'firefox']
+      ...(process.env.SKIP_FIREFOX === '1' ? [] : [[firefox, 'firefox']])
     ]) {
       const res = await runBrowserSuite(bType, bName);
       suiteResults.push(res);

@@ -18,7 +18,7 @@ async function loadHistorySelection() {
   const result = await build({
     stdin: {
       contents: `
-        export { captureSelection, restoreSelectionSafely, capturePaintState, resolvePaintVolumeId } from './historyStore.ts';
+        export { captureSelection, restoreSelectionSafely } from './historyStore.ts';
         export { usePlateStore } from '../plate/plateStore.ts';
         export { useObjectListStore } from '../objectlist/objectListStore.ts';
       `,
@@ -32,43 +32,27 @@ async function loadHistorySelection() {
     plugins: [{
       name: 'history-boundaries',
       setup(build) {
-        build.onResolve({ filter: /(?:engine\/(?:orcaEngine|stepModule)|store\/appStore|painting\/paintingStore|plates\/platesStore|(?:^|\/)history)$/ }, (args) => ({ path: args.path, namespace: 'boundary' }));
+        build.onResolve({ filter: /(?:engine\/(?:orcaEngine|stepModule)|store\/appStore|plates\/platesStore|(?:^|\/)history)$/ }, (args) => ({ path: args.path, namespace: 'boundary' }));
         build.onLoad({ filter: /.*/, namespace: 'boundary' }, ({ path }) => {
           if (path.includes('orcaEngine')) {
-            return { loader: 'js', contents: 'export const getEngine=async()=>globalThis.__historySelection.engine; export const getConfig=async()=>({}); export const selectPresets=async()=>{}; export const evaluateRules=async()=>null; export const addModel=async()=>{}; export const slice=async()=>null;' };
+            return { loader: 'js', contents: 'export const getEngine=async()=>globalThis.__historySelection.engine; export const getConfig=async()=>({}); export const setOptions=async()=>{}; export const selectPresets=async()=>{}; export const evaluateRules=async()=>null; export const addModel=async()=>{}; export const slice=async()=>null;' };
           }
           if (path.includes('stepModule')) {
             return { loader: 'js', contents: 'export const isStepFileName=()=>false;' };
           }
           if (path.includes('appStore')) {
-            return { loader: 'js', contents: 'export const useAppStore={getState:()=>globalThis.__historySelection.app,setState:()=>{}};' };
-          }
-          if (path.includes('paintingStore')) {
-            return { loader: 'js', contents: 'export const usePaintingStore={getState:()=>({isPaintingActive:false,cancelStroke(){},stopPainting(){},startPainting:async()=>{},setPaintTarget:async()=>{},...globalThis.__historySelection.paint})};' };
+            return { loader: 'js', contents: 'export const useAppStore={getState:()=>globalThis.__historySelection.app,setState:()=>{}}; export const dropOtherDevice=()=>{}; export const findPresets=async()=>({}); export const followPresets=()=>({}); export const presetChoice=()=>({}); export const optionKind=()=>undefined; export const selectPresetsUnder=async()=>{}; export const isNumberList=()=>false; export const recordEdits=()=>({}); export const dropUnchanged=()=>{}; export const NO_QUESTION={};' };
           }
           if (path.includes('platesStore')) {
             return { loader: 'js', contents: 'export const usePlatesStore={getState:()=>({plates:[],activePlateIndex:0,fetchPlates:async()=>{},setActivePlate(){}})};' };
           }
-          return { loader: 'js', contents: 'export const useHistoryStore={getState:()=>({commitTransaction:async()=>{}})};' };
+          return { loader: 'js', contents: 'export const useHistoryStore={getState:()=>({commitTransaction:async()=>{}})}; export const captureSettings=()=>({}); export const restoreSnapshot=async()=>{};' };
         });
       }
     }]
   });
   return import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].text).toString('base64'));
 }
-
-test('painting volume identity survives new IDs independently of object-list volume selection', async () => {
-  globalThis.__historySelection = { engine: {}, app: {}, paint: { isPaintingActive:true, selectedObjectId:10, selectedVolumeId:71, paintTarget:'seam' } };
-  try {
-    const { capturePaintState, resolvePaintVolumeId, useObjectListStore } = await loadHistorySelection();
-    useObjectListStore.setState({ objects:[treeObject(10,'Part',[100],[70,71])], selectedVolumeId:70 });
-    const saved=capturePaintState();
-    assert.equal(saved.volumeIndex,1);
-    useObjectListStore.setState({ objects:[treeObject(90,'Part',[900],[700,710])], selectedVolumeId:700 });
-    assert.equal(resolvePaintVolumeId(saved,90),710);
-    assert.equal(resolvePaintVolumeId({...saved,volumeIndex:undefined},90),null,'unknown legacy volume does not select the object-list volume');
-  } finally { delete globalThis.__historySelection; }
-});
 
 test('history selection capture and restore preserve ordered instance identity across recreated IDs', async () => {
   globalThis.__historySelection = { engine: {}, app: {} };

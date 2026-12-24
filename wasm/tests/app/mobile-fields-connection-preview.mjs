@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
+import { standIns } from './lib/stand-ins.mjs';
 
 const resolveDir = new URL('../../app', import.meta.url).pathname;
 const stubs = {
@@ -19,7 +20,8 @@ const stubs = {
     export const fetchCrealityCloudDevices=()=>{throw Error('unused')};export const isCrealityQrExpired=()=>false;
     export const pollCrealityCloudQr=()=>{throw Error('unused')};export const requestCrealityCloudQr=()=>{throw Error('unused')};`,
   cloudSessionReuse: `export const validateCloudSession=()=>{throw Error('unused')};`,
-  connectionStore: `export const usePrinterConnectionStore={getState:()=>({})};`,
+  connectionStore: `export const usePrinterConnectionStore=Object.assign(select=>select({printers:[]}),{getState:()=>({})});`,
+  orcaEngine: `export const getEngine=()=>new Promise(()=>{});`,
   session: `export const getCurrentPrinterApi=()=>{throw Error('hardware forbidden')};`,
 };
 const bundle = await build({stdin:{contents:`import React from 'react';import {createRoot} from 'react-dom/client';
@@ -35,16 +37,9 @@ const bundle = await build({stdin:{contents:`import React from 'react';import {c
     kind==='preview'?<MobilePreviewControls resetCamera={()=>{}}/>:
     <div className="device-panel"><ControlsCard printer={{host_type:'moonraker'}} state={null} status="offline"/></div>}
   </main></div></div>)};window.__show('prusa');`,loader:'tsx',resolveDir},bundle:true,write:false,outdir:'/virtual',platform:'browser',format:'esm',external:['/fonts/*','/icons/*'],
-  plugins:[{name:'bounded-components',setup(b){
-    b.onResolve({filter:/\//},args=>{const name=args.path.split('/').at(-1);if(name in stubs)return {path:name,namespace:'fixture'};});
-    b.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:stubs[args.path],resolveDir}));
-    b.onLoad({filter:/(PrinterConnectionDialog|MobilePreview|DevicePanel)\.tsx$/},async args=>{
-      const source=await readFile(args.path,'utf8');let contents;
-      if(args.path.endsWith('PrinterConnectionDialog.tsx'))contents=`import React from 'react';import {useTranslation} from '../i18n';${source.slice(source.indexOf('const Field:'),source.indexOf('/** Add, edit'))}export {Field};`;
-      else if(args.path.endsWith('MobilePreview.tsx'))contents=`import React from 'react';import {useTranslation} from '../i18n';import {usePreviewStore} from './previewStore';import {usePrefsStore} from '../prefs/prefsStore';import {useAppStore} from '../store/appStore';import './MobilePreview.css';const formatPrintTime=String;${source.slice(source.indexOf('const schemes:'),source.indexOf('export function MobilePreview('))}export {MobilePreviewControls};`;
-      else contents=`import React,{useState} from 'react';import {useTranslation} from '../i18n';import {HOST_CAPABILITIES} from './types';import {getCurrentPrinterApi} from './session';import {confirmDialog} from '../components/ModalBackdrop';import './DevicePanel.css';${source.slice(source.indexOf('const ControlsCard:'),source.indexOf('const StatusColumn:'))}export {ControlsCard};`;
-      return {contents,loader:'tsx',resolveDir:args.path.slice(0,args.path.lastIndexOf('/'))};
-    });
+  plugins:[standIns(stubs,resolveDir),{name:'private-components',setup(b){
+    b.onLoad({filter:/(PrinterConnectionDialog|MobilePreview|DevicePanel)\.tsx$/},async ({path})=>({loader:'tsx',
+      contents:`${await readFile(path,'utf8')}\nexport { ${{PrinterConnectionDialog:'Field',MobilePreview:'MobilePreviewControls',DevicePanel:'ControlsCard'}[path.match(/(\w+)\.tsx$/)[1]]} };`}));
   }}]});
 const js=bundle.outputFiles.find(f=>f.path.endsWith('.js')).text,css=bundle.outputFiles.find(f=>f.path.endsWith('.css')).text;
 const server=createServer((req,res)=>{
@@ -97,7 +92,7 @@ try {
       }
       if(kind==='device'){
         const rows=await page.locator('.device-temp-row,.device-extrude-row').evaluateAll(nodes=>nodes.map(n=>{const label=n.querySelector('.control-label'),input=n.querySelector('input'),s=getComputedStyle(label),a=label.getBoundingClientRect(),b=input.getBoundingClientRect();return {direction:getComputedStyle(n).flexDirection,font:s.fontSize,weight:s.fontWeight,color:s.color,horizontal:Math.abs(a.top+a.height/2-b.top-b.height/2)<1};}));
-        assert.ok(rows.length>=3);for(const row of rows){assert.equal(row.direction,'row');assert.equal(row.font,`${16*scale}px`);assert.equal(row.weight,'400');assert.equal(row.color,'rgb(191, 192, 197)');assert.ok(row.horizontal,JSON.stringify(row));}
+        assert.ok(rows.length>=3);for(const row of rows){assert.equal(row.direction,'row');assert.equal(row.font,`${14*scale}px`);assert.equal(row.weight,'400');assert.equal(row.color,'rgb(191, 192, 197)');assert.ok(row.horizontal,JSON.stringify(row));}
         assert.equal(await page.locator('.device-jog-xy .jog-row').count(),3);
       }
       assert.deepEqual(await page.evaluate(()=>window.__calls),[],'presentation makes no service calls');

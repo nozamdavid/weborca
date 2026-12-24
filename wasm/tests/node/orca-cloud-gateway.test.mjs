@@ -209,6 +209,107 @@ test('API 401 retries once using rotated tokens; logout clears locally during ne
   await bridge.logout(identity); assert.equal(bridge.status(identity).accountId, null);
 });
 
+test('only sign-ins store a browser, unused ones expire, and the total is bounded', async () => {
+  let clock = 1_000_000, release;
+  const held = new Promise(resolve => { release = resolve; });
+  const bridge = createOrcaCloudBridge({ enabled: true, callback, now: () => clock, fetch: async url => {
+    if (String(url).includes('refresh_token')) { await held; return tokens('alice', 1e9, '-rotated'); }
+    return String(url).includes('pkce') ? tokens('alice', 1e6) : new Response(null, { status: 304 });
+  } });
+  const browser = i => ({ origin, credential: i.toString(16).padStart(64, '0') });
+  const fill = async (from, to) => { for (let i = from; i < to; i++) await bridge.begin(browser(i), 'google'); };
+  const full = i => assert.rejects(bridge.begin(browser(i), 'google'), e => e.status === 503);
+  await login(bridge);
+  // Reads and sign-outs by unknown browsers take no room: exactly 9,999 more sign-ins fit.
+  for (let i = 0; i < 10_000; i++) assert.equal(bridge.status(browser(i)).accountId, null);
+  await bridge.logout(browser(1));
+  await assert.rejects(bridge.api(browser(2), 'alice', 'GET', '/api/v1/sync/pull'), e => e.status === 401);
+  await fill(0, 9_999);
+  await full(10_000);
+  assert.equal(bridge.status(browser(5)).pending, true);
+  clock += 300_001;
+  assert.equal(bridge.status(browser(5)).outcome, 'expired', 'the app can still read how the sign-in ended');
+  await full(10_000);
+  clock += 300_000;
+  await fill(10_000, 19_998); // every abandoned sign-in made room, except the one just read
+  await full(20_000);
+  assert.equal(bridge.status(identity).accountId, 'alice', 'a signed-in browser stays');
+
+  // A session unused for 30 days gives way only when full, and never while it has queued work.
+  clock += 30 * 86_400_000;
+  const refreshing = bridge.api(identity, 'alice', 'GET', '/api/v1/sync/pull');
+  clock += 30 * 86_400_000;
+  await fill(20_000, 29_999);
+  await full(30_000);
+  release();
+  assert.equal((await refreshing).status, 304);
+  assert.equal(bridge.status(identity).accountId, 'alice');
+  clock += 30 * 86_400_000;
+  await fill(30_000, 40_000);
+  assert.equal(bridge.status(identity).accountId, null);
+});
+
+test('a sign-in that waited behind other work keeps its full five minutes', async () => {
+  let clock = 1_000_000, reads = 0;
+  const bridge = createOrcaCloudBridge({ enabled: true, callback, now: () => clock, fetch: async url => {
+    if (String(url).includes('refresh_token')) return new Response(null, { status: 400 });
+    if (String(url).includes('pkce')) return tokens('alice', 1e6);
+    clock += 25_000; // how long each waiting read takes
+    return new Response(null, { status: ++reads < 25 ? 304 : 401 }); // the last one ends the session
+  } });
+  await login(bridge);
+  const waiting = Array.from({ length: 25 }, () => bridge.api(identity, 'alice', 'GET', '/api/v1/sync/pull'));
+  const signIn = bridge.begin(identity, 'google');
+  assert.equal((await Promise.allSettled(waiting)).filter(read => read.status === 'rejected').length, 1);
+  const { url, expiresAt } = await signIn;
+  clock = expiresAt - 1;
+  await bridge.begin({ origin, credential: '1'.repeat(64) }, 'google'); // another browser makes the bridge clean up
+  const redirect = new URL(new URL(url).searchParams.get('redirect_to'));
+  redirect.searchParams.set('code', 'private-code');
+  assert.equal((await bridge.complete(identity, redirect.href)).accountId, 'alice');
+});
+
+test('a preset arrives as it was typed, and not at all once its visitor has left', { timeout: 10_000 }, async t => {
+  const pushed = [];
+  let holding = Promise.resolve(), release;
+  const bridge = createOrcaCloudBridge({ enabled: true, callback, presetWrites: true, fetch: async (url, init) => {
+    if (String(url).includes('pkce')) return tokens();
+    pushed.push(JSON.parse(init.body).name);
+    await holding;
+    return Response.json({ updated_time: 2 });
+  } });
+  await login(bridge);
+  const server = http.createServer((req, res) => bridge.handle(req, res, origin));
+  const port = await listen(server);
+  t.after(() => { server.closeAllConnections(); return close(server); });
+  const pause = () => new Promise(resolve => setTimeout(resolve, 30));
+  /** Sends the body in two chunks, cut in the middle of the first "ñ" if there is one. */
+  const push = async name => {
+    const body = Buffer.from(JSON.stringify({ accountId: 'alice', method: 'POST', path: '/api/v1/sync/push', body: { id: 'id', name, content: { type: 'print' } } }));
+    const cut = body.indexOf('ñ') + 1;
+    const req = http.request({ host: '127.0.0.1', port, path: '/_orca-cloud/api', method: 'POST', agent: false,
+      headers: { origin, 'x-orca-cloud': '1', 'x-orca-cloud-session': identity.credential, 'content-length': body.length } });
+    const status = new Promise(resolve => req.on('response', res => { res.resume(); resolve(res.statusCode); }).on('error', () => resolve('closed')));
+    req.write(body.subarray(0, cut));
+    await pause();
+    req.end(body.subarray(cut));
+    return { req, status };
+  };
+  assert.equal(await (await push('Piñón')).status, 200);
+  assert.deepEqual(pushed, ['Piñón']);
+
+  holding = new Promise(resolve => { release = resolve; });
+  const slow = await push('slow');
+  const waiting = await push('waiting');
+  await pause();
+  waiting.req.destroy();
+  await pause();
+  release();
+  assert.equal(await slow.status, 200);
+  assert.equal(await (await push('later')).status, 200);
+  assert.deepEqual(pushed, ['Piñón', 'slow', 'later']);
+});
+
 test('fixed destinations, methods, queries, credential exclusion, 1 MiB and independent writes', async () => {
   for (const [method, path] of [
     ['GET', 'https://evil.example/api/v1/sync/pull'], ['GET', '//evil.example/api/v1/sync/pull'],
@@ -236,7 +337,9 @@ test('fixed destinations, methods, queries, credential exclusion, 1 MiB and inde
 });
 
 test('backend opt-in routes enforce Origin/header and expose no generic cloud proxy', async () => {
-  const gateway = await startTestGateway({ allowedOrigins: [origin], proxy: '', readOnly: true, cloud: 'orca-cloud', orcaCloud: { callback, presetWrites: true, fetch: async () => { throw new Error('unexpected traffic'); } } });
+  const allowedOrigins = [origin];
+  const gateway = await startTestGateway({ allowedOrigins, proxy: '', readOnly: true, cloud: 'orca-cloud', orcaCloud: { callback, presetWrites: true, fetch: async () => { throw new Error('unexpected traffic'); } } });
+  allowedOrigins.push(gateway.origin);
   try {
     const request = (path, headers = {}) => fetch(`${gateway.origin}${path}`, { headers: { Origin: origin, "x-orca-cloud-session": identity.credential, ...headers } });
     assert.equal((await request('/_orca-cloud/status')).status, 403);
@@ -244,7 +347,8 @@ test('backend opt-in routes enforce Origin/header and expose no generic cloud pr
     assert.equal(status.status, 200); assert.equal(status.headers.get('cache-control'), 'no-store');
     assert.equal((await status.json()).presetWrites, true);
     assert.equal((await fetch(`${gateway.origin}/_orca-cloud/status`, { headers: { Origin: 'https://evil.example', 'x-orca-cloud': '1' } })).status, 403);
-    const printer = await request('/_printer/status'); assert.equal((await printer.json()).readOnly, true);
+    assert.equal((await request('/_printer/status')).status, 403, 'another website cannot use the LAN gateway');
+    const printer = await fetch(`${gateway.origin}/_printer/status`, { headers: { Origin: gateway.origin } }); assert.equal((await printer.json()).readOnly, true);
     const refused = await request('/_orca-cloud/status?destination=evil', { 'x-orca-cloud': '1' }); assert.equal(refused.status, 404);
   } finally { await gateway.close(); }
 });

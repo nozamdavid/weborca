@@ -26,15 +26,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import(path.resolve(repoRoot, 'wasm/tests/node_modules/playwright/index.mjs'));
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5062;
+const PORT = Number(process.env.PORT || 5062);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const BENCHY_MODEL_PATH = path.resolve(repoRoot, 'wasm/build/models/3DBenchy.stl');
@@ -128,11 +122,11 @@ async function runBrowserSuite(browserType, browserName) {
     await page.setInputFiles('#model-file', CUBE_MODEL_PATH);
 
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && !btn.disabled;
     }, null, { timeout: 15000 });
 
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
 
     // 4. Wait for Slicing Completion & Switch to Preview Screen
     console.log(`[${browserName}] Step 4: Waiting for slice completion & Preview switch...`);
@@ -703,15 +697,15 @@ async function runBrowserSuite(browserType, browserName) {
 
     // Wait for model load & arrange to complete and Slice button to enable
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && !btn.disabled && !btn.textContent?.includes('Slicing');
     }, null, { timeout: 20000 });
 
     console.log(`[${browserName}] 3DBenchy ready. Starting slice...`);
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
 
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && btn.textContent?.includes('Slicing');
     }, null, { timeout: 15000 });
 
@@ -763,7 +757,7 @@ async function main() {
   try {
     await startServer(PORT, 'preview');
 
-    for (const [bType, bName] of [[chromium, 'chromium'], [firefox, 'firefox']]) {
+    for (const [bType, bName] of [[chromium, 'chromium'], ...(process.env.SKIP_FIREFOX === '1' ? [] : [[firefox, 'firefox']])]) {
       const res = await runBrowserSuite(bType, bName);
       suiteResults.push(res);
       if (!res.pass) {

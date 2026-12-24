@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
 
@@ -88,7 +89,15 @@ test('slicing thread selection and preference persistence stay valid across relo
   try {
     const { resolveSlicingThreads, sanitizeSlicingThreads, usePrefsStore, PREFS_STORAGE_KEY } = loadPreferences();
     assert.equal(usePrefsStore.getState().general.slicingThreads, 'auto');
-    assert.equal(resolveSlicingThreads('auto', 32), 8);
+    // The engine starts a worker for each Auto thread, plus two, before the first slice.
+    const pool = new Function('navigator', `return ${fs.readFileSync(new URL('../../engine/CMakeLists.txt', import.meta.url), 'utf8')
+      .match(/PTHREAD_POOL_SIZE=([^"]+)"/)[1]}`);
+    for (const [hardware, threads] of [[1, 1], [6, 6], [8, 8], [10, 8], [11, 8], [12, 12], [32, 12]]) {
+      assert.equal(resolveSlicingThreads('auto', hardware), threads, `auto with ${hardware} hardware threads`);
+      assert.equal(pool({ hardwareConcurrency: hardware }), threads + 2);
+    }
+    // A browser may hide the number of cores.
+    for (const hardware of [undefined, 0]) assert.equal(pool({ hardwareConcurrency: hardware }), 4 + 2);
     assert.equal(resolveSlicingThreads(16, 32), 16);
     assert.equal(resolveSlicingThreads(16, 8), 8);
     assert.equal(resolveSlicingThreads(16, 1), 1);

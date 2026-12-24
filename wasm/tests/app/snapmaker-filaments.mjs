@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdir, readFile } from 'node:fs/promises';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
+import { standIns } from './lib/stand-ins.mjs';
 
-const evidence = new URL('../../build/tests-extruder-cards/ui/renders/', import.meta.url);
+const evidence = new URL('../../build/tests-app/snapmaker-filaments/', import.meta.url);
 await mkdir(evidence, { recursive: true });
 // Bundle separately under the build cap; browser verification stays within 512 MiB.
-const bundleDir = new URL('../../build/tests-extruder-cards/ui/fixture/', import.meta.url).pathname;
+const bundleDir = new URL('../../build/tests-app/snapmaker-filaments/fixture/', import.meta.url).pathname;
 if (!process.env.EXTRUDER_FIXTURE_REUSE_BUNDLE) {
 await build({
   stdin: { loader: 'tsx', resolveDir: new URL('../../app/', import.meta.url).pathname, contents: `
@@ -36,6 +37,8 @@ await build({
   ` },
   bundle: true, write: true, outdir: bundleDir, format: 'esm', platform: 'browser',
   external: ['/fonts/*', '/icons/*'],
+  // The history store asks for the engine as soon as it is loaded.
+  plugins: [standIns({ orcaEngine: 'export const getEngine = () => new Promise(() => {});' }, new URL('../../app/', import.meta.url).pathname)],
 });
 if (process.env.EXTRUDER_FIXTURE_BUILD_ONLY) process.exit(0);
 }
@@ -151,13 +154,11 @@ try {
   assert.equal(await section.locator('.device-extruder-card,.device-filament-swatch').count(), 0);
   await page.evaluate(state => window.show(state), base);
   assert.match(await section.innerText(), /Filament information unavailable/);
-  await page.evaluate(state => window.show(state, 'error'), { ...base, filamentSlots: slots });
-  assert.equal(await section.locator('.device-extruder-card,.device-filament-swatch').count(), 0, 'connection failure hides even retained data');
-  for (const state of ['offline', 'error']) {
-    await page.evaluate(state => window.show(state), { ...base, state, filamentSlots: slots, heaters: [{ id: 'extruder', kind: 'extruder', label: 'Extruder', current: 20, target: 200 }] });
-    assert.equal(await section.locator('.device-extruder-card').count(), 0, 'offline clears retained material and temperatures');
+  // Without a reading, live or saved, the cards show nothing. device-refresh-resize.mjs covers saved readings.
+  for (const status of ['error', 'none']) {
+    await page.evaluate(status => window.show(null, status), status);
+    assert.equal(await section.locator('.device-extruder-card,.device-filament-swatch').count(), 0);
   }
-  await page.evaluate(() => window.show(null, 'none'));
   assert.match(await section.innerText(), /Filament information unavailable/);
 
   // Synthetic telemetry through the production parser/store must not change project choices.
@@ -229,17 +230,12 @@ try {
     assert.equal(await section.locator('dt,.device-filament-swatch').count(), 0);
     await page.evaluate(state => window.show(state), base);
     assert.match(await section.innerText(), /Filament information unavailable/);
-    for (const status of ['error', 'none', 'connecting']) {
-      await page.evaluate(({ state, status }) => window.show(state, status), { state: { ...base, filamentSlots: provider.slots }, status });
+    // Without a reading, live or saved, no assignment is shown.
+    for (const status of ['error', 'connecting', 'none']) {
+      await page.evaluate(status => window.show(null, status), status);
       assert.match(await section.innerText(), /Filament information unavailable/);
       assert.equal(await section.locator('dt,.device-filament-swatch').count(), 0);
     }
-    for (const state of ['offline', 'error']) {
-      await page.evaluate(state => window.show(state), { ...base, state, filamentSlots: provider.slots });
-      assert.equal(await section.locator('dt,.device-filament-swatch').count(), 0);
-    }
-    await page.evaluate(() => window.show(null, 'none'));
-    assert.match(await section.innerText(), /Filament information unavailable/);
     assert.deepEqual(await page.evaluate(() => window.project()), before, 'read-only inventory preserves project and saved printer assignments');
   }
   await page.evaluate(() => window.provider('bambu-cloud'));

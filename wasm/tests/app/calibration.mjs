@@ -33,6 +33,7 @@ import http from 'node:http';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
+import { chooseMenu } from './lib/ui.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -40,13 +41,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
 const PORT = parseInt(process.env.PORT || '5095', 10);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -128,7 +123,7 @@ async function runCalibrationSuite(browserType, browserName) {
     // Step 3: Cancellation preserving original project
     // -------------------------------------------------------------------------
     console.log(`[${browserName}] Step 3: Verifying cancellation preserves original project...`);
-    await page.click('#tab-calibration'); await page.click('#calibration-btn');
+    await chooseMenu(page, 'Calibration', 'Flow rate...');
     await page.waitForSelector('#calibration-dialog', { state: 'visible', timeout: 5000 });
 
     // Click Generate -> triggers confirmation prompt because plate has objects
@@ -160,7 +155,7 @@ async function runCalibrationSuite(browserType, browserName) {
     assert.equal(preSaveFailObjs.length, 1, 'Plate should have 1 object before failed snapshot attempt');
 
     // Open calibration dialog
-    await page.click('#tab-calibration'); await page.click('#calibration-btn');
+    await chooseMenu(page, 'Calibration', 'Flow rate...');
     await page.waitForSelector('#calibration-dialog', { state: 'visible', timeout: 5000 });
 
     // Inject temporary failure into engine saveProject and monitor loadModel
@@ -255,7 +250,7 @@ async function runCalibrationSuite(browserType, browserName) {
     assert.equal(preFailObjs.length, 1, 'Plate should have 1 object before failed calibration');
 
     // Open calibration dialog
-    await page.click('#tab-calibration'); await page.click('#calibration-btn');
+    await chooseMenu(page, 'Calibration', 'Flow rate...');
     await page.waitForSelector('#calibration-dialog', { state: 'visible', timeout: 5000 });
 
     // Inject temporary failure into engine setObjectConfig (triggers after loadModel replaces plate)
@@ -322,7 +317,7 @@ async function runCalibrationSuite(browserType, browserName) {
     // Step 4: Pass 1 Calibration Generation & Config Readback
     // -------------------------------------------------------------------------
     console.log(`[${browserName}] Step 4: Generating Flow Rate Pass 1...`);
-    await page.click('#tab-calibration'); await page.click('#calibration-btn');
+    await chooseMenu(page, 'Calibration', 'Flow rate...');
     await page.waitForSelector('#calibration-dialog', { state: 'visible', timeout: 5000 });
 
     // Ensure Pass 1 is selected
@@ -415,7 +410,7 @@ async function runCalibrationSuite(browserType, browserName) {
     // Step 6: Pass 2 Calibration Generation & Config Readback
     // -------------------------------------------------------------------------
     console.log(`[${browserName}] Step 6: Generating Flow Rate Pass 2...`);
-    await page.click('#tab-calibration'); await page.click('#calibration-btn');
+    await chooseMenu(page, 'Calibration', 'Flow rate...');
     await page.waitForSelector('#calibration-dialog', { state: 'visible', timeout: 5000 });
 
     // Select Pass 2
@@ -474,7 +469,7 @@ async function runCalibrationSuite(browserType, browserName) {
     // Step 7: Flow Rate Calculator Validation & System Preset Preservation
     // -------------------------------------------------------------------------
     console.log(`[${browserName}] Step 7: Testing Flow Rate Calculator...`);
-    await page.click('#tab-calibration'); await page.click('#calibration-btn');
+    await chooseMenu(page, 'Calibration', 'Flow rate...');
     await page.waitForSelector('#calibration-dialog', { state: 'visible', timeout: 5000 });
 
     await page.click('[data-testid="calib-tab-calculator"]');
@@ -538,12 +533,12 @@ async function runCalibrationSuite(browserType, browserName) {
     // -------------------------------------------------------------------------
     console.log(`[${browserName}] Step 8: Slicing calibration plate...`);
     await page.click('#tab-prepare');
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
 
     // Wait for slicing completion
     await page.waitForFunction(() => {
       const stats = document.getElementById('stats-section');
-      const sliceBtn = document.getElementById('slice-btn');
+      const sliceBtn = document.getElementById('slice-plate-btn');
       return stats !== null && sliceBtn && !sliceBtn.disabled;
     }, null, { timeout: 60000 });
 
@@ -563,7 +558,8 @@ async function runCalibrationSuite(browserType, browserName) {
     // Select 0.6mm nozzle printer
     await page.click('#tab-prepare');
     await selectAddedPrinter(page, 'Voron', 'Voron 2.4 300 0.6 nozzle');
-    await page.waitForTimeout(500);
+    // Another printer ends the calibration and takes its model away, so the next one has nothing to ask.
+    await page.waitForFunction(() => window.__plateStore?.getState().objects.length === 0);
 
     // Apply custom initial_layer_print_height = 0.35 (greater than layer_height 0.30)
     await page.evaluate(async () => {
@@ -571,12 +567,10 @@ async function runCalibrationSuite(browserType, browserName) {
     });
 
     // Generate Pass 1
-    await page.click('#tab-calibration'); await page.click('#calibration-btn');
+    await chooseMenu(page, 'Calibration', 'Flow rate...');
     await page.waitForSelector('#calibration-dialog', { state: 'visible', timeout: 5000 });
     await page.click('[data-testid="calib-pass1-btn"]');
     await page.click('#calib-generate-btn');
-    await page.waitForSelector('#calib-confirm-proceed', { state: 'visible', timeout: 5000 });
-    await page.click('#calib-confirm-proceed');
 
     await page.waitForFunction(() => {
       const calib = window.__calibrationStore?.getState();
@@ -601,9 +595,9 @@ async function runCalibrationSuite(browserType, browserName) {
 
     // Slice to prove 10 layers with non-0.4 nozzle and preserved first layer
     await page.click('#tab-prepare');
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => {
-      const sliceBtn = document.getElementById('slice-btn');
+      const sliceBtn = document.getElementById('slice-plate-btn');
       const stats = document.getElementById('stats-section');
       return stats !== null && sliceBtn && !sliceBtn.disabled;
     }, null, { timeout: 60000 });
@@ -617,13 +611,11 @@ async function runCalibrationSuite(browserType, browserName) {
     console.log(`[${browserName}] Testing large nozzle XY enlargement on 0.8 nozzle...`);
     await page.click('#tab-prepare');
     await selectAddedPrinter(page, 'Voron', 'Voron 2.4 300 0.8 nozzle');
-    await page.waitForTimeout(500);
+    await page.waitForFunction(() => window.__plateStore?.getState().objects.length === 0);
 
-    await page.click('#tab-calibration'); await page.click('#calibration-btn');
+    await chooseMenu(page, 'Calibration', 'Flow rate...');
     await page.waitForSelector('#calibration-dialog', { state: 'visible', timeout: 5000 });
     await page.click('#calib-generate-btn');
-    await page.waitForSelector('#calib-confirm-proceed', { state: 'visible', timeout: 5000 });
-    await page.click('#calib-confirm-proceed');
 
     await page.waitForFunction(() => {
       const calib = window.__calibrationStore?.getState();
@@ -655,7 +647,7 @@ async function main() {
   try {
     for (const [name, browserType] of [
       ['chromium', chromium],
-      ['firefox', firefox]
+      ...(process.env.SKIP_FIREFOX === '1' ? [] : [['firefox', firefox]])
     ]) {
       await runCalibrationSuite(browserType, name);
     }

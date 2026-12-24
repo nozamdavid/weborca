@@ -3,12 +3,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium, firefox } from 'playwright';
-import { startServer, stopServer } from './lib/dist.mjs';
+import { chromium, firefox } from './lib/browser.mjs';
+import { repoRoot, startServer, stopServer } from './lib/dist.mjs';
 
-const port = 5174;
+const port = Number(process.env.PORT || 5174);
 const origin = `http://127.0.0.1:${port}`;
-const screenshots = path.resolve('wasm/build/tests-app/orca-cloud');
+const screenshots = path.resolve(repoRoot, 'wasm/build/tests-app/orca-cloud');
 fs.mkdirSync(screenshots, { recursive: true });
 await startServer(port, 'orca-cloud', { frozenDist: true });
 const browserType = process.env.APP_TEST_BROWSER === 'firefox' ? firefox : chromium;
@@ -88,7 +88,7 @@ const open = async () => {
 const confirm = async () => { await page.getByTestId('confirm-ok').click(); await idle(); };
 const fingerprint = () => page.evaluate(async () => {
   const s = window.__appStore.getState();
-  return { config: s.currentConfig, native: await window.__orcaEngine.getConfig(), printer: s.selectedPrinter, process: s.selectedProcess, filaments: s.selectedFilaments, active: s.activeUserPreset,
+  return { config: s.currentConfig, native: await window.__orcaEngine.getConfig(), printer: s.selectedPrinter, process: s.selectedProcess, filaments: s.selectedFilaments, active: s.selectedUserPresets,
     overrides: { printer: s.printerOverrides, process: s.processOverrides, filament: s.filamentOverrides } };
 });
 const journal = () => page.evaluate(() => JSON.parse(localStorage.getItem('orca_user_presets')));
@@ -307,5 +307,11 @@ try {
   cloudParent.updated_time = 99; cloudParent.content.layer_height = '0.14';
   await open(); await page.click('#cloud-pull'); await idle();
   assert.deepEqual(await fingerprint(), activeChild, 'pull of a changed cloud parent preserves selected native child and unsaved project overrides');
+  const stored = () => page.evaluate(() => window.__appStore.getState().userPresets);
+  const presets = await stored();
+  cloudParent.updated_time = 100; cloudParent.content.inherits = 'Cloud inherited child';
+  await page.click('#cloud-pull'); await idle();
+  assert.match(await page.locator('#cloud-message').textContent(), /'Cloud inherited parent.*' would inherit from itself, so nothing was changed/);
+  assert.deepEqual(await stored(), presets, 'a pull with presets that inherit from each other changes nothing');
   console.log('Orca Cloud browser checks passed');
 } finally { await browser.close(); await stopServer(port); }

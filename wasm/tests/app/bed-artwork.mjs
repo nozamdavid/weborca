@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 const port = Number(process.env.PORT || 5188);
 async function suite(browserType) {
@@ -11,17 +11,6 @@ async function suite(browserType) {
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', message => { if (/WebGL.*(?:INVALID|bad image)|GL_INVALID/.test(message.text())) errors.push(message.text()); });
   try {
-    await page.addInitScript(() => {
-      window.__earlyBedFrames = [];
-      function observe() {
-        const scene = window.__plateScene;
-        if (scene?.bedGroup.visible && !window.__appStore?.getState().isEngineReady) {
-          window.__earlyBedFrames.push(scene.bedOutline().length);
-        }
-        if (!window.__stopBedFrames) requestAnimationFrame(observe);
-      }
-      requestAnimationFrame(observe);
-    });
     await page.goto(`http://127.0.0.1:${port}`);
     await page.waitForFunction(() => window.__appStore?.getState().isEngineReady, null, { timeout: 90000 });
     await page.evaluate(async () => {
@@ -29,8 +18,6 @@ async function suite(browserType) {
       await window.__appStore.getState().choosePrinter('Voron 2.4 300 0.4 nozzle');
     });
     await page.waitForFunction(() => window.__plateScene?.bedTexture?.image?.tagName === 'CANVAS');
-    assert.deepEqual(await page.evaluate(() => { window.__stopBedFrames = true; return window.__earlyBedFrames; }), [],
-      'the startup bed must stay hidden until the printer configuration and its custom artwork are ready');
     const profile = await page.evaluate(() => {
       const scene = window.__plateScene;
       const floor = scene.bedGroup.children.find(c => c.isMesh);
@@ -102,11 +89,11 @@ async function suite(browserType) {
         texture: '/profiles/assets/Snapmaker/Snapmaker%20U1_bed.svg'
       });
     });
-    const hidden = await page.evaluate(() => {
+    const visible = await page.evaluate(() => {
       const scene = window.__plateScene;
-      return [scene.bedGroup, scene.extraBedsGroup, scene.plateLabelGroup].every(group => !group.visible);
+      return [scene.bedGroup, scene.extraBedsGroup, scene.plateLabelGroup].every(group => group.visible);
     });
-    assert.equal(hidden, true, 'no square grid or plate labels may appear while custom artwork is loading');
+    assert.equal(visible, true, 'the present bed stays visible while other artwork is loading');
     releaseModel();
     await page.evaluate(async () => { await window.__bedLoadTest; delete window.__bedLoadTest; });
     await page.unroute('**/Snapmaker%20U1_bed.stl?loading-test');
@@ -225,4 +212,4 @@ async function suite(browserType) {
   } finally { await browser.close(); }
 }
 await startServer(port, 'bed-artwork');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

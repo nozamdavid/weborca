@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -81,7 +81,7 @@ async function runSuite(browserType, name) {
     await page.waitForSelector(`#object-row-${objId}`, { timeout: 10000 });
 
     log('1. Slicing baseline cube (expect 100 layers for 20mm @ 0.20mm standard)...');
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => {
       const s = window.__appStore?.getState();
       return s && !s.isSlicing && s.sliceResult && s.sliceResult.layers > 0;
@@ -161,7 +161,7 @@ async function runSuite(browserType, name) {
     log('wall_loops 4 verified in store');
 
     log('8. Slicing with range modifier (0-10mm @ 0.2mm = 50 layers, 10-20mm @ 0.1mm = 100 layers -> expect 150 layers)...');
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => {
       const s = window.__appStore?.getState();
       return s && !s.isSlicing && s.sliceResult && s.sliceResult.layers > 100;
@@ -233,7 +233,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'layerranges');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('\nAll Layer Height Ranges tests passed on Chromium and Firefox!');
 } catch (err) {
   console.error('\nLayer Height Ranges test suite FAILED:', err);

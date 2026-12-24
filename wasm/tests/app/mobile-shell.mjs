@@ -3,19 +3,21 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
+import { repoRoot } from './lib/dist.mjs';
+import { standIns } from './lib/stand-ins.mjs';
 
 const resolveDir = new URL('../../app', import.meta.url).pathname;
+const evidence = process.env.EVIDENCE_DIR ?? `${repoRoot}/wasm/build/tests-app/mobile-shell`;
 const stubs = {
   appStore: `import { create } from 'zustand';
-    export const resolveDeviceVendor=async()=>undefined;
-    export const withPrinterProfileSelection=async action=>action();
+    export const withPrinterProfileSelection=async()=>true;
     export const pendingOptionKey = (...parts) => parts.join(':');
     export const useAppStore = create((set, get) => ({
-      isIsolated:true, isEngineReady:true, initApp(){}, sessionRecovery:'idle', sliceResult:null,
+      isIsolated:true, isEngineReady:true, engineLoad:{phase:'ready'}, initApp(){}, sessionRecovery:'idle', sliceResult:null,
       isSlicing:false, isModelLoading:false, isSelectingPreset:false, pendingOptions:{}, engineError:null,
       selectedPrinter:'Fixture printer', selectedProcess:'Fixture process', selectedFilament:'Fixture PLA',
-      selectedFilaments:[], activeUserPreset:{}, userPresets:[],
+      selectedFilaments:[], selectedUserPresets:{filaments:[]}, userPresets:[],
       processes:[{name:'Fixture process',isCompatible:true}], filaments:[{name:'Fixture PLA',isCompatible:true}],
       currentConfig:{nozzle_diameter:'0.4,0.6', layer_height:'0.2', initial_layer_print_height:'0.24', seam_position:'aligned', staggered_inner_seams:'0', travel_speed:'100%'},
       presetConfig:{nozzle_diameter:'0.4,0.6', layer_height:'0.2', initial_layer_print_height:'0.24', seam_position:'aligned', staggered_inner_seams:'0', travel_speed:'100%'},
@@ -40,7 +42,7 @@ const stubs = {
       openManagePresetsDialog(){}, saveProjectFile(){}, requestImportFile(){}, cancelSlice(){},
     })); window.__appStore=useAppStore; window.__writes=[];`,
   i18n: `export const useTranslation=()=>({t:(key,args={})=>(window.__longLabels ? ({'Printer':'Impresora seleccionada para este proyecto', 'First layer height':'Altura de la primera capa para este proyecto', 'Search Quality settings':'Buscar ajustes de calidad de impresión'}[key]??key) : key).replaceAll('{{count}}',args.count??'')});`,
-  orcaEngine: `export const disposeEngine=()=>{}; export const getOption=async({key,layoutIndex,serializedValue})=>({value:key==='nozzle_diameter'?(serializedValue??window.__appStore.getState().currentConfig[key]).split(',')[layoutIndex]:''}); export const getEngine=async()=>({call:async()=>null});`,
+  orcaEngine: `export const disposeEngine=()=>{}; export const getConfig=async()=>({}); export const getOption=async({key,layoutIndex,serializedValue})=>({value:key==='nozzle_diameter'?(serializedValue??window.__appStore.getState().currentConfig[key]).split(',')[layoutIndex]:''}); export const getEngine=async()=>({call:async()=>null});`,
   prefs: `export const usePrefsStore=select=>select({display:{showSidebar:true,theme:'dark',fontScale:100}}); export const PreferencesDialog=()=>null;`,
   prefsStore: `export const usePrefsStore={getState:()=>({openDialog:tab=>{window.__preferencesTab=tab}})};`,
   history: `export const useHistoryStore=select=>{const state={canUndo:false,canRedo:false,isRestoring:false};return select?select(state):state};`,
@@ -54,7 +56,7 @@ const stubs = {
     ...['view-cube','selection-panel','plate-toolbar','plate-selector-bar'].map(id=>React.createElement('div',{id,key:id},id)),React.createElement('div',{className:'view-buttons'},'Views'));`,
   PreviewView: `import React from 'react';export const PreviewView=()=>React.createElement('p',null,'Preview boundary');`,
   printers: `import React from 'react';export const DevicePanel=()=>React.createElement('p',null,'Device boundary');export const PrinterConnectionDialog=()=>null;`,
-  CalibrationPage: `import React from 'react';export const CalibrationPage=()=>React.createElement('p',null,'Calibration boundary');`,
+  ModelBrowser: `import React from 'react';export const ModelBrowser=()=>React.createElement('p',null,'Models boundary');`,
   connectionStore: `export const usePrinterConnectionStore={getState:()=>({selectedPrinterId:null})};`,
   toastStore: `export const showToast=()=>{};`,
 };
@@ -74,10 +76,7 @@ const bundle = await build({ stdin:{contents:`import React from 'react'; import 
   const root=createRoot(document.getElementById('root'));root.render(<App/>);
   window.__desktopNumeric=()=>{const object=window.__plateStore.getState().objects[0];root.render(<NumericTransform object={object} instance={object.instances[0]}/>)};`,loader:'tsx',resolveDir},
   bundle:true,write:false,outdir:'/virtual',entryNames:'ui',platform:'browser',format:'esm',external:['/fonts/*','/icons/*'],
-  plugins:[{name:'bounded-mobile-components',setup(build){
-    build.onResolve({filter:/\//},args=>{const name=args.path.split('/').at(-1);if(name in stubs)return {path:name,namespace:'fixture'};});
-    build.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:stubs[args.path],resolveDir}));
-  }}] });
+  plugins:[standIns(stubs,resolveDir)] });
 const js = bundle.outputFiles.find(file=>file.path.endsWith('.js')).text;
 const css = bundle.outputFiles.find(file=>file.path.endsWith('.css')).text;
 const server = createServer((req,res)=>{
@@ -96,14 +95,14 @@ try {
   await page.route('**/*',route=>new URL(route.request().url()).origin===origin ? route.continue() : route.abort());
   await page.goto(origin);
   const nav=page.getByRole('navigation',{name:'Main navigation'});
-  for(const name of ['Preview','Device','Calibration','Prepare']){
+  for(const name of ['Preview','Device','Models','Prepare']){
     await nav.getByRole('button',{name,exact:true}).click();
     assert.equal(new URL(page.url()).pathname,`/${name.toLowerCase()}`);
     assert.equal(await nav.getByRole('button',{name,exact:true}).getAttribute('aria-current'),'page');
     assert.equal(await page.locator('.tab-page:not([hidden])').count(),1);
   }
   await page.goBack();
-  assert.equal(await nav.getByRole('button',{name:'Calibration',exact:true}).getAttribute('aria-current'),'page');
+  assert.equal(await nav.getByRole('button',{name:'Models',exact:true}).getAttribute('aria-current'),'page');
   await nav.getByRole('button',{name:'Prepare',exact:true}).click();
   for(const name of ['imported.gcode','empty-plate.stl']) {
     await page.evaluate(name=>window.__appStore.setState({modelFile:{name}}),name);
@@ -115,12 +114,10 @@ try {
 
   // Exercise both actual native mode selects, including the screenshot's Advanced state.
   // Measure painted pixels: native appearance/padding alone cannot prove arrow inset.
-  const arrowEvidence=process.env.EVIDENCE_DIR ?? 'wasm/build/tests-mobile-process-dropdown/fix';
-  const spacingEvidence=process.env.EVIDENCE_DIR ?? 'wasm/build/tests-ui-spacing/mobile/fix';
   async function sheetSpacing(dialog,label,width,scale) {
     const body=dialog.locator('.wm-content');
     await body.evaluate(node=>{node.scrollTop=0;});
-    await page.screenshot({animations:'disabled',path:`${spacingEvidence}/${process.env.PHASE ?? 'after'}-${label}-${width}-${scale}.png`});
+    await page.screenshot({animations:'disabled',path:`${evidence}/${process.env.PHASE ?? 'after'}-${label}-${width}-${scale}.png`});
     const geometry=await body.evaluate(node=>{
       const style=getComputedStyle(node),box=node.getBoundingClientRect();
       return {padding:[style.paddingTop,style.paddingRight,style.paddingBottom,style.paddingLeft].map(parseFloat),
@@ -157,7 +154,7 @@ try {
         const footer=node.closest('.wm-sheet').querySelector('footer')?.getBoundingClientRect();
         return rect.top>=body.top && rect.bottom<=body.bottom && (!footer || rect.bottom<=footer.top);
       }),`${label}: last control reachable above footer`);
-      await page.screenshot({animations:'disabled',path:`${spacingEvidence}/${process.env.PHASE ?? 'after'}-${label}-last-${width}-${scale}.png`});
+      await page.screenshot({animations:'disabled',path:`${evidence}/${process.env.PHASE ?? 'after'}-${label}-last-${width}-${scale}.png`});
     }
     await body.evaluate(node=>{node.scrollTop=0;});
   }
@@ -165,7 +162,7 @@ try {
     await control.scrollIntoViewIfNeeded();
     await control.evaluate(node=>node.blur());
     const box=await control.boundingBox();
-    const image=(await control.screenshot({animations:'disabled',path:`${arrowEvidence}/${process.env.PHASE ?? 'fixed'}-${label}-${width}-${scale}.png`})).toString('base64');
+    const image=(await control.screenshot({animations:'disabled',path:`${evidence}/${process.env.PHASE ?? 'fixed'}-${label}-${width}-${scale}.png`})).toString('base64');
     const pixels=await page.evaluate(async image=>{
       const img=new Image();img.src=`data:image/png;base64,${image}`;await img.decode();
       const canvas=document.createElement('canvas');canvas.width=img.width;canvas.height=img.height;
@@ -239,14 +236,14 @@ try {
     await nozzle.fill('0.5');await nozzle.blur();
     assert.deepEqual(await page.evaluate(()=>window.__nozzleWrite),{key:'nozzle_diameter',value:'0.5',kind:'printer',index:0});
     assert.equal(await page.evaluate(()=>window.__appStore.getState().currentConfig.nozzle_diameter),'0.5,0.6');
-    await page.screenshot({path:`${spacingEvidence}/fields-menu-${theme}-${width}-${scale}.png`});
+    await page.screenshot({path:`${evidence}/fields-menu-${theme}-${width}-${scale}.png`});
     await page.keyboard.press('Escape');
     await page.getByRole('button',{name:'Settings',exact:true}).click();
     await fields(page.getByRole('dialog',{name:'Process Settings',exact:true}));
     await page.getByRole('button',{name:'Strength',exact:true}).click();
     const category=page.getByRole('dialog',{name:'Strength',exact:true});
     await fields(category);
-    await page.screenshot({path:`${spacingEvidence}/fields-category-${theme}-${width}-${scale}.png`});
+    await page.screenshot({path:`${evidence}/fields-category-${theme}-${width}-${scale}.png`});
     await page.keyboard.press('Escape');
     await page.getByRole('button',{name:'Quality',exact:true}).click();
     const quality=page.getByRole('dialog',{name:'Quality',exact:true});
@@ -254,7 +251,7 @@ try {
     assert.equal(await quality.locator('.wm-quality-groups').evaluate(node=>getComputedStyle(node).gap),'24px');
     assert.deepEqual(await quality.locator('.wm-card').evaluateAll(nodes=>nodes.map(node=>getComputedStyle(node).gap)),['16px','16px']);
     assert.ok(typography.every(style=>JSON.stringify(style)===JSON.stringify(typography[0])),`uniform labels ${theme}/${width}/${scale}`);
-    await page.screenshot({path:`${spacingEvidence}/fields-quality-${theme}-${width}-${scale}.png`});
+    await page.screenshot({path:`${evidence}/fields-quality-${theme}-${width}-${scale}.png`});
     await page.keyboard.press('Escape');await page.keyboard.press('Escape');
     console.log('FIELD_CONSISTENCY',theme,width,scale,JSON.stringify(typography[0]));
   }
@@ -271,7 +268,7 @@ try {
       const category=page.getByRole('dialog',{name:'Strength',exact:true});
       await sheetSpacing(category,'category',width,scale);
       await category.getByRole('button',{name:'Done',exact:true}).click();
-      await page.screenshot({animations:'disabled',path:`${arrowEvidence}/${process.env.PHASE ?? 'fixed'}-process-screen-${width}-${scale}.png`});
+      await page.screenshot({animations:'disabled',path:`${evidence}/${process.env.PHASE ?? 'fixed'}-process-screen-${width}-${scale}.png`});
       await nativeArrow(processDialog.getByRole('combobox',{name:'Settings mode',exact:true}),'process',width,scale);
       // Also cover an existing design-system native select class: the sheet's
       // background shorthand used to override its arrow image in this context.
@@ -382,7 +379,7 @@ try {
     assert.equal(await selected.evaluate(node=>node.matches(':focus-visible')),true);
     await neutralControl(selected,['outlineColor']);
     assert.equal(await selected.evaluate(node=>getComputedStyle(node).outlineWidth),'2px');
-    await page.screenshot({path:`${process.env.EVIDENCE_DIR ?? 'wasm/build/tests-mobile-neutral-accents/fix'}/picker-${width}.png`});
+    await page.screenshot({path:`${evidence}/picker-${width}.png`});
     await page.keyboard.press('Escape');
     for(const label of ['Filament','Process preset']){
       const trigger=presetMenu.getByRole('button',{name:label,exact:true});
@@ -414,6 +411,11 @@ try {
     `Tab wraps from the native summary: ${await page.evaluate(()=>document.activeElement.outerHTML)}`);
   await page.keyboard.press('Shift+Tab');
   assert.equal(await menu.locator('summary').evaluate(node=>node===document.activeElement),true,'native summary stays in dialog tab order');
+  const save=menu.getByRole('button',{name:'Save project',exact:true});
+  assert.equal(await save.isDisabled(),true,'an empty plate has nothing to save');
+  await page.evaluate(()=>window.__plateStore.setState({objects:[{id:1,size:[20,30,40],instances:[{id:1,offset:[10,20,0],scale:[1,1,1],rotation:[0,0,0]}]}]}));
+  assert.equal(await save.isEnabled(),true,'a project without a source file, such as 3D text, can be saved');
+  await page.evaluate(()=>window.__plateStore.setState({objects:[]}));
   await page.keyboard.press('Escape');
   const settings=page.getByRole('button',{name:'Settings',exact:true});
   await modal(settings,'Process Settings');
@@ -490,7 +492,7 @@ try {
   const x=editor.getByRole('textbox',{name:'Position X (mm)',exact:true});
   assert.equal(await x.inputValue(),'10');await x.fill('25');await x.press('Enter');
   assert.equal(await page.evaluate(()=>window.__plateStore.getState().objects[0].instances[0].offset[0]),25);
-  await editor.screenshot({path:`${spacingEvidence}/move-320-125.png`});
+  await editor.screenshot({path:`${evidence}/move-320-125.png`});
   await page.evaluate(()=>window.__plateStore.setState({gizmoMode:'scale'}));
   await editor.getByRole('textbox',{name:'Scale X (%)',exact:true}).waitFor();
   assert.equal(await editor.locator('input[type=text]').count(),6);
@@ -504,7 +506,7 @@ try {
     const box=await input.boundingBox();assert.ok(box.height>=48 && box.width>=48);
     assert.ok(box.x>=0 && box.x+box.width<=320);
   }
-  await editor.screenshot({path:`${spacingEvidence}/scale-320-125.png`});
+  await editor.screenshot({path:`${evidence}/scale-320-125.png`});
   for (const theme of ['light','dark']) {
     await page.evaluate(theme=>{
       document.documentElement.dataset.theme=theme;

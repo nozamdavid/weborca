@@ -4,7 +4,7 @@
  * Checks UI selection, readout, snapping controls, and reset at desktop and 390px mobile layouts.
  */
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 

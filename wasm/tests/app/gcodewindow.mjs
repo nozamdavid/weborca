@@ -29,15 +29,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import(path.resolve(repoRoot, 'wasm/tests/node_modules/playwright/index.mjs'));
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5140;
+const PORT = Number(process.env.PORT || 5140);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const SCREENSHOT_DIR = path.resolve(repoRoot, 'wasm/build/tests-app');
@@ -111,11 +105,11 @@ async function runBrowserSuite(browserType, browserName) {
     await page.setInputFiles('#model-file', CUBE_MODEL_PATH);
 
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && !btn.disabled;
     }, null, { timeout: 15000 });
 
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
 
     // 4. Wait for Slicing Completion & Switch to Preview Screen
     console.log(`[${browserName}] Step 4: Waiting for slice completion & Preview switch...`);
@@ -129,17 +123,17 @@ async function runBrowserSuite(browserType, browserName) {
     console.log(`[${browserName}] Preview loaded with ${stats.layers} layers`);
     results.push({ name: 'Model Slice & Auto-Switch to Preview', pass: true });
 
-    // Stats panel sits in the lower right, clear of the view buttons and the cube.
+    // The stats panel stays clear of the legend, the layer slider and the plate bar.
     await page.waitForSelector('.slice-stats-panel', { timeout: 15000 });
     const layout = await page.evaluate(() => {
       const r = (sel) => { const e = document.querySelector(sel); return e ? e.getBoundingClientRect() : null; };
-      return { panel: r('.slice-stats-panel'), cube: r('#view-cube'), buttons: r('.view-buttons'), vh: window.innerHeight };
+      return { panel: r('.slice-stats-panel'), others: ['#preview-legend-panel', '#layer-slider-container', '#orca-preview-view #plate-selector-bar'].map(r), vw: window.innerWidth, vh: window.innerHeight };
     });
-    const hit = (a, b) => b && !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
-    if (layout.panel.bottom < layout.vh * 0.75 || layout.panel.top < 150 || hit(layout.panel, layout.cube) || hit(layout.panel, layout.buttons)) {
-      throw new Error('Stats panel not in lower right: ' + JSON.stringify(layout));
+    const hit = (a, b) => !b || !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+    if (layout.panel.left < 0 || layout.panel.right > layout.vw || layout.panel.bottom > layout.vh || layout.others.some((o) => hit(layout.panel, o))) {
+      throw new Error('Stats panel covers other controls: ' + JSON.stringify(layout));
     }
-    results.push({ name: 'Stats Panel Bottom Right', pass: true });
+    results.push({ name: 'Stats Panel Clear Of Other Controls', pass: true });
 
     // 5. Verify G-code Window Toggle Button on Toolbar
     console.log(`[${browserName}] Step 5: Checking G-code window toolbar toggle button...`);
@@ -310,7 +304,7 @@ async function main() {
   try {
     await startServer(PORT, 'gcodewindow');
 
-    for (const [bType, bName] of [[chromium, 'chromium'], [firefox, 'firefox']]) {
+    for (const [bType, bName] of [[chromium, 'chromium'], ...(process.env.SKIP_FIREFOX === '1' ? [] : [[firefox, 'firefox']])]) {
       const res = await runBrowserSuite(bType, bName);
       suiteResults.push(res);
       if (!res.pass) {

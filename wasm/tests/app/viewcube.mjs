@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Browser test of the 3D navigator cube: it follows the camera, a click on a face selects that view, and the View menu hides it. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const PORT = parseInt(process.env.PORT || '5124', 10);
@@ -62,7 +62,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'viewcube');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All view cube tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('View cube tests FAILED:', err);

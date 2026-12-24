@@ -28,15 +28,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5084;
+const PORT = Number(process.env.PORT || 5084);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const ISOLATED_BUILD_DIR = process.env.APP_TEST_DIST || path.resolve(repoRoot, 'wasm/build/ui-history-dist');
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
@@ -427,7 +421,7 @@ async function main() {
     const chromResults = await runBrowserHistorySuite(chromium, 'chromium');
 
     console.log('\nRunning Firefox suite...');
-    const ffResults = await runBrowserHistorySuite(firefox, 'firefox');
+    const ffResults = process.env.SKIP_FIREFOX === '1' ? [] : await runBrowserHistorySuite(firefox, 'firefox');
 
     console.log('\n==================================================');
     console.log('SUMMARY OF RESULTS');

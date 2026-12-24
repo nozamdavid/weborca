@@ -96,6 +96,9 @@ test('estimates never become verified formats and untrusted thumbnails are omitt
   assert.deepEqual(model.fileFormats, ['stl']); assert.deepEqual(model.estimatedFileFormats, ['3mf']); assert.equal(model.thumbnail, undefined);
   globalThis.fetch = respond({ ...sample, items: [{ ...sample.items[0], url: 'javascript:alert(1)' }] });
   await assert.rejects(fetchModels(), /Invalid catalog model/);
+  // The thumbnail relay on the server does not fetch from this one.
+  globalThis.fetch = respond({ ...sample, items: [{ ...sample.items[0], thumbnailUrl: 'https://makerworld.bambulab.com/image.webp' }] });
+  assert.equal((await fetchModels()).items[0].thumbnail, undefined);
 });
 test('detail retains plain description and detail author name', async t => {
   t.mock.method(globalThis, 'fetch', async url => {
@@ -301,6 +304,60 @@ test('configureCatalogEndpoint and resolveCatalogEndpoint handle relative same-o
 
   configureCatalogEndpoint('https://override.example.com/');
   assert.equal(await resolveCatalogEndpoint(), 'https://override.example.com');
+});
+
+test('a runtime catalog address applies on the default site, other sites and loopback', async t => {
+  const prevLocation = globalThis.location;
+  t.after(() => {
+    configureCatalogEndpoint(undefined);
+    if (prevLocation === undefined) delete globalThis.location;
+    else globalThis.location = prevLocation;
+  });
+  const overridden = await build({ entryPoints: [new URL('../../app/src/models/sources.ts', import.meta.url).pathname], bundle: true, platform: 'node', format: 'esm', write: false,
+    define: { 'import.meta.env': '{"VITE_MODEL_CATALOG_API_URL":"https://built.example.com"}' } });
+  const built = await import(`data:text/javascript;base64,${Buffer.from(overridden.outputFiles[0].text).toString('base64')}`);
+  for (const origin of ['https://weborca.noz.am', 'https://demo.example.ts.net:18974', 'http://localhost:8080']) {
+    globalThis.location = { origin, hostname: new URL(origin).hostname };
+    for (const [answer, expected] of [
+      [async () => ({ ok: true, json: async () => ({ modelCatalogApiUrl: '/catalog-api' }) }), '/catalog-api'],
+      [async () => ({ ok: true, json: async () => ({}) }), CATALOG_ENDPOINT],
+      [async () => ({ ok: false, status: 404 }), CATALOG_ENDPOINT],
+      [async () => { throw new TypeError('offline'); }, CATALOG_ENDPOINT],
+    ]) {
+      configureCatalogEndpoint(undefined);
+      t.mock.method(globalThis, 'fetch', answer);
+      assert.equal(await resolveCatalogEndpoint(), expected, origin);
+    }
+    const unused = t.mock.method(globalThis, 'fetch', async () => assert.fail('a build-time address needs no lookup'));
+    assert.equal(await built.resolveCatalogEndpoint(), 'https://built.example.com');
+    assert.equal(unused.mock.callCount(), 0);
+  }
+});
+
+test('loaded pages and filter choices are read again once they are old', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  clearStatsCache();
+  t.after(() => clearStatsCache());
+  const stats = { models: 1, formats: [], categories: [], authors: [], licenses: [] };
+  const fetch = t.mock.method(globalThis, 'fetch', async url => ({ ok: true, json: async () => new URL(url).pathname === '/stats' ? stats : sample }));
+  const load = createCatalogPageLoader();
+  await load({ page: 1 }); await fetchStats();
+  t.mock.timers.tick(4 * 60_000);
+  await load({ page: 1 }); await fetchStats();
+  assert.equal(load.hasRequest({ page: 1 }), true);
+  assert.equal(fetch.mock.callCount(), 2);
+  t.mock.timers.tick(60_000);
+  assert.equal(load.hasRequest({ page: 1 }), false);
+  await load({ page: 1 }); await fetchStats();
+  assert.equal(fetch.mock.callCount(), 4);
+});
+
+test('a catalog that gives no readable answer is told apart from other failures', async t => {
+  t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('Failed to fetch'); });
+  await assert.rejects(fetchModels(), error => error instanceof CatalogError && error.status === 0);
+  t.after(() => configureCatalogEndpoint(undefined));
+  configureCatalogEndpoint('/catalog-api');
+  await assert.rejects(fetchModels(), { name: 'TypeError' });
 });
 
 const descriptionBundle = await build({ entryPoints: [new URL('../../app/src/models/descriptionHtml.tsx', import.meta.url).pathname], bundle: true, platform: 'node', format: 'esm', jsx: 'automatic', write: false });

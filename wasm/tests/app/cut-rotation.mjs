@@ -22,13 +22,7 @@ import { selectAddedPrinter } from './lib/printer.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
 const PORT = parseInt(process.env.PORT || '5180', 10);
 const BASE_URL = `http://127.0.0.1:${PORT}`;

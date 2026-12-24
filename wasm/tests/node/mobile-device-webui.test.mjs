@@ -12,8 +12,11 @@ const printer={id:'synthetic',name:'Fixture printer',host_type:'prusaconnect',pr
 export const usePrinterConnectionStore=create(()=>({printers:[printer],selectedPrinterId:printer.id,status:'online',
   liveState:{state:'ready',software:'Prusa Connect',heaters:[{id:'nozzle',kind:'extruder',label:'Nozzle',current:20,target:0},{id:'bed',kind:'bed',label:'Bed',current:19,target:0}],fans:[],speedFactor:100,flowFactor:100},
   selectPrinter:()=>{},openDialog:()=>{},setDeviceTabActive:()=>{}}));
-export const useTranslation=()=>({t:key=>key});
+export const translate=key=>key;
+export const useTranslation=()=>({t:translate});
+export const transferTo=()=>{throw Error('Transfer forbidden')};export const fileWritten=()=>{};export const lastWritten=()=>undefined;
 export const confirmDialog=()=>{throw Error('Printer action forbidden')};
+export const ModalBackdrop=()=>{throw Error('No question is expected')};
 export const getCurrentPrinterApi=()=>{throw Error('Printer action forbidden')};
 export const reconnectPrinterSession=()=>{throw Error('Printer retry forbidden')};
 export const parseHost=()=>({scheme:'http',hostPort:'device.test',basePath:''});
@@ -22,7 +25,7 @@ export const createUiSession=()=>{throw Error('Gateway session forbidden')};
 `;
 
 test('Device Web UI fills a separate mobile row and retains desktop layout and hide/show', async () => {
-  const output = path.resolve(process.env.APP_TEST_OUTPUT ?? 'wasm/build/tests-mobile-device-webui/fix/after');
+  const output = path.resolve(appDir, '../..', process.env.APP_TEST_OUTPUT ?? 'wasm/build/tests-mobile-device-webui/fix/after');
   await mkdir(output, { recursive: true });
   const bundled = await build({stdin:{contents:`
     import React from 'react'; import {createRoot} from 'react-dom/client';

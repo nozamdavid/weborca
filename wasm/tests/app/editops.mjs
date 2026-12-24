@@ -12,12 +12,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = 5121;
+const PORT = Number(process.env.PORT || 5121);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE = fs.readFileSync(path.resolve(__dirname, '../../../tests/data/20mm_cube.obj'));
 
@@ -403,7 +403,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'editops');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All edit operations tests passed on Chromium and Firefox!');
 } catch (err) {
   console.error('Edit operations tests FAILED:', err);

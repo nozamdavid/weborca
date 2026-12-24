@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { before, after, test } from 'node:test';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { before, test } from 'node:test';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
+import { englishOnly, tempFolder } from './lib/bundles.mjs';
 
 let client;
 let directory;
@@ -12,15 +12,14 @@ const printer = { host_type: 'bambu-cloud', print_host: 'us.mqtt.bambulab.com', 
   printhost_user: 'u_123', printhost_apikey: 'fixture-token', serial: 'SER123' };
 
 before(async () => {
-  directory = await mkdtemp(join(tmpdir(), 'orca-cloud-client-'));
-  const bundle = await build({ stdin: { contents: "export * from './bambuCloud'; export { usePrinterConnectionStore } from './connectionStore';",
+  directory = tempFolder('cloud-client');
+  const bundle = await build({ stdin: { contents: "export * from './bambuCloud'; export { BambuApi } from './bambu'; export { usePrinterConnectionStore } from './connectionStore';",
     resolveDir: new URL('../../app/src/printers', import.meta.url).pathname, loader: 'ts' },
-    bundle: true, platform: 'node', format: 'esm', write: false });
+    bundle: true, platform: 'node', format: 'esm', write: false, plugins: [englishOnly] });
   const filename = join(directory, 'client.mjs');
   await writeFile(filename, bundle.outputFiles[0].text);
   client = await import(pathToFileURL(filename));
 });
-after(async () => rm(directory, { recursive: true, force: true }));
 
 test('login uses email and exactly one credential, validates UID and bound devices', async t => {
   const requests = [];
@@ -49,8 +48,9 @@ test('login uses email and exactly one credential, validates UID and bound devic
   await assert.rejects(client.loginBambuCloud(printer, 'user@example.com', { password: 'password' }), /valid user ID/);
 });
 
-test('MQTT merges reports, ignores malformed messages and stops reconnecting after cleanup', t => {
+test('MQTT merges reports, ignores malformed messages and stops reconnecting after cleanup', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
   const sockets = [];
   class Socket {
     constructor(url) { this.url = url; this.sent = []; sockets.push(this); }
@@ -64,6 +64,7 @@ test('MQTT merges reports, ignores malformed messages and stops reconnecting aft
   const states = [];
   const errors = [];
   const stop = new client.BambuCloudApi(printer).connect(state => states.push(state), error => errors.push(error));
+  for (let turn = 0; turn < 10; turn++) await new Promise(setImmediate);
   const socket = sockets[0];
   socket.onopen();
   assert.deepEqual(socket.sent[0], { type: 'connect', serial: 'SER123', username: 'u_123', token: 'fixture-token' });
@@ -86,6 +87,90 @@ test('MQTT merges reports, ignores malformed messages and stops reconnecting aft
   stop();
   t.mock.timers.tick(30000);
   assert.equal(sockets.length, 2, 'cleanup cancels both the handshake and reconnect timers');
+});
+
+/** Uploads and starts a file on a LAN printer whose bridge and clock the test controls. */
+function lanStart(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sockets = [];
+  globalThis.window = { location: { origin: 'http://fixture.invalid' } };
+  t.after(() => { delete globalThis.window; });
+  t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
+  t.mock.property(globalThis, 'WebSocket', class {
+    constructor() { this.sent = []; sockets.push(this); }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    close() {}
+    receive(value) { this.onmessage?.({ data: JSON.stringify(value) }); }
+  });
+  const api = new client.BambuApi({ host_type: 'bambu', print_host: 'printer.invalid', use_gateway: true, serial: 'SER123', printhost_apikey: 'code' });
+  const flush = async () => { for (let turn = 0; turn < 10; turn++) await new Promise(setImmediate); };
+  const start = async (connectSeconds = 0) => {
+    const print = { outcome: 'waiting', refused: undefined };
+    api.upload({ filename: 'cube.gcode', gcode: new Uint8Array(1), print: true })
+      .then(() => { print.outcome = 'accepted'; }, error => { print.outcome = error.message; print.refused = error.refused; });
+    await flush();
+    t.mock.timers.tick(connectSeconds * 1000);
+    await flush();
+    if (print.outcome === 'waiting') sockets.at(-1).receive({ type: 'connected' });
+    await flush();
+    return print;
+  };
+  return { start, flush, wait: async seconds => { t.mock.timers.tick(seconds * 1000); await flush(); }, receive: message => sockets.at(-1).receive(message),
+    sent: () => sockets.at(-1).sent.at(-1).payload.print };
+}
+
+test('LAN upload-and-print waits for the printer to accept and reports silence', async t => {
+  const { start, flush, wait, receive, sent } = lanStart(t);
+  const ignored = await start();
+  await wait(1);
+  assert.equal(ignored.outcome, 'waiting', 'sending the command is not acceptance');
+  await wait(11);
+  assert.equal(ignored.outcome, 'The file was uploaded. The printer did not confirm the command. Check the printer before trying again.');
+  assert.ok(!ignored.refused, 'the print may have started');
+
+  const accepted = await start();
+  const { command, sequence_id } = sent();
+  receive({ type: 'report', payload: { print: { command, sequence_id: '0', result: 'success' } } });
+  await flush();
+  assert.equal(accepted.outcome, 'waiting', "another client's reply does not count");
+  receive({ type: 'report', payload: { print: { command, sequence_id, result: 'success' } } });
+  await flush();
+  assert.equal(accepted.outcome, 'accepted');
+});
+
+test('LAN start: the connection and the answer each have their own time limit', async t => {
+  const { start, flush, wait, receive, sent } = lanStart(t);
+  const slow = await start(9);
+  await wait(11);
+  const { command, sequence_id } = sent();
+  receive({ type: 'report', payload: { print: { command, sequence_id, result: 'success' } } });
+  await flush();
+  assert.equal(slow.outcome, 'accepted');
+
+  // Nothing was sent, so nothing can have started.
+  const unreachable = await start(12);
+  assert.match(unreachable.outcome, /^The file was uploaded\. The printer did not answer/);
+  assert.equal(unreachable.refused, true);
+});
+
+test('LAN start: what the gateway refuses to send counts as refused, a lost connection does not', async t => {
+  const { start, flush, receive } = lanStart(t);
+  for (const refused of [true, undefined]) {
+    const print = await start();
+    receive({ type: 'error', message: 'Synthetic gateway message', refused });
+    await flush();
+    assert.deepEqual(print, { outcome: 'The file was uploaded. Synthetic gateway message', refused });
+  }
+});
+
+test('the connection test renews an expired sign-in', async t => {
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/refreshtoken')) return Response.json({ accessToken: 'mock-new', refreshToken: 'mock-rotated' });
+    if (new Headers(options.headers).get('authorization') !== 'Bearer mock-new') return new Response('{}', { status: 401 });
+    return Response.json({ devices: [{ dev_id: 'SER123', name: 'Fixture' }] });
+  });
+  // The test reads the account. It does not reach the printer.
+  assert.match(await new client.BambuCloudApi({ ...printer, cloud_refresh_token: 'mock-refresh' }).test(), /Fixture belongs to this account/);
 });
 
 test('MakerWorld resolves signed URL through account API without fetching CDN', async t => {
@@ -125,7 +210,7 @@ test('MakerWorld byte import posts signed destination privately and returns a 3M
   assert.ok(!relay.url.includes('signature'));
   assert.equal(relay.options.method, 'POST');
   assert.equal(relay.options.headers.authorization, undefined);
-  assert.equal(relay.options.credentials, 'omit');
+  assert.equal(relay.options.credentials, 'same-origin', "this site's own session, such as a tester's, goes along");
   assert.ok(JSON.parse(relay.options.body).url.includes('signature=mock'));
 });
 
@@ -183,7 +268,7 @@ test('concurrent validation shares renewal and logout cannot restore credentials
   while (!finish) await new Promise(resolve => setImmediate(resolve));
   store.setState({ printers: [{ ...saved, printhost_apikey: undefined, cloud_refresh_token: undefined }] });
   finish();
-  await assert.rejects(pending, /superseded/);
+  await assert.rejects(pending, /401/);
   assert.equal(store.getState().printers[0].printhost_apikey, undefined);
   store.setState({ printers: [] });
 });

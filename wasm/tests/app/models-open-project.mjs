@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const port = Number(process.env.PORT || 5374);
@@ -151,8 +151,9 @@ try {
         const details = page.getByRole('dialog', { name: model.title });
         await details.getByRole('button', { name: 'Open in slicer', exact: true }).click();
         await confirm.waitFor();
-        await details.waitFor({ state: 'hidden' });
         await confirm.getByRole('button', { name: 'Open', exact: true }).click();
+        // Its details show the download that follows.
+        await details.waitFor({ state: 'hidden' });
         await page.waitForURL('**/prepare');
         const opened = await names();
         assert.equal(opened.length, 2, 'Only the downloaded project objects are on the plate');

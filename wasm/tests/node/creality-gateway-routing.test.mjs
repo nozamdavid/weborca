@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import http from 'node:http';
-import { close, listen, startGateway } from './lib/gatewayHarness.mjs';
+import { close, listen, scriptFetch as fetch, startGateway } from './lib/gatewayHarness.mjs';
 
 test('Creality dedicated bridge is opt-in and never grants generic cloud proxy access', async () => {
   let upstreamCalls = 0;

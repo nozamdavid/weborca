@@ -38,15 +38,9 @@ try {
 const { unzipSync, strFromU8 } = fflate;
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5088;
+const PORT = Number(process.env.PORT || 5088);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const ISOLATED_BUILD_DIR = process.env.APP_TEST_DIST || path.resolve(repoRoot, 'wasm/build/ui-preset-archives-dist');
 const fixturesDir = path.resolve(repoRoot, 'wasm/tests/fixtures');
@@ -306,22 +300,15 @@ async function runBrowserArchiveSuite(browserType, browserName) {
     const bundleStructure = JSON.parse(strFromU8(printerZipEntries['bundle_structure.json']));
     assert.equal(bundleStructure.bundle_type, 'printer config bundle');
     assert.equal(bundleStructure.printer_preset_name, 'Exported Printer Custom');
-    assert.ok(bundleStructure.printer_config.includes('printer/Exported Printer Custom.json'));
 
-    // Compatible presets must be included in bundle_structure and zip
-    assert.ok(bundleStructure.filament_config.includes('filament/Exported Filament Custom.json'), 'Compatible filament included in bundle_structure');
-    assert.ok(bundleStructure.process_config.includes('process/Exported Process Custom.json'), 'Compatible process included in bundle_structure');
-    assert.ok(printerZipEntries['filament/Exported Filament Custom.json'], 'Compatible filament config exists in zip');
-    assert.ok(printerZipEntries['process/Exported Process Custom.json'], 'Compatible process config exists in zip');
+    // Files have numbers for names; bundle_structure lists them by kind. Only compatible presets are included.
+    const namesOf = (entries, paths) => paths.map((path) => JSON.parse(strFromU8(entries[path])).name);
+    assert.deepEqual(namesOf(printerZipEntries, bundleStructure.printer_config), ['Exported Printer Custom']);
+    assert.deepEqual(namesOf(printerZipEntries, bundleStructure.filament_config), ['Exported Filament Custom']);
+    assert.deepEqual(namesOf(printerZipEntries, bundleStructure.process_config), ['Exported Process Custom']);
+    assert.equal(Object.keys(printerZipEntries).length, 4, 'no file that bundle_structure does not list');
 
-    // Incompatible presets must NOT be included in bundle_structure or zip
-    assert.ok(!bundleStructure.filament_config.includes('filament/Incompatible Bambu Filament.json'), 'Incompatible filament excluded from bundle_structure');
-    assert.ok(!bundleStructure.process_config.includes('process/Incompatible Bambu Process.json'), 'Incompatible process excluded from bundle_structure');
-    assert.ok(!printerZipEntries['filament/Incompatible Bambu Filament.json'], 'Incompatible filament excluded from zip');
-    assert.ok(!printerZipEntries['process/Incompatible Bambu Process.json'], 'Incompatible process excluded from zip');
-
-    assert.ok(printerZipEntries['printer/Exported Printer Custom.json'], 'printer config file must exist in zip');
-    const exportedPrinterJson = JSON.parse(strFromU8(printerZipEntries['printer/Exported Printer Custom.json']));
+    const exportedPrinterJson = JSON.parse(strFromU8(printerZipEntries[bundleStructure.printer_config[0]]));
     assert.equal(exportedPrinterJson.printable_height, '350');
     // Ensure sensitive keys are stripped per desktop ExportConfigsDialog::earse_preset_fields_for_safe
     assert.equal(exportedPrinterJson.print_host, undefined, 'Sensitive print_host stripped');
@@ -382,9 +369,8 @@ async function runBrowserArchiveSuite(browserType, browserName) {
     });
     const zipArchiveBuf = Buffer.from(exportedZipB64, 'base64');
     const fullZipEntries = unzipSync(new Uint8Array(zipArchiveBuf));
-    assert.ok(fullZipEntries['Exported Printer Custom.json'], 'Exported printer json exists in zip');
-    assert.ok(fullZipEntries['Exported Filament Custom.json'], 'Exported filament json exists in zip');
-    assert.ok(fullZipEntries['Exported Process Custom.json'], 'Exported process json exists in zip');
+    assert.deepEqual(namesOf(fullZipEntries, Object.keys(fullZipEntries)).sort(),
+      ['Exported Filament Custom', 'Exported Printer Custom', 'Exported Process Custom'], 'every preset is in the zip');
 
     results.push({ name: 'Export native archives & complete roundtrip restoration', pass: true });
 
@@ -581,7 +567,7 @@ async function main() {
     // Run Chromium suite
     await runBrowserArchiveSuite(chromium, 'chromium');
     // Run Firefox suite
-    await runBrowserArchiveSuite(firefox, 'firefox');
+    if (process.env.SKIP_FIREFOX !== '1') await runBrowserArchiveSuite(firefox, 'firefox');
     console.log('\nAll Preset Archive tests passed successfully across Chromium and Firefox!');
   } catch (err) {
     console.error('\nTest suite failed with error:', err);

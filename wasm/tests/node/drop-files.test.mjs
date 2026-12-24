@@ -6,10 +6,11 @@ const { outputFiles } = await build({
   entryPoints: [new URL('../../app/src/plate/dropFiles.ts', import.meta.url).pathname],
   bundle: true, write: false, format: 'esm', platform: 'node',
   plugins: [{ name: 'drop-dependencies', setup(builder) {
-    builder.onResolve({ filter: /appStore|history|projectActions|toastStore/ }, args => ({ path: args.path, namespace: 'fixture' }));
+    builder.onResolve({ filter: /appStore|history|platesStore|projectActions|toastStore/ }, args => ({ path: args.path, namespace: 'fixture' }));
     builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `
       export const useAppStore = { getState: () => globalThis.dropFixture.app };
       export const useHistoryStore = { getState: () => ({ isRestoring: false }) };
+      export const importTarget = () => ({ project: 1, plate: 1 });
       export const requestOpenProject = file => globalThis.dropFixture.open(file);
       export const showToast = message => globalThis.dropFixture.errors.push(message);
     ` }));

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Browser test of File > New project: it asks first, then empties the plate and drops the extra plates. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const PORT = parseInt(process.env.PORT || '5122', 10);
@@ -56,7 +56,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'newproject');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All new project tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('New project tests FAILED:', err);

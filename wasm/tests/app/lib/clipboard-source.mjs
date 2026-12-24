@@ -2,14 +2,14 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { transform } from '../../../app/node_modules/esbuild/lib/main.js';
-import { chromium } from 'playwright';
+import { chromium } from './browser.mjs';
 
 export async function clipboardSourceTest() {
   const view = readFileSync(new URL('../../../app/src/plate/PlateView.tsx', import.meta.url), 'utf8');
   const store = readFileSync(new URL('../../../app/src/plate/plateStore.ts', import.meta.url), 'utf8');
   const compile = async text => (await transform(text, { loader: 'tsx' })).code;
   const handler = await compile(`const handler = ${view.split('const handleKeyDown = useCallback(')[1].split(',\n    [objects,')[0].trim()};`);
-  const container = await compile(`const container = (${view.match(/<div\s+id="plate-canvas-container"[\s\S]*?\/>/)[0]});`);
+  const container = await compile(`const container = (${view.match(/<div\s+id="plate-canvas-container"[\s\S]*?\n      <\/div>/)[0]});`);
   const actions = await compile(`const actions = {${store.split('  copySelected: async')[1].split('  mirrorSelected:')[0].replace(/^/, 'copySelected: async')}};`);
   const browser = await chromium.launch();
   try {
@@ -28,14 +28,15 @@ export async function clipboardSourceTest() {
         if (op === 'copySelection') { nativeSnapshot = structuredClone(state.objects[0]); if (args.cut) state.objects = []; }
         if (op === 'pasteSelection') { const copy = structuredClone(nativeSnapshot); copy.id = 10 + state.objects.length; state.objects.push(copy); return { objectIds: [copy.id] }; }
       } };
-      const history = { getState: () => ({ commitTransaction: async () => { commits++; }, ...flags }) };
+      const edit = async (_description, change) => { const result = await change(); if (result !== false) commits++; return result; };
+      const history = { getState: () => ({ edit, ...flags }) };
       const env = { usePlateStore: store, useAppStore: { getState: () => app }, useHistoryStore: history,
         usePlatesStore: { getState: () => ({ plates: [{ origin: [0, 0, 0] }], activePlateIndex: 0 }) },
         useEditOpsStore: { getState: () => flags }, useObjectListStore: { getState: () => flags },
         usePaintToolsStore: { getState: () => flags }, useTextStore: { getState: () => flags }, useLayersStore: { getState: () => flags },
         useCutStore: { getState: () => flags }, useRepairStore: { getState: () => flags }, containerRef,
-        getEngine: async () => engine, get: () => state, set: patch => Object.assign(state, patch), PASTE_OFFSET_MM: 20,
-        isPaintingActive: false, isOperatingEdit: false, isCutting: false, isRepairing: false,
+        edit, getEngine: async () => engine, get: () => state, set: patch => Object.assign(state, patch), PASTE_OFFSET_MM: 20,
+        without3d: false, isPaintingActive: false, isOperatingEdit: false, isCutting: false, isRepairing: false,
         undo: () => { flags.undos = (flags.undos ?? 0) + 1; }, redo: () => {},
         bedConfig: {}, React: { createElement: (tag, props) => {
           const el = document.createElement(tag); el.id = props.id; props.ref.current = el;
@@ -154,7 +155,15 @@ export async function clipboardSourceTest() {
     assert.equal(await page.evaluate(() => test.flags.duplicates), 1, 'duplicate shortcut still routes');
     assert.equal(await page.evaluate(() => test.flags.undos), 1, 'undo shortcut still routes');
     await page.focus('#toolbar');
-    for (const block of ['modal', 'hidden', 'isSlicing', 'isModelLoading', 'isSelectingPreset', 'isLoading', 'isOperating']) {
+    // While the object list reloads, a paste waits for its turn. It is not dropped.
+    const pasted = await page.evaluate(() => { test.flags.isLoading = test.state.isLoading = true; return test.state.objects.length; });
+    await page.keyboard.press('Control+v');
+    assert.equal(await page.evaluate(() => {
+      delete test.flags.isLoading;
+      delete test.state.isLoading;
+      return test.state.objects.length;
+    }), pasted + 1, 'paste works while the object list reloads');
+    for (const block of ['modal', 'hidden', 'isSlicing', 'isModelLoading', 'isSelectingPreset', 'isOperating']) {
       await page.evaluate(block => {
         if (block === 'modal') { const el = document.createElement('div'); el.id = 'modal'; el.setAttribute('role', 'dialog'); document.body.append(el); }
         else if (block === 'hidden') test.containerRef.current.hidden = true;

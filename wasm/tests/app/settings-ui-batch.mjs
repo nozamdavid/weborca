@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
-import { chromium } from '../../build/web-smoke/node_modules/playwright/index.mjs';
+import { chromium } from './lib/browser.mjs';
+import { standIns } from './lib/stand-ins.mjs';
 
 // Same isolated React/esbuild/Playwright fixture boundary as preset-inheritance-save.
 const repo = path.resolve(new URL('../../..', import.meta.url).pathname);
@@ -12,16 +13,16 @@ const app = path.join(source, 'wasm/app');
 const installed = path.join(repo, 'wasm/app/node_modules');
 const store = `import {useSyncExternalStore} from 'react';let state={};const listeners=new Set();
 export const useAppStore=Object.assign((select=s=>s)=>select(useSyncExternalStore(fn=>{listeners.add(fn);return()=>listeners.delete(fn)},()=>state)),{getState:()=>state,setState:update=>{state={...state,...update};listeners.forEach(fn=>fn())}});
-export const resolveDeviceVendor=()=>'';export const pendingOptionKey=(kind,key)=>kind+':'+key;`;
+export const pendingOptionKey=(kind,key)=>kind+':'+key;`;
 const stubs = {
   appStore: store,
   i18n: `export const useTranslation=()=>({t:key=>key});`,
   prefs: `export const usePrefsStore=Object.assign(fn=>fn({display:{sidebarWidth:360,sidebarSections:{}}}),{getState:()=>({display:{},setDisplayPref:()=>{}})});`,
-  history: `export const useHistoryStore=fn=>fn({isRestoring:false});`,
+  history: `export const useHistoryStore=Object.assign(fn=>fn({isRestoring:false}),{getState:()=>({})});export const isInStep=()=>true;`,
   wizard: `export const useWizardStore=fn=>fn({addedFilaments:[]});`,
   connectionStore: `export const usePrinterConnectionStore=Object.assign(fn=>fn({status:'none',printers:[]}),{getState:()=>({})});`,
   platesStore: `export const usePlatesStore=(fn=s=>s)=>fn({activePlateIndex:0,plates:[{index:0,name:'Plate',instances:[{objectId:1,instanceId:1}]}],slicePlate:()=>window.sliced=true});`,
-  plateStore: `export const usePlateStore=fn=>fn({objects:[{id:1,instances:[{id:1}]}],extraSelection:[]});`,
+  plateStore: `const state={objects:[{id:1,instances:[{id:1}]}],extraSelection:[]};export const usePlateStore=Object.assign(fn=>fn(state),{getState:()=>state,subscribe:()=>()=>{}});`,
   textStore: `import {useAppStore} from './appStore';export const useTextStore=fn=>useAppStore(s=>fn(s.textState));`,
   SettingInput: `import React from 'react';export const SettingInput=({optionKey})=><input id={'setting-input-'+optionKey}/>;`,
   BedAssetsSettings: `export const BedAssetsSettings=()=>null;`,
@@ -42,10 +43,7 @@ import {SettingsDialog} from './src/settings/SettingsDialog';import {ModifiedSet
 import {PrepareSidebar} from './src/shell/PrepareSidebar';import {TextPanel} from './src/text/TextPanel';import {MobilePrepare} from './src/mobile/MobilePrepare';
 import './src/index.css';import './src/App.css';import './src/mobile/mobile.css';import './src/desktop-polish.css';
 const root=createRoot(document.getElementById('root'));
-Object.assign(window,{store:useAppStore,render:kind=>root.render(kind==='sidebar'?<PrepareSidebar/>:kind==='dialog'?<SettingsDialog/>:kind==='modified'?<ModifiedSettingsDialog onClose={()=>{}}/>:kind==='text'?<TextPanel/>:kind==='mobile'?<MobilePrepare/>:<div className="sidebar" style={{width:300}}><SettingsPanel/><SettingsLine line={{type:'line',options:['unknown','layer_height']}}/></div>)});`,resolveDir:app,loader:'tsx'},bundle:true,write:false,outdir:'/virtual',nodePaths:[installed],platform:'browser',format:'iife',plugins:[{name:'fixture',setup(b){
-  b.onResolve({filter:/.*/},args=>{const name=args.path.split('/').at(-1)?.replace(/\.tsx?$/,'');if(name in stubs)return {path:name,namespace:'fixture'};});
-  b.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:stubs[args.path],loader:'tsx',resolveDir:app}));
-}}]});
+Object.assign(window,{store:useAppStore,render:kind=>root.render(kind==='sidebar'?<PrepareSidebar/>:kind==='dialog'?<SettingsDialog/>:kind==='modified'?<ModifiedSettingsDialog onClose={()=>{}}/>:kind==='text'?<TextPanel/>:kind==='mobile'?<MobilePrepare/>:<div className="sidebar" style={{width:300}}><SettingsPanel/><SettingsLine line={{type:'line',options:['unknown','layer_height']}}/></div>)});`,resolveDir:app,loader:'tsx'},bundle:true,write:false,outdir:'/virtual',nodePaths:[installed],platform:'browser',format:'iife',plugins:[standIns(stubs,app)]});
 const description = readFileSync(path.join(repo,'src/libslic3r/PrintConfig.cpp'),'utf8').match(/add\("layer_height"[\s\S]*?tooltip\s*=\s*L\("([^"]+)"/)[1];
 const browser=await chromium.launch({headless:true});
 try {
@@ -63,7 +61,7 @@ try {
           const pages=['Quality','Strength','Speed','Support','Multimaterial','Others'].map(title=>({title,groups:[{title:'Group',lines:[{type:'option',key:'layer_height'}]}]}));
           window.store.setState({layout:{tabs:[{id:'print',pages},{id:'filament',pages}]},configDefs:{layer_height:{label:'Layer height',tooltip:description,mode:'simple'}},rulesState:{fields:{}},settingsMode:'expert',currentConfig:{layer_height:'0.3'},presetConfig:{layer_height:'0.2'},pendingOptions:{},activePrintPage:'Quality',searchQuery:'',
             setActivePrintPage:title=>window.store.setState({activePrintPage:title}),setSettingsMode:()=>{},setSearchQuery:()=>{},jumpToOption:()=>{},
-            activeDialog:'filament',activeFilamentPage:'Quality',selectedFilaments:['Generic ABS @System'],selectedFilament:'Generic ABS @System',activeFilamentSlot:0,selectedPrinter:'Printer',selectedProcess:'Process',selectedVendor:'',userPresets:[],activeUserPreset:{},vendors:[],printers:[],processes:[],filaments:[{name:'Generic ABS @System'}],modelObjects:[],isEngineReady:true,modelFile:{name:'test.stl'},
+            activeDialog:'filament',activeFilamentPage:'Quality',selectedFilaments:['Generic ABS @System'],selectedFilament:'Generic ABS @System',activeFilamentSlot:0,selectedUserPresets:{filaments:[]},selectedPrinter:'Printer',selectedProcess:'Process',selectedVendor:'',userPresets:[],vendors:[],printers:[],processes:[],filaments:[{name:'Generic ABS @System'}],modelObjects:[{}],isEngineReady:true,modelFile:{name:'test.stl'},
             openSavePresetDialog:()=>window.saved=true,openDialog:()=>{},closeDialog:()=>{},resetOption:()=>{},
             textState:{isOpen:true,targetObjectId:1,targetVolumeId:1,text:'Text',fonts:[],isFontsLoaded:true,selectedFont:null,size:10,depth:1,charGap:0,lineGap:0,boldness:0,skew:0,align:'left',volumeType:'part',rotation:0,useSurface:false},
           });window.render('settings');

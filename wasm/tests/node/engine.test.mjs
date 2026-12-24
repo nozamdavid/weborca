@@ -360,4 +360,110 @@ describe('Orca WASM Engine Node Test Suite', () => {
       }
     );
   });
+
+  test('a slice that collects errors names each object with its own, one line each', async () => {
+    await core.call('loadVendors');
+    await core.call('resetOptions');
+    await core.call('selectPresets', { printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron', filaments: ['Generic PLA @System'] });
+    const bytes = fs.readFileSync(path.join(repoRoot, 'tests/data/20mm_cube.obj'));
+    // A cube that stands on a corner has nothing to print on its first layer.
+    const corner = [Math.PI / 4, Math.atan(Math.SQRT1_2), 0];
+    const stand = async (index, x, rotation = corner) => {
+      const object = (await core.call('listObjects'))[index];
+      await core.call('setInstanceTransform', { objectId: object.id, instanceId: object.instances[0].id, offset: [x, 130, 0], rotation });
+    };
+    const failed = (names) => (error) => {
+      const lines = error.message.split('\n');
+      assert.deepEqual(lines.map((line) => line.split(': ')[0]), names, error.message);
+      for (const line of lines) assert.match(line, /: One object has an empty first layer /);
+      return true;
+    };
+    const slice = () => core.slice({ outPath: '/out/errors.gcode', threads: 2, plateIndex: 0 });
+
+    await core.loadModel('edge.obj', bytes);
+    await stand(0, 100);
+    await assert.rejects(slice(), failed(['edge.obj']));
+
+    await core.addModel('other.obj', bytes);
+    await stand(1, 200, [0, 0, 0]);
+    await assert.rejects(slice(), failed(['edge.obj']));
+
+    await stand(1, 200);
+    await assert.rejects(slice(), failed(['edge.obj', 'other.obj']));
+  });
+
+  test('the layer count of a slice is that of the exported file', async () => {
+    await core.call('loadVendors');
+    await core.call('resetOptions');
+    await core.call('selectPresets', { printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron', filaments: ['Generic PLA @System'] });
+    const bytes = fs.readFileSync(path.join(repoRoot, 'tests/data/20mm_cube.obj'));
+    const counted = async (name) => {
+      const result = await core.slice({ outPath: '/out/count.gcode', threads: 2, plateIndex: 0 });
+      const layers = new TextDecoder().decode(result.gcode).match(/^;LAYER_CHANGE$/gm).length;
+      assert.equal(result.layers, layers, name);
+      return layers;
+    };
+
+    // Objects printed one after another have their layers one after another.
+    await core.loadModel('cube.obj', bytes);
+    await core.addModel('other.obj', bytes);
+    for (const [index, x] of [60, 240].entries()) {
+      const object = (await core.call('listObjects'))[index];
+      await core.call('setInstanceTransform', { objectId: object.id, instanceId: object.instances[0].id, offset: [x, 150, 0] });
+    }
+    await core.call('setOptions', { options: { print_sequence: 'by object' } });
+    assert.equal(await counted('by object'), 200);
+    assert.equal(await counted('by object, sliced again'), 200);
+
+    // Support layers at the heights of the object's add none.
+    await core.call('resetOptions');
+    await core.loadModel('edge.obj', bytes);
+    const [{ id: objectId, instances: [{ id: instanceId }] }] = await core.call('listObjects');
+    await core.call('setInstanceTransform', { objectId, instanceId, offset: [150, 150, 0], rotation: [Math.PI / 4, 0, 0] });
+    await core.call('setOptions', { options: { enable_support: '1', support_on_build_plate_only: '0' } });
+    await counted('with supports');
+  });
+
+  test('time estimates read SET_VELOCITY_LIMIT arguments in any spacing, case and number form', async () => {
+    await core.call('loadVendors');
+    await core.call('resetOptions');
+    await core.call('selectPresets', { printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron', filaments: ['Generic PLA @System'] });
+    await core.loadModel('cube.obj', fs.readFileSync(path.join(repoRoot, 'tests/data/20mm_cube.obj')));
+    await core.call('arrange');
+    const time = async (line) => {
+      await core.call('setOptions', { options: { machine_start_gcode: line } });
+      return (await core.slice({ threads: 1 })).printTimeS;
+    };
+    const unlimited = await time('; no limit');
+    const limited = await time('SET_VELOCITY_LIMIT VELOCITY=20');
+    assert.ok(limited > unlimited * 2, `${limited} vs ${unlimited}`);
+    for (const line of [
+      'set_velocity_limit\tvelocity  =  +2.0e1 ; VELOCITY=500',
+      'SET_VELOCITY_LIMIT VELOCITY=500 VELOCITY=20.',
+      'SET_VELOCITY_LIMIT ACCEL VELOCITY=200E-1'
+    ]) assert.equal(await time(line), limited, line);
+    for (const value of ['=20mm', '=', '=.', '=20e', '=-20', '=1e999', ' 20'])
+      assert.equal(await time(`SET_VELOCITY_LIMIT VELOCITY${value}`), unlimited, value);
+    await core.call('resetOptions');
+  });
 });
+
+// The first slice of a session waits until every thread of its arena runs, so it must not run where
+// the engine's thread limit allows fewer: without `threads`, or with more than the Auto number.
+for (const [name, threads] of [['without threads', undefined], ['with more threads than Auto', 16]]) {
+  test(`the first slice of a session finishes ${name}`, { timeout: 120000 }, async () => {
+    const mod = await import(modulePath);
+    const core = await createEngineCore({ moduleFactory: mod.createOrcaEngine || mod.default });
+    for (const file of ['resources.json', 'profiles/OrcaFilamentLibrary.json', 'profiles/Voron.json'])
+      await core.addVendorBundle(JSON.parse(fs.readFileSync(path.join(bundleDir, file), 'utf8')));
+    await core.call('init', { resourcesDir: '/resources', dataDir: '/data' });
+    await core.call('loadVendors');
+    await core.call('selectPresets', { printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron', filaments: ['Generic PLA @System'] });
+    await core.loadModel('cube.obj', fs.readFileSync(path.join(repoRoot, 'tests/data/20mm_cube.obj')));
+    await core.call('arrange');
+    // As text, so that engine-core.js adds no thread count of its own.
+    const result = await core.call('slice', JSON.stringify({ outPath: '/out/first.gcode', threads }));
+    assert.ok(result.gcodeBytes > 1000);
+    core.dispose();
+  });
+}

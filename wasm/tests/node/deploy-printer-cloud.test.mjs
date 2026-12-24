@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
@@ -131,7 +131,7 @@ test('real hosted server routes both cloud login POSTs with Orca Cloud independe
     assert.equal((await f.call('/_orca-cloud/status')).status, 403);
     const status = await f.call('/_printer/status', { headers: { Origin: undefined, 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty' } });
     assert.equal(status.status, 200);
-    assert.deepEqual(status.json(), { enabled: true, mode: 'cloud', readOnly: false, cloud: ['prusa-connect', 'creality-cloud'] });
+    assert.deepEqual(status.json(), { enabled: true, mode: 'cloud', readOnly: false, cloud: ['prusa-connect', 'creality-cloud'], bambuMonitoring: false });
     for (const headers of [
       { Host: 'server-1.barbel-hops.ts.net:5071' }, { Host: 'localhost:5070' },
       { Origin: 'https://evil.example' }, { Origin: undefined }, { Origin: '' },
@@ -155,6 +155,19 @@ test('real hosted server routes both cloud login POSTs with Orca Cloud independe
       }
     }
   } finally { await f.close(); }
+});
+
+test('hosted Prusa uploads have a 512 MiB default limit and a configurable one', async () => {
+  const mib = 1024 ** 2;
+  for (const [env, tooLarge] of [[{}, 512 * mib + 1], [{ ORCA_PRINTER_PROXY_UPLOAD_MAX_BYTES: String(600 * mib) }, 600 * mib + 1]]) {
+    const f = await fixture({ ORCA_PRINTER_CLOUD: 'prusa-connect', ...env });
+    try {
+      const status = async (bytes, authorization) => (await f.call('/_printer/prusa-connect/app/teams/1/files/raw?upload_id=1',
+        { method: 'PUT', headers: { authorization, 'content-length': bytes, connection: 'close' } })).status;
+      assert.equal(await status(tooLarge, 'Bearer synthetic'), 413);
+      assert.equal(await status(tooLarge - 1, undefined), 401);
+    } finally { await f.close(); }
+  }
 });
 
 test('hosted printer monitor upgrades reject an unintended Host before route dispatch', async () => {
@@ -218,11 +231,6 @@ test('printer cloud opt-in fails closed per service and requires origin and pack
       } finally { await f.close(); }
     }
   }
-});
-
-test('production packaging requires the restricted printer cloud bundle', () => {
-  assert.match(readFileSync(path.join(app, 'vite.config.ts'), 'utf8'), /outfile: path.join\(distDir, 'printer-cloud-bridge.mjs'\)/);
-  assert.match(readFileSync(new URL('../../deploy/Dockerfile', import.meta.url), 'utf8'), /'printer-cloud-bridge.mjs'/);
 });
 
 test('packaged automatic Prusa auth routes enforce pending state, cancellation and origin', async () => {

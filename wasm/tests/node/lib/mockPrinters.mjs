@@ -4,6 +4,8 @@
  * app's drivers and the gateway. Nothing here ever talks to a real printer.
  */
 import http from 'node:http';
+import net from 'node:net';
+import { createInterface } from 'node:readline';
 import { WebSocketServer } from 'ws';
 import { digestAuthorization } from '../../../app/gateway/policy.ts';
 
@@ -68,6 +70,8 @@ export async function startMockMoonraker({ filamentStatus = {}, spoolman = false
   const sockets = new Set();
   const mock = {
     uploads: [],
+    /** What the printer does with a print that is asked for: starts it, unless a test sets something else. */
+    print: { print_started: true, print_queued: false },
     rpcMethods: [],
     spoolRequests: [],
     httpRequests: [],
@@ -101,11 +105,12 @@ export async function startMockMoonraker({ filamentStatus = {}, spoolman = false
     if (path === '/server/files/upload' && req.method === 'POST') {
       const { fields, files } = parseMultipart(body, req.headers['content-type']);
       mock.uploads.push({ root: fields.root, print: fields.print === 'true', filename: files.file?.filename, content: files.file?.content });
-      if (fields.print === 'true') {
+      if (fields.print === 'true' && mock.print.print_started) {
         mock.push({ print_stats: { state: 'printing', filename: files.file.filename } });
         mock.started.push(files.file.filename);
       }
-      return json(res, 201, { result: { item: { path: files.file?.filename, root: fields.root }, print_started: fields.print === 'true' } });
+      return json(res, 201, { item: { path: files.file?.filename, root: fields.root }, action: 'create_file',
+        ...(fields.print === 'true' ? mock.print : { print_started: false, print_queued: false }) });
     }
     if (path === '/webcam/') {
       res.writeHead(200, { 'content-type': 'multipart/x-mixed-replace; boundary=frame' });
@@ -131,6 +136,7 @@ export async function startMockMoonraker({ filamentStatus = {}, spoolman = false
           mock.spoolRequests.push(params);
           return reply({ response: spool, error: null });
         case 'printer.objects.list': return reply({ objects: objectNames });
+        case 'printer.objects.query':
         case 'printer.objects.subscribe': {
           const wanted = Object.keys(params.objects ?? {});
           return reply({ eventtime: 1, status: Object.fromEntries(wanted.filter((n) => status[n]).map((n) => [n, status[n]])) });
@@ -194,7 +200,9 @@ export async function startMockOctoPrint({ apiKey = 'KEY' } = {}) {
 
 export async function startMockPrusaLink({ user = 'maker', password = 'secret' } = {}) {
   const challenge = { realm: 'Printer API', nonce: 'nonce123', qop: 'auth' };
-  const mock = { uploads: [], digestRequests: 0, port: 0, close: () => { server.closeAllConnections(); return new Promise((r) => server.close(r)); } };
+  const mock = { uploads: [], digestRequests: 0, port: 0, close: () => { server.closeAllConnections(); return new Promise((r) => server.close(r)); },
+    /** The number of the running job, and the commands that reached the printer. */
+    jobId: 7, commands: [] };
   const server = http.createServer(async (req, res) => {
     const body = await readBody(req);
     const auth = req.headers.authorization;
@@ -213,10 +221,14 @@ export async function startMockPrusaLink({ user = 'maker', password = 'secret' }
     if (path === '/api/v1/status') {
       return json(res, 200, {
         printer: { state: 'PRINTING', temp_nozzle: 214.8, target_nozzle: 215, temp_bed: 59.9, target_bed: 60, axis_x: 1.5, axis_y: 2.5, axis_z: 3.5, flow: 100, speed: 120 },
-        job: { id: 7, progress: 42, time_remaining: 600, time_printing: 300 }
+        job: mock.jobId && { id: mock.jobId, progress: 42, time_remaining: 600, time_printing: 300 }
       });
     }
-    if (path === '/api/v1/job') return json(res, 200, { id: 7, state: 'PRINTING', file: { name: 'CUBE~1.GCO', display_name: 'cube.gcode' } });
+    if (path === '/api/v1/job') return json(res, 200, { id: mock.jobId, state: 'PRINTING', file: { name: 'CUBE~1.GCO', display_name: 'cube.gcode' } });
+    if (path.startsWith('/api/v1/job/')) {
+      mock.commands.push(`${req.method} ${path}`);
+      return res.writeHead(204).end();
+    }
     if (path === '/api/v1/storage') return json(res, 200, { storage_list: [{ path: '/usb/', name: 'usb', available: true, read_only: false }] });
     if (path.startsWith('/api/v1/files/') && req.method === 'PUT') {
       mock.uploads.push({ path, printAfter: req.headers['print-after-upload'], overwrite: req.headers.overwrite, contentType: req.headers['content-type'], content: body });
@@ -326,6 +338,41 @@ export async function startMockFlashforge({
 
     res.writeHead(404);
     res.end();
+  });
+  mock.port = await listen(server);
+  return mock;
+}
+
+/** The file transfer of a Bambu printer without its TLS: log in as `bblp`, store one file. `refusal` answers STOR instead. */
+export async function startMockBambuFtp(accessCode) {
+  const mock = { files: [], refusal: '', port: 0, close: () => new Promise((r) => server.close(r)) };
+  const server = net.createServer((control) => {
+    const reply = (line) => control.write(`${line}\r\n`);
+    const data = net.createServer({ allowHalfOpen: true });
+    let user;
+    let name;
+    data.on('connection', async (socket) => {
+      const chunks = [];
+      socket.on('error', () => {});
+      for await (const chunk of socket) chunks.push(chunk);
+      if (mock.refusal) return;
+      socket.end();
+      mock.files.push({ name, content: Buffer.concat(chunks) });
+      reply('226 Stored');
+    });
+    const commands = {
+      USER: (value) => { user = value; reply('331 Password'); },
+      PASS: (value) => reply(user === 'bblp' && value === accessCode ? '230 Welcome' : '530 Login incorrect'),
+      EPSV: async () => reply(`229 Passive (|||${await listen(data)}|)`),
+      STOR: (value) => { name = value; reply(mock.refusal || '150 Go ahead'); }
+    };
+    createInterface({ input: control }).on('line', (line) => {
+      const [, command, value] = /^(\S+) ?(.*)$/.exec(line);
+      (commands[command] ?? (() => reply('200 OK')))(value);
+    });
+    control.on('error', () => {});
+    control.on('close', () => data.close());
+    reply('220 Ready');
   });
   mock.port = await listen(server);
   return mock;

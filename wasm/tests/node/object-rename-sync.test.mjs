@@ -14,28 +14,25 @@ test('real rename action republishes engine objects to the scene store before hi
         path.endsWith('orcaEngine') ? 'export const getEngine = async () => globalThis.renameFixture.engine;' :
         path.endsWith('plateStore') ? 'export const usePlateStore = { getState: () => globalThis.renameFixture.plate, subscribe() {} };' :
         path.endsWith('/history') ? 'export const useHistoryStore = { getState: () => globalThis.renameFixture.history };' :
-        'export const useAppStore = { getState: () => ({}) };'
+        'export const useAppStore = { getState: () => ({ currentConfig: {} }) };'
       }));
     } }],
   });
   const { useObjectListStore } = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].text).toString('base64'));
   try {
-    for (const direct of [true, false]) {
-      let engineName = 'Before';
-      const instances = [{ id: 7 }, { id: 8 }];
-      const plate = { objects: [{ id: 1, name: engineName, instances }], async refreshObjects(preserveGeometry) {
-        assert.equal(preserveGeometry, true, 'rename preserves unchanged mesh buffers');
-        this.objects = [{ id: 1, name: engineName, instances }];
-      } };
-      const rename = async (id, name) => { assert.equal(id, 1); engineName = name; };
-      globalThis.renameFixture = { plate, engine: {
-        ...(direct ? { renameObject: rename } : { call: async (method, args) => { assert.equal(method, 'renameObject'); await rename(args.objectId, args.name); } }),
-        getObjectTree: async () => ({ objects: [{ id: 1, name: engineName }] }),
-      }, history: { async commitTransaction() { assert.equal(plate.objects[0].name, engineName); } } };
-      await useObjectListStore.getState().renameObject(1, 'After 日本語\nlong');
-      assert.equal(plate.objects[0].name, 'After 日本語\nlong');
-      assert.equal(plate.objects[0].instances, instances);
-      assert.equal(useObjectListStore.getState().objects[0].name, plate.objects[0].name);
-    }
+    let engineName = 'Before';
+    const instances = [{ id: 7 }, { id: 8 }];
+    const plate = { objects: [{ id: 1, name: engineName, instances }], async refreshObjects(preserveGeometry) {
+      assert.equal(preserveGeometry, true, 'rename preserves unchanged mesh buffers');
+      this.objects = [{ id: 1, name: engineName, instances }];
+    } };
+    globalThis.renameFixture = { plate, engine: {
+      call: async (method, args) => { assert.equal(method, 'renameObject'); assert.equal(args.objectId, 1); engineName = args.name; },
+      getObjectTree: async () => ({ objects: [{ id: 1, name: engineName }] }),
+    }, history: { async edit(_, change) { await change(); assert.equal(plate.objects[0].name, engineName); } } };
+    await useObjectListStore.getState().renameObject(1, 'After 日本語\nlong');
+    assert.equal(plate.objects[0].name, 'After 日本語\nlong');
+    assert.equal(plate.objects[0].instances, instances);
+    assert.equal(useObjectListStore.getState().objects[0].name, plate.objects[0].name);
   } finally { delete globalThis.renameFixture; }
 });

@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
-import { chromium } from '../../build/web-smoke/node_modules/playwright/index.mjs';
+import { chromium } from './lib/browser.mjs';
+import { repoRoot } from './lib/dist.mjs';
 
 // Exercise the actual production panel/CSS with inert printer/session boundaries.
 // APP_TEST_SOURCE also runs this same regression against retained shipped sources.
-const app = path.resolve(process.env.APP_TEST_SOURCE ?? 'wasm/app');
-const output = path.resolve(process.env.APP_TEST_OUTPUT ?? 'wasm/build/tests-device-refresh-resize/ui/fix/screenshots');
+const app = path.resolve(repoRoot, process.env.APP_TEST_SOURCE ?? 'wasm/app');
+const output = path.resolve(repoRoot, process.env.APP_TEST_OUTPUT ?? 'wasm/build/tests-app/device-refresh-resize');
 await mkdir(output, { recursive: true });
 const boundary = `
 import {create} from 'zustand';
@@ -24,7 +25,9 @@ export const usePrinterConnectionStore=create(()=>({printers:[printer],selectedP
   selectPrinter:()=>{},openDialog:()=>{},savePrinter:()=>{},setDeviceTabActive:()=>{}}));
 export const useTranslation=()=>{const {language}=useHarness();const dict=language==='es'?es:en;return {language,t:(key,values)=>
   (dict[key]||en[key]||key).replace(/\\{\\{(\\w+)\\}\\}/g,(m,k)=>values?.[k]??m)}};
+export const translate=key=>key;
 export const confirmDialog=()=>{throw Error('Printer action forbidden')};
+export const ModalBackdrop=({children})=>children;
 export const getCurrentPrinterApi=()=>{throw Error('Printer action forbidden')};
 export const reconnectPrinterSession=()=>{window.retryCount=(window.retryCount||0)+1};
 export const parseHost=()=>({scheme:'http',hostPort:'device.test',basePath:''});
@@ -210,7 +213,7 @@ try {
     assert.equal(await cards.count(), 4);
     const fit = await page.evaluate(() => {
       const panel=document.querySelector('#device-panel'), header=document.querySelector('.device-header'), status=document.querySelector('#device-status');
-      const time=document.querySelector('time'), body=document.querySelector('#device-body');
+      const time=document.querySelector('time, .device-saved-label'), body=document.querySelector('#device-body');
       return { overflow:document.documentElement.scrollWidth>innerWidth||panel.scrollWidth>panel.clientWidth||header.scrollWidth>header.clientWidth||status.scrollWidth>status.clientWidth,
         timeVisible:time.getBoundingClientRect().right<=innerWidth, stacked:document.querySelector('.device-ui-side').getBoundingClientRect().top>=status.getBoundingClientRect().bottom-1,
         bodyOverflow:body.scrollWidth>body.clientWidth };
@@ -219,7 +222,8 @@ try {
     assert.ok(fit.timeVisible);
     assert.equal(await splitter.count(), width > 800 ? 1 : 0);
     if (width <= 800) assert.ok(fit.stacked);
-    assert.match(await freshness.innerText(), language==='es' ? /Lecturas guardadas.*Última actualización:/s : /Saved readings.*Last refreshed/s);
+    if (width > 800) assert.match(await freshness.innerText(), language==='es' ? /Lecturas guardadas.*Última actualización:/s : /Saved readings.*Last refreshed/s);
+    else assert.equal(await page.locator('.device-saved-label').innerText(), language==='es' ? 'Lecturas guardadas' : 'Saved readings');
     await page.screenshot({ path: path.join(output, `${language}-${theme}-${width}-${scale}.png`), animations: 'disabled' });
     if (width === 390 && scale === 1.25) {
       await cards.nth(3).scrollIntoViewIfNeeded();

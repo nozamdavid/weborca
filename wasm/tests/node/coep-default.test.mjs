@@ -11,5 +11,8 @@ test('credentialless remains the stable production build default', () => {
   assert.match(viteConfig, /__ORCA_VITE_COEP__: JSON\.stringify\(coep\)/);
 
   const dockerfile = readFileSync(new URL('../../deploy/Dockerfile', import.meta.url), 'utf8');
-  assert.match(dockerfile, /ARG VITE_COEP=credentialless/);
+  const [defaults, build, web] = dockerfile.split(/^FROM /m);
+  assert.match(defaults, /^ARG VITE_COEP=credentialless$/m);
+  assert.match(build, /^ARG VITE_COEP\nENV VITE_COEP=\$\{VITE_COEP\}$/m);
+  assert.match(web, /^ARG VITE_COEP\nENV .*\bORCA_COEP=\$\{VITE_COEP\}$/m, 'The server sends the policy the app was built for');
 });

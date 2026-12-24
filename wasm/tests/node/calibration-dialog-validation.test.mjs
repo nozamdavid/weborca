@@ -22,7 +22,7 @@ test('calibration invalid fields receive focus, announce errors and clear on cor
       b.onResolve({ filter: /\/(calibrationUtils|appStore|i18n)$/ }, args => ({ path: args.path.split('/').at(-1), namespace: 'fixture' }));
       b.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ resolveDir, loader: 'js', contents:
         args.path === 'calibrationUtils' ? `window.calibrationCalls=[];export async function runOtherCalibration(...args){window.calibrationCalls.push(args)}` :
-        args.path === 'appStore' ? `export const useAppStore=selector=>selector({currentConfig:{gcode_flavor:'klipper'}})` :
+        args.path === 'appStore' ? `import{create}from'zustand';export const useAppStore=create(()=>({currentConfig:{gcode_flavor:'klipper'},selectedFilaments:['PLA'],activeFilamentSlot:0}));window.appStore=useAppStore` :
         `export const useTranslation=()=>({t:key=>key})` }));
     } }]
   });
@@ -84,6 +84,17 @@ test('calibration invalid fields receive focus, announce errors and clear on cor
       await page.waitForFunction(() => !document.querySelector('.calibration-dialog'));
       const options = await page.evaluate(() => window.calibrationCalls.at(-1)[1]);
       assert.deepEqual([options.start, options.end, options.step], values);
+    }
+    // With several filaments every dialog shows the one it is for, and lets the user choose.
+    await page.evaluate(() => window.appStore.setState({ selectedFilaments: ['PLA', 'PETG'], activeFilamentSlot: 1 }));
+    for (const open of [() => window.openCalibration('temp'), () => window.openShaping('cornering')]) {
+      await page.evaluate(open);
+      const filament = page.getByRole('combobox', { name: 'Filament' });
+      assert.equal(await filament.locator('option:checked').textContent(), '2: PETG');
+      await filament.selectOption('0');
+      assert.equal(await page.evaluate(() => window.appStore.getState().activeFilamentSlot), 0);
+      await filament.selectOption('1');
+      await page.keyboard.press('Escape');
     }
     await page.locator('#trigger').focus();
     await page.evaluate(() => window.openAutoFocus());

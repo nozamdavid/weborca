@@ -29,15 +29,9 @@ import { selectAddedPrinter } from './lib/printer.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5217;
+const PORT = Number(process.env.PORT || 5217);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const SCREENSHOT_DIR = path.resolve(repoRoot, 'wasm/build/tests-app');
@@ -421,7 +415,7 @@ async function main() {
     const chromResults = await runBrowserHistorySaveFailureSuite(chromium, 'chromium');
 
     console.log('\nRunning Firefox suite...');
-    const ffResults = await runBrowserHistorySaveFailureSuite(firefox, 'firefox');
+    const ffResults = process.env.SKIP_FIREFOX === '1' ? [] : await runBrowserHistorySaveFailureSuite(firefox, 'firefox');
 
     console.log('\n==================================================');
     console.log('SUMMARY OF RESULTS');

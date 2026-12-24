@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createEngineCore } from '../../web/engine-core.js';
 
 test('texture bake changes surface positions and invalid inputs preserve geometry', async () => {
-  const { default: moduleFactory } = await import(path.resolve(process.env.ORCA_ENGINE_MODULE));
+  const { default: moduleFactory } = await import(path.resolve(process.env.ORCA_ENGINE_MODULE ?? 'wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs'));
   const engine = await createEngineCore({ moduleFactory, threads: 2 });
   try {
     await engine.call('init', { resourcesDir: '/resources', dataDir: '/data' });

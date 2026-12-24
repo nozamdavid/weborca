@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdir } from 'node:fs/promises';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
-import { chromium } from 'playwright';
-await mkdir(new URL('../../build/tests-snapmaker-cloud/browser/fix',import.meta.url),{recursive:true});
+import { chromium } from './lib/browser.mjs';
+await mkdir(new URL('../../build/tests-app/snapmaker-cloud',import.meta.url),{recursive:true});
 const resolveDir=new URL('../../app',import.meta.url).pathname;
 const bundle=await build({stdin:{loader:'tsx',resolveDir,contents:`import React,{useState} from 'react';import {createRoot} from 'react-dom/client';import {flushSync} from 'react-dom';
 import {SnapmakerCloudLogin} from './src/printers/SnapmakerCloudLogin';import {usePrinterConnectionStore} from './src/printers/connectionStore';
@@ -63,11 +63,11 @@ try{
     }));
     for(const m of metrics){assert.equal(m.gap,8);assert.equal(m.width,m.row);assert.ok(m.height>=48,JSON.stringify(m));assert.equal(m.font,`${16*scale}px`);assert.equal(m.weight,'400');}
     const gaps=await page.evaluate(()=>{const n=document.querySelector('.snapmaker-cloud-login');return {boundary:n.getBoundingClientRect().top-n.previousElementSibling.getBoundingClientRect().bottom,related:getComputedStyle(n.querySelector('.printer-provider-fields')).gap};});
-    assert.equal(gaps.boundary,24);assert.equal(gaps.related,'16px');
+    assert.ok(Math.abs(gaps.boundary-24)<0.01,String(gaps.boundary));assert.equal(gaps.related,'16px');
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     await page.locator('label').filter({has:page.locator('#sc-email')}).locator('.wm-field-label').click();assert.ok(await page.locator('#sc-email').evaluate(n=>n===document.activeElement));
     console.log('layout',theme,width,scale,JSON.stringify(metrics));
-    if(width===390 && scale===1.25)await page.locator('.fixture').screenshot({path:new URL(`../../build/tests-snapmaker-cloud/browser/fix/component-mobile-${theme}.png`,import.meta.url).pathname,animations:'disabled'});
+    if(width===390 && scale===1.25)await page.locator('.fixture').screenshot({path:new URL(`../../build/tests-app/snapmaker-cloud/component-mobile-${theme}.png`,import.meta.url).pathname,animations:'disabled'});
   }
   await page.setViewportSize({width:1280,height:900});await page.evaluate(()=>{document.documentElement.style.fontSize='16px';document.documentElement.style.setProperty('--ui-font-scale','1');});await show();
   for(const theme of ['dark','light']) {
@@ -75,12 +75,13 @@ try{
     const desktop=await page.locator('#sc-email').evaluate(n=>({height:n.getBoundingClientRect().height,font:getComputedStyle(n).fontSize,label:getComputedStyle(n.previousElementSibling).fontSize}));
     console.log('desktop',theme,JSON.stringify(desktop));
     assert.ok(desktop.height<48);assert.equal(desktop.font,'13px');assert.equal(desktop.label,'12px');
-    await page.locator('.fixture').screenshot({path:new URL(`../../build/tests-snapmaker-cloud/browser/fix/component-desktop-${theme}.png`,import.meta.url).pathname,animations:'disabled'});
+    await page.locator('.fixture').screenshot({path:new URL(`../../build/tests-app/snapmaker-cloud/component-desktop-${theme}.png`,import.meta.url).pathname,animations:'disabled'});
   }
   assert.ok(await page.locator('#sc-login').isDisabled());
   await fillLogin();listFailure=true;await page.locator('#sc-login').click();await page.getByRole('alert').waitFor();
-  assert.equal(await page.evaluate(()=>window.__store.getState().snapmakerSessions.length),1);
-  assert.ok(!await page.evaluate(()=>localStorage.getItem('orca-printers').includes('synthetic-password')));
+  // The sign-in belongs to this form until a printer is saved with it.
+  const stored=()=>page.evaluate(()=>localStorage.getItem('orca-printers')??'');
+  assert.doesNotMatch(await stored(),/fixture-access|fixture-refresh|synthetic-password/);
   assert.equal(await page.locator('#sc-secret').inputValue(),'');
   listFailure=false;await page.getByRole('button',{name:'Retry',exact:true}).click();await page.locator('#sc-device').waitFor();await select('#sc-device','D');
   assert.equal(await page.evaluate(()=>window.__selected),'D');assert.deepEqual(await page.evaluate(()=>window.__store.getState().printers),[]);
@@ -89,11 +90,11 @@ try{
   await page.locator('#sc-secret').fill('synthetic-code');await page.locator('#sc-login').click();await page.locator('#sc-device').waitFor();
   assert.deepEqual(requests.findLast(r=>r.path.endsWith('/auth/token')).body,{email:'fixture@example.invalid',code:'synthetic-code'});
   await show();await page.setViewportSize({width:390,height:1100});await page.locator('#sc-mode').click();await page.getByRole('button',{name:'Close',exact:true}).click();assert.equal(await page.locator('#sc-mode').getAttribute('aria-expanded'),'false');
-  await fillLogin();await page.evaluate(()=>window.__store.setState({snapmakerSessions:[]}));delayLogin=true;await page.locator('#sc-login').click();await page.waitForFunction(()=>document.querySelector('#sc-login').disabled);
+  await fillLogin();delayLogin=true;await page.locator('#sc-login').click();await page.waitForFunction(()=>document.querySelector('#sc-login').disabled);
   while(!delayed)await new Promise(r=>setTimeout(r,10));await page.evaluate(()=>window.__close());delayed();await page.waitForTimeout(50);
-  assert.deepEqual(await page.evaluate(()=>window.__store.getState().snapmakerSessions),[]);assert.deepEqual(errors,[]);
+  assert.doesNotMatch(await stored(),/fixture-access/);assert.deepEqual(errors,[]);
   assert.ok(requests.every(r=>!r.headers.cookie));
   await show();
-  await page.locator('.fixture').screenshot({path:new URL('../../build/tests-snapmaker-cloud/browser/fix/component-mobile.png',import.meta.url).pathname,animations:'disabled'});
+  await page.locator('.fixture').screenshot({path:new URL('../../build/tests-app/snapmaker-cloud/component-mobile.png',import.meta.url).pathname,animations:'disabled'});
   console.log('Snapmaker component checks passed: password/code, consent, retry, select, close/unmount and layout.');
 }finally{await browser.close();await new Promise(r=>server.close(r));}

@@ -12,7 +12,6 @@
  * 6. Clean server shutdown on port 5071.
  */
 
-import { spawn, execSync } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -25,15 +24,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5071;
+const PORT = Number(process.env.PORT || 5071);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const ISOLATED_BUILD_DIR = process.env.APP_TEST_DIST || path.resolve(repoRoot, 'wasm/build/ui-presets-dist');
 
@@ -95,6 +88,7 @@ async function runBrowserPresetsSuite(browserType, browserName) {
     // Test rejection of empty name and system preset name collision
     console.log(`[${browserName}] Step 2a: Testing Save dialog validation (empty name & system collision)...`);
     const confirmBtn = await page.$('[data-testid="save-preset-confirm-btn"]');
+    await page.fill('[data-testid="preset-name-input"]', '');
     assert(await confirmBtn.isDisabled(), 'Save confirm button must be disabled for empty name');
 
     // Enter system preset name
@@ -156,11 +150,11 @@ async function runBrowserPresetsSuite(browserType, browserName) {
       const state = window.__appStore.getState();
       const copy = state.userPresets.find((p) => p.name === 'Fast 0.28 Copy');
       const base = state.userPresets.find((p) => p.name === 'Fast 0.28 Base');
-      return { copy, base, active: state.activeUserPreset };
+      return { copy, base, active: state.selectedUserPresets.process && state.selectedProcess };
     });
     assert.equal(storeStateAfterDup.copy.inherits, storeStateAfterDup.base.inherits, 'Inherited base must match');
     assert.deepEqual(storeStateAfterDup.copy.values, storeStateAfterDup.base.values, 'Values must match source preset');
-    assert.equal(storeStateAfterDup.active.process, 'Fast 0.28 Copy', 'Active process preset must be the copy');
+    assert.equal(storeStateAfterDup.active, 'Fast 0.28 Copy', 'Active process preset must be the copy');
     results.push({ name: 'Duplicate preset with validation & inheritance preservation', pass: true });
 
     // -------------------------------------------------------------------------
@@ -186,12 +180,12 @@ async function runBrowserPresetsSuite(browserType, browserName) {
     const storeStateAfterRename = await page.evaluate(() => {
       const state = window.__appStore.getState();
       return {
-        active: state.activeUserPreset,
+        active: state.selectedUserPresets.process,
         selected: state.selectedProcess,
         renamedPreset: state.userPresets.find((p) => p.name === 'Fast 0.28 Renamed')
       };
     });
-    assert.equal(storeStateAfterRename.active.process, 'Fast 0.28 Renamed', 'Active selection preserved after rename');
+    assert.equal(storeStateAfterRename.active?.id, storeStateAfterRename.renamedPreset.id, 'Active selection preserved after rename');
     assert.equal(storeStateAfterRename.selected, 'Fast 0.28 Renamed', 'Selected process updated to new name');
     assert.ok(storeStateAfterRename.renamedPreset, 'Renamed preset exists in store');
     assert.equal(storeStateAfterRename.renamedPreset.values.layer_height, '0.28', 'Preserved values');
@@ -285,7 +279,7 @@ async function runBrowserPresetsSuite(browserType, browserName) {
     const multiPresetCheck = await page.evaluate(() => {
       const state = window.__appStore.getState();
       return {
-        active: state.activeUserPreset,
+        active: state.selectedUserPresets, printer: state.selectedPrinter, filament: state.selectedFilaments[0],
         currentConfig: {
           nozzle_diameter: state.currentConfig['nozzle_diameter'],
           filament_density: state.currentConfig['filament_density']
@@ -293,8 +287,9 @@ async function runBrowserPresetsSuite(browserType, browserName) {
         engineError: state.engineError
       };
     });
-    assert.equal(multiPresetCheck.active.printer, 'Custom 0.6 Voron');
-    assert.equal(multiPresetCheck.active.filament, 'Custom PLA 1.25');
+    assert.ok(multiPresetCheck.active.printer && multiPresetCheck.active.filaments[0], 'Both user presets are active');
+    assert.equal(multiPresetCheck.printer, 'Custom 0.6 Voron');
+    assert.equal(multiPresetCheck.filament, 'Custom PLA 1.25');
     assert.equal(multiPresetCheck.currentConfig.nozzle_diameter, '0.6');
     assert.equal(multiPresetCheck.currentConfig.filament_density, '1.25');
     assert.equal(multiPresetCheck.engineError, null, 'No engine error during multi-preset selection');
@@ -321,10 +316,6 @@ async function runBrowserPresetsSuite(browserType, browserName) {
     console.log(`[${browserName}] Step 7: Testing storage failure semantics & OPFS staleness prevention...`);
     const storageTestResult = await page.evaluate(async () => {
       const store = window.__appStore;
-
-      // Save original storage state for clean restoration
-      const originalLs = localStorage.getItem('orca_user_presets');
-      const originalLsTs = localStorage.getItem('orca_user_presets_ts');
 
       const origSetItem = Storage.prototype.setItem;
       const origGetDir =
@@ -380,81 +371,9 @@ async function runBrowserPresetsSuite(browserType, browserName) {
         }
       }
 
-      // Test C: Stale OPFS resurrection prevention & timestamp conflict guard
-      // Simulate: OPFS has timestamp 1000 with ['StalePreset'], localStorage has timestamp 2000 with ['FreshPreset']
-      const stalePresets = [
-        { name: 'StalePreset', kind: 'process', inherits: '0.20mm Standard @Voron', values: {} }
-      ];
-      const freshPresets = [
-        { name: 'FreshPreset', kind: 'process', inherits: '0.20mm Standard @Voron', values: {} }
-      ];
-
-      // Write stale presets to OPFS with old timestamp
-      let opfsAvailable = false;
-      try {
-        if (navigator.storage?.getDirectory) {
-          const root = await navigator.storage.getDirectory();
-          const handle = await root.getFileHandle('user_presets.json', { create: true });
-          const writable = await handle.createWritable();
-          await writable.write(JSON.stringify({ version: 1, updatedAt: 1000, presets: stalePresets }, null, 2));
-          await writable.close();
-          opfsAvailable = true;
-        }
-      } catch (_) {}
-
-      // Write fresh presets to localStorage with newer timestamp
-      localStorage.setItem('orca_user_presets', JSON.stringify({ version: 1, updatedAt: 2000, presets: freshPresets }, null, 2));
-      localStorage.setItem('orca_user_presets_ts', '2000');
-
-      // Now call store.initApp() to verify stale OPFS is NOT resurrected
-      await store.getState().initApp();
-      const currentPresets = store.getState().userPresets;
-
-      const preventedStaleResurrection =
-        currentPresets.some((p) => p.name === 'FreshPreset') &&
-        !currentPresets.some((p) => p.name === 'StalePreset');
-
-      // Test D: Timestamp conflict guard - OPFS newer (timestamp 3000) is NOT overwritten by older write (2000)
-      let opfsNewerPreserved = true;
-      try {
-        if (navigator.storage?.getDirectory) {
-          const newestPresets = [
-            { name: 'NewestOPFSPreset', kind: 'process', inherits: '0.20mm Standard @Voron', values: {} }
-          ];
-          const root = await navigator.storage.getDirectory();
-          const handle = await root.getFileHandle('user_presets.json', { create: true });
-          const writable = await handle.createWritable();
-          await writable.write(JSON.stringify({ version: 1, updatedAt: 3000, presets: newestPresets }, null, 2));
-          await writable.close();
-
-          // Older localStorage timestamp (2500)
-          localStorage.setItem('orca_user_presets', JSON.stringify({ version: 1, updatedAt: 2500, presets: freshPresets }, null, 2));
-          localStorage.setItem('orca_user_presets_ts', '2500');
-
-          await store.getState().initApp();
-          const loaded = store.getState().userPresets;
-          opfsNewerPreserved =
-            loaded.some((p) => p.name === 'NewestOPFSPreset') &&
-            !loaded.some((p) => p.name === 'FreshPreset');
-
-          await store.getState().deleteUserPresetAction('process', 'NewestOPFSPreset');
-        }
-      } catch (_) {}
-
-      // Cleanup
-      try {
-        await store.getState().deleteUserPresetAction('process', 'FreshPreset');
-      } catch (_) {}
-      if (originalLs) localStorage.setItem('orca_user_presets', originalLs);
-      else localStorage.removeItem('orca_user_presets');
-      if (originalLsTs) localStorage.setItem('orca_user_presets_ts', originalLsTs);
-      else localStorage.removeItem('orca_user_presets_ts');
-
       return {
         dualFailureReportedToUi,
-        opfsFailureFallbackWorked,
-        preventedStaleResurrection: opfsAvailable ? preventedStaleResurrection : true,
-        opfsNewerPreserved
+        opfsFailureFallbackWorked
       };
     });
 
@@ -466,14 +385,23 @@ async function runBrowserPresetsSuite(browserType, browserName) {
       storageTestResult.opfsFailureFallbackWorked,
       'When OPFS fails, localStorage fallback must save preset successfully without error'
     );
-    assert(
-      storageTestResult.preventedStaleResurrection,
-      'Stale OPFS data must not be resurrected over fresher localStorage data'
-    );
-    assert(
-      storageTestResult.opfsNewerPreserved,
-      'Newer OPFS data must be preserved and not overwritten by older localStorage'
-    );
+
+    // The page reads the saved presets once, at its start. The newer of the two copies wins.
+    const startWith = async (opfsTime, localTime) => {
+      await page.evaluate(async ([opfsTime, localTime]) => {
+        const saved = (updatedAt, name) => JSON.stringify({ version: 1, updatedAt, presets: [{ name, kind: 'process', inherits: '0.20mm Standard @Voron', values: {} }] });
+        const file = await (await navigator.storage.getDirectory()).getFileHandle('user_presets.json', { create: true });
+        const stream = await file.createWritable();
+        await stream.write(saved(opfsTime, 'OPFS preset'));
+        await stream.close();
+        localStorage.setItem('orca_user_presets', saved(localTime, 'Local preset'));
+      }, [opfsTime, localTime]);
+      await page.reload();
+      await page.waitForFunction(() => window.__appStore?.getState().isEngineReady, null, { timeout: 90000 });
+      return page.evaluate(() => window.__appStore.getState().userPresets.map((p) => p.name));
+    };
+    assert.deepEqual(await startWith(1000, 2000), ['Local preset'], 'an older OPFS copy does not come back');
+    assert.deepEqual(await startWith(3000, 2500), ['OPFS preset'], 'a newer OPFS copy wins over localStorage');
     results.push({ name: 'Dual/single storage failures, fallback retaining, & stale OPFS recovery', pass: true });
 
     console.log(`\nAll ${results.length} checks PASSED on ${browserName}!`);
@@ -494,7 +422,7 @@ async function main() {
     const chromeRes = await runBrowserPresetsSuite(chromium, 'chromium');
 
     console.log('\n--- Running on Firefox ---');
-    const firefoxRes = await runBrowserPresetsSuite(firefox, 'firefox');
+    const firefoxRes = process.env.SKIP_FIREFOX === '1' ? { results: [] } : await runBrowserPresetsSuite(firefox, 'firefox');
 
     console.log('\n====================================');
     console.log('Summary of Test Results:');

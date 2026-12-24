@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
-import { chromium } from '../node_modules/playwright/index.mjs';
+import { chromium } from './lib/browser.mjs';
 
 // Compile only the live scene and its dependencies; no application build or engine.
 const bundle = await build({
@@ -57,6 +57,14 @@ try {
     await page.waitForTimeout(40);
   };
   const snapshot = () => page.evaluate(() => window.snapshot());
+  // The camera glides on after a gesture; how long depends on the frame rate.
+  const settled = () => page.evaluate(async () => {
+    const s = window.scene, view = () => [...s.camera.position.toArray(), ...s.orbitControls.target.toArray()];
+    for (let still = 0, last = view(); still < 10;) {
+      await new Promise(requestAnimationFrame);
+      const now = view(); still = now.every((n, i) => Math.abs(n - last[i]) < 1e-5) ? still + 1 : 0; last = now;
+    }
+  });
   await page.evaluate(() => window.scene.setSelection(null,null));
   const selectionPoint = {...await page.evaluate(() => window.modelPoint()),id:1};
   await touch('touchStart',[selectionPoint]);
@@ -67,7 +75,8 @@ try {
   const different = (a,b,label) => assert.ok(a.some((n,i) => Math.abs(n-b[i])>0.001), label);
   const sameCamera = (a,b) => {
     near(a.camera,b.camera,'model gesture preserves camera rotation',0.001);
-    near(a.target,b.target,'model gesture preserves camera target',0.001);
+    // The damping of an earlier camera move goes on with the next drawing, by some micrometres.
+    near(a.target,b.target,'model gesture preserves camera target',0.02);
     near([a.distance,a.zoom],[b.distance,b.zoom],'model gesture preserves camera zoom',0.001);
   };
   const ready = async mode => {
@@ -108,7 +117,7 @@ try {
       assert.ok(Math.abs(zoomed.distance-cameraBefore.distance)>0.01 || Math.abs(zoomed.zoom-cameraBefore.zoom)>0.001,'second finger takes over pinch');
       await touch('touchEnd',[other]);
       await touch('touchEnd',[]);
-      await page.waitForTimeout(800);
+      await settled();
     }
     if (interruption === 'capture') {
       await page.evaluate(() => {
@@ -128,7 +137,7 @@ try {
     assert.equal(after.commits,before.commits,`${interruption} adds no undo entry`);
     assert.ok(!after.drag && after.orbit && after.transform,`${interruption} clears ownership`);
     // Let OrbitControls' existing damping settle before measuring the next model gesture.
-    await page.waitForTimeout(800);
+    await settled();
     await checkModelDrag(mode);
     console.log(`PASS ${mode} ${interruption} rollback and next drag`);
   }
@@ -142,7 +151,7 @@ try {
   await touch('touchStart',[empty]);
   await touch('touchMove',[{...empty,x:empty.x+25,y:empty.y+10}]);
   await touch('touchEnd',[]);
-  await page.waitForTimeout(800);
+  await settled();
   let after = await snapshot();
   different(after.camera,before.camera,'empty canvas still orbits');
   near(after.position,before.position,'empty canvas preserves model');
@@ -151,21 +160,21 @@ try {
   before=await snapshot();
   await touch('touchStart',[a,b]);
   await touch('touchMove',[{...a,x:80},{...b,x:220}]);
-  await page.waitForTimeout(800);
+  await settled();
   after=await snapshot();
   assert.ok(Math.abs(after.distance-before.distance)>0.01 || Math.abs(after.zoom-before.zoom)>0.001,'two-finger pinch zooms');
   before=after;
   await touch('touchMove',[{...a,x:90,y:515},{...b,x:230,y:515}]);
-  await page.waitForTimeout(800);
+  await settled();
   different((await snapshot()).target,before.target,'two-finger translation pans');
   await touch('touchEnd',[]);
-  await page.waitForTimeout(800);
+  await settled();
   before=await snapshot();
   await page.mouse.move(empty.x,empty.y);
   await page.mouse.down();
   await page.mouse.move(empty.x+25,empty.y+10,{steps:4});
   await page.mouse.up();
-  await page.waitForTimeout(800);
+  await settled();
   different((await snapshot()).camera,before.camera,'desktop mouse still orbits');
   assert.ok(await page.evaluate(() => window.trustedTouches.length>0 && window.trustedTouches.every(Boolean)),'actual trusted CDP touch events');
   console.log('PASS empty-bed orbit, two-finger pinch/pan, desktop mouse, trusted input');
@@ -175,7 +184,7 @@ try {
     s.orbitControls.target.set(100,100,0); s.camera.position.set(100,-200,240);
     s.orbitControls.update(); s.setGizmoMode(null);
   });
-  await page.waitForTimeout(800);
+  await settled();
   const mousePoint=await page.evaluate(() => window.modelPoint());
   before=await snapshot();
   await page.mouse.move(mousePoint.x,mousePoint.y);
@@ -192,7 +201,7 @@ try {
     s.setGizmoMode('scale');s.setCameraType('orthographic');
     s.orbitControls.enableDamping=false;s.setCameraView(3);
   });
-  await page.waitForTimeout(800);
+  await settled();
   const frontPoint={...await page.evaluate(()=>window.modelPoint()),id:1};
   before=await snapshot();
   await touch('touchStart',[frontPoint]);
@@ -209,7 +218,7 @@ try {
     s.orbitControls.target.set(100,100,0);s.camera.position.set(100,-200,240);
     s.orbitControls.update();s.setGizmoMode('translate');
   });
-  await page.waitForTimeout(800);
+  await settled();
   const hybridPoint={...await page.evaluate(()=>window.modelPoint()),id:1};
   before=await snapshot();
   await touch('touchStart',[hybridPoint]);

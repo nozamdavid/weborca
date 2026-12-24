@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Browser test of the sidebar printer dropdown: added profiles across brands, the Add printer modal, device binding and persistence. */
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const PORT = parseInt(process.env.PORT || '5132', 10);

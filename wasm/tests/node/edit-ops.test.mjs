@@ -14,7 +14,7 @@ const modulePath = process.env.ORCA_ENGINE_MODULE
       repoRoot,
       'wasm',
       'build',
-      'orca-step-runtime',
+      'orca-wasm64',
       'wasm',
       'engine',
       'orca_engine.mjs'

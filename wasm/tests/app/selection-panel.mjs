@@ -2,23 +2,25 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium } from 'playwright';
-const { hostedFixture } = await import(path.resolve('wasm/build/tests-selection-panel-collapse/qa/hosted-fixture.mjs'));
+import { chromium } from './lib/browser.mjs';
+import { repoRoot, startServer, stopServer } from './lib/dist.mjs';
 
-const output = path.resolve(process.env.SELECTION_QA_DIR || 'wasm/build/tests-selection-panel-collapse/qa');
-const root = process.env.QA_ROOT || fs.readFileSync(path.join(output, 'candidate-path.txt'), 'utf8').trim();
+const output = path.resolve(repoRoot, 'wasm/build/tests-app/selection-panel');
+fs.mkdirSync(output, { recursive: true });
 const red = process.argv.includes('--red');
-const fixture = await hostedFixture(root);
+const port = Number(process.env.PORT || 5331);
+const origin = `http://127.0.0.1:${port}`;
+await startServer(port, 'selection-panel');
 let browser;
 try {
-  browser = await chromium.launch({ headless: false, args: ['--renderer-process-limit=2'] });
+  browser = await chromium.launch({ headless: true, args: ['--renderer-process-limit=2'] });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
   const errors = [], expected = [];
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => {
     if (m.type() !== 'error') return;
     const item = { url: m.location().url, text: m.text() };
-    if (item.url === fixture.origin + '/vite.svg' && item.text.includes('404')) expected.push(item);
+    if (item.url === origin + '/vite.svg' && item.text.includes('404')) expected.push(item);
     else errors.push(item);
   });
   await page.addInitScript(() => {
@@ -27,11 +29,11 @@ try {
   });
   await page.route('**/*', r => {
     const u = new URL(r.request().url());
-    if (u.origin !== fixture.origin) return r.abort();
+    if (u.origin !== origin) return r.abort();
     if (/^\/(_orca-cloud|orca-cloud)\/status$/.test(u.pathname)) return r.fulfill({ json: { enabled: false, signedIn: false } });
     return r.continue();
   });
-  await page.goto(fixture.origin + '/prepare');
+  await page.goto(origin + '/prepare');
   await page.waitForFunction(() => window.__appStore?.getState().isEngineReady, null, { timeout: 90000 });
   await page.mouse.click(950, 300, { button: 'right' });
   await page.hover('#plate-menu-primitive');
@@ -103,6 +105,7 @@ try {
   console.log('PASS pointer, Enter/Space, focus, expanded/collapsed desktop matrix');
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.evaluate(() => __prefsStore.getState().setDisplayPref('fontScale', 100));
+  await idle();
   // Create another native cube through the established primitive action.
   await page.mouse.click(950, 300, { button: 'right' });
   await page.hover('#plate-menu-primitive'); await page.click('#plate-menu-cube');
@@ -164,4 +167,4 @@ try {
   assert.deepEqual(errors, []);
   console.log('EXPECTED_INHERITED_FAVICON_404', JSON.stringify(expected));
   console.log('PASS selection-panel built UI; physical Mac/Safari/Firefox unverified');
-} finally { await browser?.close(); await fixture.close(); }
+} finally { await browser?.close(); await stopServer(); }

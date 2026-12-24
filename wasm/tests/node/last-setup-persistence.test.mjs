@@ -10,10 +10,11 @@ const { outputFiles } = await build({
     builder.onResolve({ filter: /^\.\./ }, args => ({ path: args.path, namespace: 'stub' }));
     builder.onResolve({ filter: /^\.\// }, args => args.importer ? ({ path: args.path, namespace: 'stub' }) : undefined);
     builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: `
-      export const getEngine = {}, getConfig = {}, setOptions = {}, usePrefsStore = {},
-        usePlateStore = {}, useAppStore = {}, useHistoryStore = {}, capturePlateState = {},
-        restorePlatesOnEmptyCanvas = {}, usePlatesStore = {}, isDefaultPlateName = {},
-        useAutosaveStatus = {}, usePreviewStore = {};
+      export const getEngine = {}, usePrefsStore = {}, usePlateStore = {}, useAppStore = {}, useHistoryStore = {},
+        isInStep = {}, capturePlateState = {}, restorePlatesOnEmptyCanvas = {}, usePlatesStore = {}, isDefaultPlateName = {},
+        useAutosaveStatus = {}, useEngineStatus = {}, useChanges = {}, currentProject = {}, modifiedSettings = {}, listItems = {};
+      export const followPresets = {}, presetChoice = {}, select = {}, selectedPresets = {}, selectPresetsUnder = {}, findPresets = {},
+        loadPrinter = {}, projectPrinter = {}, dropOtherDevice = {}, persistLastSetup = {}, inTurn = {};
     ` }));
   } }]
 });
@@ -30,6 +31,11 @@ const makeRecord = () => ({ objects: 0, plateState: plates, setup: {
 
 test('restored color override matching the startup baseline is redundant', () => {
   assert.equal(isRedundantAutosaveRecord(makeRecord(), baseline), true);
+});
+
+test('the plate numbers of an earlier start do not make a backup worth offering', () => {
+  const record = { ...makeRecord(), plateState: { ...plates, plates: [{ id: 7, ...plates.plates[0] }] } };
+  assert.equal(isRedundantAutosaveRecord(record, baseline), true);
 });
 
 test('effective options take precedence over stale overrides', () => {

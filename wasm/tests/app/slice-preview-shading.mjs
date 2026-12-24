@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium } from '../node_modules/playwright/index.mjs';
+import { chromium } from './lib/browser.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
-import { startServer, stopServer } from './lib/dist.mjs';
+import { repoRoot, startServer, stopServer } from './lib/dist.mjs';
 
-const base = process.env.APP_TEST_BASE_URL || 'http://127.0.0.1:5342';
-const out = path.resolve(process.env.APP_TEST_OUTPUT || 'docs/superpowers/preview-shading-fixes-20261014');
+const port = Number(process.env.PORT || 5342);
+const base = process.env.APP_TEST_BASE_URL || `http://127.0.0.1:${port}`;
+const out = path.resolve(repoRoot, process.env.APP_TEST_OUTPUT || 'wasm/build/tests-app/slice-preview-shading');
 fs.mkdirSync(out, { recursive: true });
 let failures = 0;
 async function check(name, fn) {
   try { await fn(); console.log(`PASS ${name}`); }
   catch (error) { failures++; console.error(`FAIL ${name}: ${error.message}`); }
 }
-if (!process.env.APP_TEST_BASE_URL) await startServer(5342, 'preview-shading-fix', { frozenDist: true });
+if (!process.env.APP_TEST_BASE_URL) await startServer(port, 'slice-preview-shading');
 const browser = await chromium.launch({ args: ['--enable-unsafe-swiftshader'] });
 try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
@@ -39,7 +40,7 @@ try {
   await page.goto(base + '/prepare');
   await ready();
   await selectAddedPrinter(page, 'Voron');
-  await page.setInputFiles('#model-file', path.resolve('tests/data/20mm_cube.obj'));
+  await page.setInputFiles('#model-file', path.resolve(repoRoot, 'tests/data/20mm_cube.obj'));
   await page.waitForFunction(() => window.__plateScene?.volumeMeshes.size === 1 && !window.__appStore.getState().isModelLoading);
   const ids = await page.evaluate(async () => {
     const obj = (await window.__orcaEngine.listObjects())[0];
@@ -138,7 +139,7 @@ try {
     await page.waitForFunction(() => document.getElementById('canvas')?.dataset.previewReady === 'true', null, { timeout: 60000 });
     assert.equal(await page.locator('#canvas').isVisible(), true);
   };
-  await check('desktop fresh sidebar Slice from Prepare opens native Preview', async () => { await slice('#slice-btn'); });
+  await check('desktop fresh Slice from Prepare opens native Preview', async () => { await slice('#slice-plate-btn'); });
   for (const width of [1280,390]) {
     // Keep IndexedDB recovery bytes, but release the prior WASM page under the 2 GiB cap.
     await page.close();
@@ -164,11 +165,7 @@ try {
       assert.equal(await page.evaluate(async () => (await window.__orcaEngine.getObjectTree()).objects[0].volumes.length),2);
       assert.equal(await page.evaluate(async () => { const o=(await window.__orcaEngine.getObjectTree()).objects[0]; return (await window.__orcaEngine.call('getVolume',{objectId:o.id,volumeId:o.volumes[0].id})).offset[0]; }),1);
     });
-    if (width === 390) {
-      await page.click('#mobile-choose-settings');
-      for(let i=0;i<3;i++) await page.click('#mobile-next');
-    }
-    await check(`${width} post-recovery UI Slice opens native Preview`, async () => { await slice(width===390 ? '#mobile-slice' : '#slice-plate-btn'); });
+    await check(`${width} post-recovery UI Slice opens native Preview`, async () => { await slice(width===390 ? '.wm-prepare-action-row > button:last-child' : '#slice-plate-btn'); });
     if (new URL(page.url()).pathname === '/prepare') {
       // Continue evidence collection after a red auto-switch assertion using the real manual control.
       await page.getByRole(width===390 ? 'button':'tab',{name:'Preview',exact:true}).click();
@@ -178,12 +175,17 @@ try {
   await page.setViewportSize({ width:1280,height:800 });
   await page.getByRole('tab',{name:'Prepare',exact:true}).click();
   await check('cancelled actual slice stays Prepare without a result', async () => {
-    await page.click('#slice-plate-btn');
-    await page.click('#preview-cancel-btn');
+    // A cube is sliced within a second, so press Cancel as soon as it is there.
+    await page.evaluate(async () => {
+      await window.__appStore.getState().applyOptionChange('layer_height', '0.08', 'print');
+      document.getElementById('slice-plate-btn').click();
+      const cancel = () => { const button = document.getElementById('preview-cancel-btn'); if (button) button.click(); else requestAnimationFrame(cancel); };
+      cancel();
+    });
     await page.waitForFunction(() => !window.__appStore.getState().isSlicing, null, {timeout:90000});
     assert.equal(new URL(page.url()).pathname,'/prepare');
     assert.equal(await page.evaluate(() => window.__appStore.getState().sliceResult),null);
   });
   await check('no browser page errors', async () => assert.deepEqual(errors,[]));
-} finally { await browser.close(); if (!process.env.APP_TEST_BASE_URL) await stopServer(5342); }
+} finally { await browser.close(); if (!process.env.APP_TEST_BASE_URL) await stopServer(port); }
 if(failures) process.exitCode=1;

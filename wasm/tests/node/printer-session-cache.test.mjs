@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
+import { englishOnly, tempFolder } from './lib/bundles.mjs';
 
 test('session pauses, restores a safe snapshot and reconnects once on browser return', async t => {
   let now = 1000;
@@ -20,10 +24,10 @@ test('session pauses, restores a safe snapshot and reconnects once on browser re
     const c = { state, error, options, stopped: false }; connections.push(c);
     return () => { c.stopped = true; };
   }, dispose() { disposals++; } }) };
-  const bundled = await build({ stdin: { contents: "export * from './src/printers/session'; export {usePrinterConnectionStore} from './src/printers/connectionStore';", resolveDir: new URL('../../app', import.meta.url).pathname }, bundle:true, platform:'node', format:'esm', write:false,
+  const bundled = await build({ stdin: { contents: "export * from './src/printers/session'; export {usePrinterConnectionStore, rejectSignIn} from './src/printers/connectionStore';", resolveDir: new URL('../../app', import.meta.url).pathname }, bundle:true, platform:'node', format:'esm', write:false,
     plugins:[{ name:'api-fixture', setup(b) { b.onResolve({filter:/^\.\/api$/}, () => ({path:'api',namespace:'fixture'})); b.onLoad({filter:/.*/,namespace:'fixture'}, () => ({contents:'export const createPrinterApi=()=>globalThis.__sessionFixture.create();'})); } }] });
   const moduleUrl = `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`;
-  const {startPrinterSession, reconnectPrinterSession, usePrinterConnectionStore: store} = await import(moduleUrl);
+  const {startPrinterSession, reconnectPrinterSession, usePrinterConnectionStore: store, rejectSignIn} = await import(moduleUrl);
   const p = {id:'p',name:'P',host_type:'snapmaker-cloud',print_host:'id.snapmaker.com',cloud_account:'a',cloud_device_id:'D',printhost_apikey:'secret',use_gateway:true};
   store.setState({printers:[p],selectedPrinterId:p.id,deviceTabActive:true});
   startPrinterSession(); startPrinterSession();
@@ -104,7 +108,7 @@ test('session pauses, restores a safe snapshot and reconnects once on browser re
   store.getState().selectPrinter(p.id);
   assert.equal(store.getState().cachedState.heaters[0].current,45,'selection restores durable display');
   latest().state(reading);
-  store.getState().rejectSnapmakerSession({...p,cloud_device_id:'other'});
+  rejectSignIn({...p,cloud_device_id:'other'});
   assert.equal(store.getState().cachedState,null,'sign-out clears cached display');
   assert.ok(![...storage.entries()].find(([k]) => k !== 'orca-printers')[1].includes('job.gcode'));
   assert.equal(timers.size,0,'signed-out failures do not busy retry');
@@ -144,7 +148,7 @@ test('refresh age, activity and generation gate deferred returns without restart
     const c = {printer, state, error, options, stopped:false}; connections.push(c);
     return () => { c.stopped = true; };
   }})});
-  const {startPrinterSession, reconnectPrinterSession, usePrinterConnectionStore:store} = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
+  const {startPrinterSession, reconnectPrinterSession, readForFilamentSync, usePrinterConnectionStore:store} = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
   const p = {id:'age',name:'Age',host_type:'octoprint',print_host:'fixture.invalid'};
   store.setState({printers:[p,{...p,id:'other'}],selectedPrinterId:p.id,deviceTabActive:true});
   startPrinterSession();
@@ -202,9 +206,26 @@ test('refresh age, activity and generation gate deferred returns without restart
   assert.equal(connections.length,5,'expiry while hidden cannot read');
   document.hidden = false; events.dispatchEvent(new Event('visibilitychange'));
   assert.equal(connections.length,6);
+
+  // The filament sync dialog on Prepare reads the printer at once, for as long as it is open.
+  connections[5].state(reading);
+  store.getState().setDeviceTabActive(false);
+  assert.equal(connections[5].stopped,true);
+  readForFilamentSync(true);
+  assert.equal(connections.length,7,'a recent reading does not delay the fresh one');
+  assert.equal(store.getState().liveState,null,'the old reading is not taken for the fresh one');
+  connections[6].error(new Error('no answer'));
+  reconnectPrinterSession();
+  assert.equal(connections.length,8,'Retry works away from the Device page');
+  connections[7].state(reading);
+  assert.equal(store.getState().liveState,reading);
+  readForFilamentSync(false);
+  assert.equal(connections[7].stopped,true);
+  assert.equal(store.getState().liveState,null);
+  assert.equal(timers.size,0,'a closed dialog leaves nothing waiting');
 });
 
-test('Bambu cloud recovery preserves cached telemetry until a print status report arrives', async t => {
+test('Bambu cloud recovery preserves cached telemetry until a print status report arrives; a server without monitoring is not tried again', async t => {
   const app = new URL('../../app/', import.meta.url).pathname;
   const bundled = await build({
     stdin: { contents: "export * from './src/printers/session'; export {usePrinterConnectionStore} from './src/printers/connectionStore';", resolveDir: app },
@@ -220,7 +241,7 @@ test('Bambu cloud recovery preserves cached telemetry until a print status repor
   const storage = new Map(), timers = new Map(), sockets = [];
   let timerId = 0, now = 1000;
   t.mock.property(globalThis, 'localStorage', { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) });
-  t.mock.property(globalThis, 'window', { location: { origin: 'https://fixture.invalid' }, addEventListener() {} });
+  t.mock.property(globalThis, 'window', { localStorage: globalThis.localStorage, location: { origin: 'https://fixture.invalid' }, addEventListener() {} });
   t.mock.property(globalThis, 'document', { hidden: false, hasFocus: () => true, addEventListener() {} });
   t.mock.method(globalThis, 'setTimeout', (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; });
   t.mock.method(globalThis, 'clearTimeout', id => timers.delete(id));
@@ -231,18 +252,24 @@ test('Bambu cloud recovery preserves cached telemetry until a print status repor
     close() { this.onclose?.(); }
     receive(value) { this.onmessage?.({ data: JSON.stringify(value) }); }
   });
+  // The server says first whether it relays the readings. This one, a private gateway, does and says nothing about it.
+  const gateway = { enabled: true, mode: 'cloud', cloud: ['bambu-cloud'], readOnly: false };
+  t.mock.method(globalThis, 'fetch', async () => Response.json(gateway));
+  const settled = async () => { for (let turn = 0; turn < 10; turn++) await new Promise(setImmediate); };
   const { startPrinterSession, usePrinterConnectionStore: store } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
   store.setState({ printers: [{ id: 'bambu', name: 'Bambu', host_type: 'bambu-cloud', print_host: 'fixture.invalid',
     use_gateway: true, printhost_user: 'u_fixture', printhost_apikey: 'fixture-token', serial: 'fixture-serial' }],
     selectedPrinterId: 'bambu', deviceTabActive: true });
   startPrinterSession();
   t.after(() => store.getState().setDeviceTabActive(false));
+  await settled();
   sockets[0].receive({ type: 'connected' });
   sockets[0].receive({ type: 'report', payload: { print: { gcode_state: 'RUNNING', nozzle_temper: 205, mc_percent: 50 } } });
   store.getState().setDeviceTabActive(false);
   store.getState().setDeviceTabActive(true);
   now += 15000;
   const resume = [...timers.entries()][0]; timers.delete(resume[0]); resume[1].fn();
+  await settled();
   assert.equal(sockets.length, 2);
   now = 2000;
   sockets[1].receive({ type: 'connected' });
@@ -262,11 +289,21 @@ test('Bambu cloud recovery preserves cached telemetry until a print status repor
   assert.deepEqual([...timers.values()].map(timer => timer.delay), [15000]);
   const retry = [...timers.entries()][0];
   timers.delete(retry[0]); retry[1].fn();
+  await settled();
   sockets[2].receive({ type: 'connected' });
   sockets[2].receive({ type: 'report', payload: { print: { gcode_state: 'NEW_STATUS' } } });
   assert.equal(store.getState().liveState.state, 'unknown', 'genuine unknown run states remain valid telemetry');
   assert.equal(store.getState().lastRefreshedAt, 2000);
-  assert.equal(timers.size, 0);
+  assert.deepEqual([...timers.values()].map(timer => timer.delay), [15000], 'only the quiet-printer watch remains');
+
+  // A hosted server has the account and the models only.
+  gateway.bambuMonitoring = false;
+  store.getState().mapPrinters(p => ({ ...p, serial: 'other-serial' }));
+  await settled();
+  assert.equal(sockets.length, 3, 'no socket is opened');
+  assert.equal(store.getState().status, 'error');
+  assert.match(store.getState().error, /only the account and the models/);
+  assert.equal(timers.size, 0, 'nothing is tried again by itself');
 });
 
 test('iframe focus loss and return reconcile without a second parent focus event', async t => {
@@ -361,4 +398,87 @@ test('remote reload connects before focus and cached age without native cloud cr
   focused = true;
   store.setState({printers:[{...printer,id:'cloud',host_type:'bambu-cloud'}],selectedPrinterId:'cloud'});
   assert.equal(starts,2,'remote cloud printer connects without native cloud credentials');
+});
+
+test('a printer that stops answering loses its live readings and gets them back', async t => {
+  const app = new URL('../../app/', import.meta.url).pathname;
+  const bundled = await build({ stdin: { contents: "export * from './src/printers/session'; export {usePrinterConnectionStore} from './src/printers/connectionStore'; export const silenceFixture=true;", resolveDir: app }, bundle: true, platform: 'node', format: 'esm', write: false, plugins: [englishOnly] });
+  const storage = new Map(), sockets = [];
+  let answering = true, fullStatusRequests = 0;
+  const status = { webhooks: { state: 'ready' }, print_stats: { state: 'standby' }, extruder: { temperature: 20, target: 0 } };
+  const rpc = { 'server.connection.identify': {}, 'printer.objects.list': { objects: Object.keys(status) }, 'printer.objects.subscribe': { status },
+    'printer.objects.query': { status }, 'server.webcams.list': { webcams: [] }, 'server.files.list': [], 'printer.info': {}, 'server.info': { components: [] } };
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  t.mock.property(globalThis, 'localStorage', { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) });
+  t.mock.property(globalThis, 'window', { localStorage: globalThis.localStorage, location: { protocol: 'http:', host: 'fixture.invalid', origin: 'http://fixture.invalid' }, addEventListener() {} });
+  t.mock.property(globalThis, 'document', { hidden: false, hasFocus: () => true, addEventListener() {} });
+  t.mock.property(globalThis, 'WebSocket', class {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { sockets.push(this); queueMicrotask(() => this.onopen?.()); }
+    receive(value) { this.onmessage?.({ data: JSON.stringify(value) }); }
+    close() { this.readyState = 3; this.onclose?.(); }
+    send(data) {
+      const m = JSON.parse(data);
+      if (!answering) return;
+      if (m.jsonrpc) return queueMicrotask(() => this.receive({ id: m.id, result: rpc[m.method] }));
+      if (m.type === 'connect') {
+        this.receive({ type: 'connected' });
+        this.receive({ type: 'report', payload: { print: { gcode_state: 'IDLE', nozzle_temper: 25 } } });
+      } else if (m.payload.pushing) {
+        fullStatusRequests++;
+        this.receive({ type: 'report', payload: { print: { command: 'push_status', gcode_state: 'IDLE' } } });
+      }
+    }
+  });
+  // Version replies and command acknowledgements that arrive while the printer itself reports nothing.
+  let chatter = false;
+  const talk = () => {
+    for (const payload of [{ info: { command: 'get_version' } }, { print: { command: 'pause', result: 'success' } }])
+      sockets.at(-1).receive({ type: 'report', payload });
+  };
+  // A real file keeps stack traces short; a data: URL would repeat the whole bundle.
+  const directory = tempFolder('silent-printer');
+  await writeFile(join(directory, 'session.mjs'), bundled.outputFiles[0].text);
+  const { startPrinterSession, usePrinterConnectionStore: store } = await import(pathToFileURL(join(directory, 'session.mjs')).href);
+  const run = async seconds => {
+    for (let i = 0; i <= seconds; i++) {
+      for (let turn = 0; turn < 10; turn++) await new Promise(setImmediate);
+      if (i < seconds) t.mock.timers.tick(1000);
+      if (chatter) talk();
+    }
+  };
+  store.setState({ deviceTabActive: true });
+  startPrinterSession();
+  t.after(() => store.getState().setDeviceTabActive(false));
+  for (const printer of [
+    { id: 'moonraker', host_type: 'moonraker', print_host: 'fixture.invalid' },
+    { id: 'lan', host_type: 'bambu', print_host: 'fixture.invalid', serial: 'SER123', printhost_apikey: 'code' },
+    { id: 'cloud', host_type: 'bambu-cloud', print_host: 'us.mqtt.bambulab.com', serial: 'SER123', printhost_user: 'u_1', printhost_apikey: 'token' }
+  ]) {
+    answering = true;
+    store.setState({ printers: [{ ...printer, name: printer.id, use_gateway: true }], selectedPrinterId: printer.id });
+    await run(0);
+    assert.equal(store.getState().status, 'online', printer.id);
+    const opened = sockets.length;
+    fullStatusRequests = 0;
+    await run(120);
+    assert.equal(store.getState().status, 'online', `${printer.id}: a quiet printer that still answers stays live`);
+    assert.equal(sockets.length, opened, `${printer.id}: and is not reconnected`);
+    // After 15, 30 and 60 quiet seconds.
+    assert.equal(fullStatusRequests, printer.host_type === 'moonraker' ? 0 : 3, `${printer.id}: and is asked ever less often`);
+    // One that spoke by itself is missed after seconds again.
+    if (printer.host_type !== 'moonraker') sockets.at(-1).receive({ type: 'report', payload: { print: { gcode_state: 'RUNNING' } } });
+    answering = false;
+    chatter = printer.host_type !== 'moonraker';
+    await run(30);
+    chatter = false;
+    assert.equal(store.getState().status, 'error', printer.id);
+    assert.equal(store.getState().liveState, null, `${printer.id}: controls have no old state to act on`);
+    assert.match(store.getState().error, /not responding/, printer.id);
+    answering = true;
+    await run(30);
+    assert.equal(store.getState().status, 'online', `${printer.id}: recovers`);
+    assert.ok(store.getState().liveState, printer.id);
+  }
 });

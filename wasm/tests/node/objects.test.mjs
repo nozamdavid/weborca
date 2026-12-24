@@ -5,6 +5,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createEngineCore } from '../../web/engine-core.js';
+import { unzipSync, zipSync, strToU8 } from '../../app/node_modules/fflate/esm/index.mjs';
+import { normalizeGcode } from '../lib/gcode_hash.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -115,6 +117,18 @@ describe('Orca WASM Engine Object List & Modifiers Test Suite', () => {
     assert.equal(tree2.objects[0].volumes[0].name, 'RenamedPart');
   });
 
+  test('a new object name reaches the next export of the same file', async () => {
+    const [{ id }] = (await core.call('getObjectTree', {})).objects;
+    const names = async name => {
+      await core.call('renameObject', { objectId: id, name });
+      await core.call('slice', { plateIndex: 0, outPath: '/out/named.gcode' });
+      const gcode = new TextDecoder().decode(core.readFile('/out/named.gcode'));
+      return [...new Set([...gcode.matchAll(/^; printing object (\S+)/gm)].map(match => match[1]))];
+    };
+    assert.deepEqual(await names('Box'), ['Box']);
+    assert.deepEqual(await names('Lid'), ['Lid']);
+  });
+
   test('setObjectConfig validates scopes: rejects invalid scope keys and unknown keys', async () => {
     const tree = await core.call('getObjectTree', {});
     const objId = tree.objects[0].id;
@@ -144,6 +158,18 @@ describe('Orca WASM Engine Object List & Modifiers Test Suite', () => {
       options: { wall_loops: '4' }
     });
     assert.equal(res3.errors.length, 0, 'volume scope should accept wall_loops');
+  });
+
+  test('setObjectConfig rejects values it would otherwise store as 0 or cut short', async () => {
+    const { objects: [{ id: objectId, config: before }] } = await core.call('getObjectTree', {});
+    for (const options of [{ outer_wall_speed: 'abc' }, { outer_wall_speed: '30,5' }, { bridge_flow: '0,95' }, { wall_loops: '3abc' }]) {
+      const { errors } = await core.call('setObjectConfig', { objectId, options });
+      assert.equal(errors.length, 1, JSON.stringify(options));
+    }
+    assert.deepEqual((await core.call('getObjectTree', {})).objects[0].config, before);
+    const { errors } = await core.call('setObjectConfig', { objectId, options: { outer_wall_speed: '30', sparse_infill_density: '15%' } });
+    assert.deepEqual(errors, []);
+    await core.call('resetObjectConfig', { objectId, keys: ['outer_wall_speed', 'sparse_infill_density'] });
   });
 
   test('resetObjectConfig removes overrides', async () => {
@@ -256,6 +282,65 @@ describe('Orca WASM Engine Object List & Modifiers Test Suite', () => {
     assert.notEqual(negGcode, baseGcode, 'G-code with negative part must differ from baseline');
     assert.ok(negSlice.filamentMm < baseSlice.filamentMm, 'negative volume must use less filament');
     assert.ok(negExtrusions < baseExtrusions, 'negative volume must have fewer extrusion moves');
+  });
+
+  test('setLayerRanges slices like the same ranges in the 3MF, keeps ids and survives a save', async () => {
+    // The later tests go on with the objects of the earlier ones.
+    await core.call('saveProject', { path: '/out/before-ranges.3mf' });
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    await core.call('arrange', {});
+    await core.call('saveProject', { path: '/out/ranges-plain.3mf' });
+    const slice = async (name) => {
+      await core.call('slice', { outPath: `/out/${name}.gcode` });
+      return normalizeGcode(new TextDecoder().decode(core.readFile(`/out/${name}.gcode`)));
+    };
+    const tree = async () => (await core.call('getObjectTree', {})).objects[0];
+    const open = async (path) => {
+      await core.call('openProject', { path });
+      return tree();
+    };
+
+    const { id: objectId } = await open('/out/ranges-plain.3mf');
+    const plain = await slice('ranges-off');
+    const ranges = [{ minZ: 2, maxZ: 6, config: { layer_height: '0.1', wall_loops: '4' } }, { minZ: 6, maxZ: 9 }];
+    assert.deepEqual(await core.call('setLayerRanges', { objectId, ranges }), { errors: [] });
+    const stored = (await tree()).layerRanges;
+    assert.equal((await tree()).id, objectId);
+    assert.deepEqual(stored.map((r) => [r.minZ, r.maxZ, r.config.layer_height, r.config.wall_loops, r.config.extruder]),
+      [[2, 6, '0.1', '4', '0'], [6, 9, '0.2', undefined, '0']]);
+    const ranged = await slice('ranges-on');
+    assert.notEqual(ranged, plain);
+
+    await core.call('saveProject', { path: '/out/ranges-saved.3mf' });
+    assert.deepEqual((await open('/out/ranges-saved.3mf')).layerRanges, stored);
+
+    const option = (key, value) => `<option opt_key="${key}">${value}</option>`;
+    const xml = '<?xml version="1.0" encoding="utf-8"?><objects><object id="1">' +
+      `<range min_z="2" max_z="6">${option('extruder', 0)}${option('layer_height', 0.1)}${option('wall_loops', 4)}</range>` +
+      `<range min_z="6" max_z="9">${option('extruder', 0)}${option('layer_height', 0.2)}</range></object></objects>`;
+    const files = unzipSync(core.readFile('/out/ranges-plain.3mf'));
+    files['Metadata/layer_config_ranges.xml'] = strToU8(xml);
+    core.writeFile('/out/ranges-xml.3mf', zipSync(files));
+    await open('/out/ranges-xml.3mf');
+    assert.equal(await slice('ranges-xml'), ranged);
+
+    const reopened = await open('/out/ranges-saved.3mf');
+    for (const [bad, key] of [
+      [[{ minZ: 4, maxZ: 2 }], 'maxZ'],
+      [[{ minZ: 0, maxZ: 4 }, { minZ: 3, maxZ: 5 }], 'minZ'],
+      [[{ minZ: 0, maxZ: 4, config: { layer_height: '0' } }], 'layer_height'],
+      [[{ minZ: 0, maxZ: 4, config: { wall_loops: 'two' } }], 'wall_loops'],
+      [[{ minZ: 0, maxZ: 4, config: { enable_support: '1' } }], 'enable_support'],
+    ]) {
+      const { errors } = await core.call('setLayerRanges', { objectId: reopened.id, ranges: bad });
+      assert.equal(errors[0]?.key, key, JSON.stringify(bad));
+    }
+    assert.deepEqual((await tree()).layerRanges, stored, 'a refused list changes nothing');
+
+    await core.call('setLayerRanges', { objectId: reopened.id, ranges: [] });
+    assert.deepEqual((await tree()).layerRanges, []);
+    assert.equal(await slice('ranges-cleared'), plain);
+    await core.call('openProject', { path: '/out/before-ranges.3mf' });
   });
 
   test('setVolumeExtruder updates volume extruder', async () => {

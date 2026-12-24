@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -39,16 +39,16 @@ async function runSuite(browserType, name) {
   const value = (label) => field(label).inputValue();
   const open = (mode) => page.evaluate((m) => window.__inputShapingStore.getState().openDialog(m), mode);
   const objectNames = () => page.evaluate(() => window.__plateStore.getState().objects.map((o) => o.name));
-  const pressOk = () => dialog.locator('.btn-primary').click();
-  const cancel = () => dialog.locator('.btn-secondary').click();
+  const pressOk = () => dialog.locator('.ds-btn--primary').click();
+  const cancel = () => dialog.locator('.modal-footer .ds-btn:not(.ds-btn--primary)').click();
 
   async function runAndSlice() {
     await pressOk();
-    await page.waitForFunction(() => !document.querySelector('.modal-content .btn-primary') || document.querySelector('.modal-content .error-message'), null, { timeout: 120000 });
+    await page.waitForFunction(() => !document.querySelector('.modal-content .ds-btn--primary') || document.querySelector('.modal-content .error-message'), null, { timeout: 120000 });
     assert.equal(await dialog.count(), 0, 'the dialog closes when the calibration is set up');
     await page.click('#tab-prepare'); // the Slice button lives in the Prepare sidebar
-    await page.waitForFunction(() => !document.getElementById('slice-btn')?.disabled);
-    await page.click('#slice-btn');
+    await page.waitForFunction(() => !document.getElementById('slice-plate-btn')?.disabled);
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => {
       const s = window.__appStore.getState();
       return !s.isSlicing && s.sliceResult;
@@ -134,7 +134,7 @@ async function runSuite(browserType, name) {
     await page.evaluate(() => window.__historyStore.getState().undo());
     await page.waitForFunction((names) => JSON.stringify(window.__plateStore.getState().objects.map((o) => o.name)) === JSON.stringify(names), original, { timeout: 30000 });
     await page.click('#tab-prepare');
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => {
       const s = window.__appStore.getState();
       return !s.isSlicing && s.sliceResult;
@@ -152,7 +152,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'calibration-inputshaping');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All input shaping and cornering tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Input shaping tests FAILED:', err);

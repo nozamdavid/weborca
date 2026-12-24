@@ -102,7 +102,8 @@ describe('Large Project Coverage', () => {
       await core.call('setInstanceTransform', {
         objectId: objId,
         instanceId: objAfter[0].instances[i].id,
-        offset: [plateOrigins[plate][0] + 40 + 55 * (cell % 5), plateOrigins[plate][1] + 40 + 55 * Math.floor(cell / 5), objAfter[0].instances[i].offset[2]]
+        // The mesh is centred about 34 x 9 mm away from its offset.
+        offset: [plateOrigins[plate][0] + 5 + 55 * (cell % 5) - 34.4, plateOrigins[plate][1] + 5 + 55 * Math.floor(cell / 5) - 9.1, objAfter[0].instances[i].offset[2]]
       });
     }
 

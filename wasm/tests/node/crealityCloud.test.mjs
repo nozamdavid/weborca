@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import http from 'node:http';
-import { close, listen } from './lib/gatewayHarness.mjs';
+import { close, getWithBody, listen } from './lib/gatewayHarness.mjs';
 import {
   handleCrealityCloudRequest,
   isExactCfsQueryPayload
@@ -418,6 +418,13 @@ describe('Creality Cloud Integration & Security Gateway', () => {
       body: JSON.stringify({ deviceId: '123' })
     });
     assert.equal(res3.status, 403);
+  });
+
+  test('Gateway Security: Refuses a GET with a body before it can share a vendor connection', async () => {
+    upstreamRequests = [];
+    const url = `http://127.0.0.1:${gatewayPort}/_printer/creality-cloud/global/api/api/rest/iotrouter/tb_k1_max/values/timeseries`;
+    assert.deepEqual(await getWithBody(url), [400, 400]);
+    assert.deepEqual(upstreamRequests, []);
   });
 
   test('Gateway Security: Strict validation of CFS RPC payload', async () => {

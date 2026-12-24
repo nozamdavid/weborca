@@ -3,15 +3,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
 import { zipSync } from '../../app/node_modules/fflate/esm/browser.js';
 import { startServer, stopServer } from './lib/dist.mjs';
+import { importContextSourceTest } from './lib/import-context-source.mjs';
 import { selectAddedPrinter, seedAddedPrinters } from './lib/printer.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const shots = path.join(root, 'docs/superpowers/ui-layout-20261013/after');
+const shots = path.join(root, 'wasm/build/tests-app/import-simplify');
 fs.mkdirSync(shots, { recursive: true });
-const port = 5197;
+const port = Number(process.env.PORT || 5197);
 
 // A closed, local sphere with 114,720 triangles. No external/private fixture.
 function sphere() {
@@ -33,9 +34,7 @@ function sphere() {
   return Buffer.from(lines.join('\n'));
 }
 
-if (process.argv.includes('--source-focused')) {
-  await (await import('./lib/import-context-source.mjs')).importContextSourceTest();
-} else {
+await importContextSourceTest();
 let browser;
 try {
   await startServer(port, 'import-simplify', { frozenDist: true });
@@ -90,8 +89,10 @@ try {
   await page.evaluate(() => window.__prefsStore.getState().setDisplayPref('fontScale', 150));
   for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(viewport);
+    // In a narrow window the dialog becomes a sheet that slides in.
+    await page.locator('#simplify-dialog').evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
     const dialog = await page.locator('#simplify-dialog').boundingBox();
-    assert.ok(dialog.x >= 0 && dialog.y >= 0 && dialog.x + dialog.width <= viewport.width + 1 && dialog.y + dialog.height <= viewport.height + 1, 'offer fits viewport at 150%');
+    assert.ok(dialog.x >= 0 && dialog.y >= 0 && dialog.x + dialog.width <= viewport.width + 1 && dialog.y + dialog.height <= viewport.height + 1, `offer fits ${viewport.width} x ${viewport.height} at 150%: ${JSON.stringify(dialog)}`);
     await page.locator('#simplify-keep-original').click({ trial: true });
     await page.locator('#simplify-apply-btn').click({ trial: true });
     const overflow = await page.locator('#simplify-dialog').evaluate(e => e.scrollWidth > e.clientWidth + 1);
@@ -123,5 +124,4 @@ try {
 } finally {
   await browser?.close();
   await stopServer(port);
-}
 }

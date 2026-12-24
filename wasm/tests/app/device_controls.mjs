@@ -12,7 +12,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import wsPkg from '../../app/node_modules/ws/index.js';
 const { WebSocketServer } = wsPkg;
 import { Aedes } from '../../app/node_modules/aedes/aedes.js';
@@ -339,6 +339,7 @@ async function runSuite(browserType, browserName) {
 
     await page.fill('#pc-name', 'Moonraker Test');
     await page.selectOption('#pc-host-type', 'moonraker');
+    await page.click('#pc-next');
     await page.fill('#pc-host', `127.0.0.1:${moonraker.port}`);
     await page.click('#pc-save');
     await page.waitForSelector('#printer-connection-dialog', { state: 'detached' });
@@ -444,6 +445,7 @@ async function runSuite(browserType, browserName) {
 
     await page.fill('#pc-name', 'OctoPrint Test');
     await page.selectOption('#pc-host-type', 'octoprint');
+    await page.click('#pc-next');
     await page.fill('#pc-host', `127.0.0.1:${octo.port}`);
     await page.fill('#pc-apikey', 'KEY');
     await page.click('#pc-save');
@@ -489,6 +491,7 @@ async function runSuite(browserType, browserName) {
 
     await page.fill('#pc-name', 'PrusaLink Test');
     await page.selectOption('#pc-host-type', 'prusalink');
+    await page.click('#pc-next');
     await page.fill('#pc-host', `127.0.0.1:${prusa.port}`);
     await page.fill('#pc-user', 'maker');
     await page.fill('#pc-password', 'secret');
@@ -521,6 +524,7 @@ async function runSuite(browserType, browserName) {
 
     await page.fill('#pc-name', 'Bambu Test');
     await page.selectOption('#pc-host-type', 'bambu');
+    await page.click('#pc-next');
     await page.fill('#pc-host', `127.0.0.1:${bambu.port}`);
     await page.fill('#pc-apikey', '12345678');
     await page.fill('#pc-serial', '01S00A000000000');
@@ -545,6 +549,7 @@ async function runSuite(browserType, browserName) {
 
     await page.fill('#pc-name', 'Offline Printer');
     await page.selectOption('#pc-host-type', 'moonraker');
+    await page.click('#pc-next');
     await page.fill('#pc-host', '127.0.0.1:1');
     await page.click('#pc-save');
     await page.waitForSelector('#printer-connection-dialog', { state: 'detached' });

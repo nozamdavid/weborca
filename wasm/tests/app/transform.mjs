@@ -4,7 +4,7 @@
  * scale and size are typed in, the engine applies them, and proportions stay locked unless unticked.
  */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const PORT = parseInt(process.env.PORT || '5114', 10);
@@ -58,7 +58,7 @@ async function runSuite(browserType, name) {
     log('mirroring flips the instance and keeps it on the bed');
     await page.click('#nt-mirror-x');
     await page.waitForFunction(() => { const i = window.__plateStore.getState().objects[0].instances[0]; return i.mirror && i.mirror[0] * i.mirror[1] * i.mirror[2] === -1; });
-    assert.ok(await page.evaluate(() => [...window.__plateScene.objectMeshes.values()][0].scale.toArray().filter((v) => v < 0).length % 2 === 1), 'the 3D mesh is mirrored');
+    await page.waitForFunction(() => [...window.__plateScene.objectMeshes.values()][0].scale.toArray().filter((v) => v < 0).length % 2 === 1);
     await page.click('#nt-mirror-x');
     await page.waitForFunction(() => { const i = window.__plateStore.getState().objects[0].instances[0]; return i.mirror && i.mirror[0] * i.mirror[1] * i.mirror[2] === 1; });
 
@@ -74,7 +74,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'transform');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All transform tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Transform tests FAILED:', err);

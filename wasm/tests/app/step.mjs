@@ -1,4 +1,4 @@
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { fileURLToPath } from 'url';
 import fs from 'node:fs';
 import path from 'path';
@@ -10,7 +10,7 @@ import { build } from '../../app/node_modules/esbuild/lib/main.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '../../..');
-const PORT = 5081;
+const PORT = Number(process.env.PORT || 5081);
 
 // STEP import runs through the lazily loaded STEP module (engine/step/*) in its own
 // worker; the main engine has no OCCT. Set SKIP_FIREFOX=1 to run Chromium only.
@@ -178,15 +178,16 @@ async function runStepSuite(browserType, browserName) {
     
     results.push({ name: 'STEP model sliced successfully', pass: true });
 
-    // 4. The plate store's own import path goes through the STEP module too
-    console.log(`[${browserName}] Importing STEP through the plate store...`);
+    // 4. A second import, with its own options, adds another object
+    console.log(`[${browserName}] Importing another STEP file...`);
     await page.evaluate(async (data) => {
       const file = new File([new Uint8Array(data)], 'plate_part.step');
-      await window.__plateStore.getState().importFile(file, { linearDeflection: 0.005, angleDeflection: 0.5 });
+      await window.__appStore.getState().importModelFile(file, { linearDeflection: 0.005, angleDeflection: 0.5 });
     }, Array.from(fs.readFileSync(validStepPath)));
     const plateNames = await plateObjects();
-    if (plateNames.length !== before.length + 1) throw new Error(`Plate import should add one object, got ${JSON.stringify(plateNames)}`);
-    results.push({ name: 'Plate store STEP import adds an object', pass: true });
+    if (plateNames.length !== before.length + 1) throw new Error(`The second import should add one object, got ${JSON.stringify(plateNames)}`);
+    results.push({ name: 'A second STEP import adds an object', pass: true });
+
     for (let i = 0; i < 50 && !stepWorkers.every(entry => entry.closed); i++) await page.waitForTimeout(100);
     assert.ok(stepWorkers.every(entry => entry.closed), 'all completed/failed workers terminate');
     assert.deepEqual(pageErrors, []);

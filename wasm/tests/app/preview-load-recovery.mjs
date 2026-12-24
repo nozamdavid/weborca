@@ -1,6 +1,6 @@
 /** A rejected replacement must not prevent the next valid G-code from displaying. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { detailedGcode } from '../lib/preview-performance-fixtures.mjs';
 
@@ -9,7 +9,7 @@ await startServer(port, 'preview-load-recovery', {
   frozenDist: process.env.PREVIEW_RECOVERY_FROZEN_DIST === '1'
 });
 try {
-  for (const browserType of [chromium, firefox]) {
+  for (const browserType of process.env.SKIP_FIREFOX === '1' ? [chromium] : [chromium, firefox]) {
     const browser = await browserType.launch({
       headless: process.env.APP_TEST_HEADED !== '1',
       args: browserType === chromium ? ['--enable-unsafe-swiftshader'] : []

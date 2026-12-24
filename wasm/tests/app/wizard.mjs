@@ -12,7 +12,7 @@
  * - tests BedAssetsSettings resetOption behavior.
  */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const PORT = parseInt(process.env.PORT || '5142', 10);
@@ -113,7 +113,7 @@ async function runSuite(browserType, name) {
     await page.waitForSelector('#wizard-dialog', { state: 'detached' });
     const customRect = await page.evaluate(() => {
       const app = window.__appStore.getState();
-      return { name: app.activeUserPreset.printer, config: app.currentConfig, error: app.engineError };
+      return { name: app.selectedUserPresets.printer && app.selectedPrinter, config: app.currentConfig, error: app.engineError };
     });
     assert.equal(customRect.error, null);
     assert.equal(customRect.name, 'My custom printer');
@@ -140,7 +140,7 @@ async function runSuite(browserType, name) {
 
     const customCirc = await page.evaluate(() => {
       const app = window.__appStore.getState();
-      return { name: app.activeUserPreset.printer, config: app.currentConfig, error: app.engineError };
+      return { name: app.selectedUserPresets.printer && app.selectedPrinter, config: app.currentConfig, error: app.engineError };
     });
     assert.equal(customCirc.error, null);
     assert.equal(customCirc.name, 'My Circular Delta');
@@ -175,7 +175,7 @@ async function runSuite(browserType, name) {
 
     const customPoly = await page.evaluate(() => {
       const app = window.__appStore.getState();
-      return { name: app.activeUserPreset.printer, config: app.currentConfig, error: app.engineError };
+      return { name: app.selectedUserPresets.printer && app.selectedPrinter, config: app.currentConfig, error: app.engineError };
     });
     assert.equal(customPoly.error, null);
     assert.equal(customPoly.name, 'My Hexagon Printer');
@@ -334,7 +334,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'wizard');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All wizard tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Wizard tests FAILED:', err);

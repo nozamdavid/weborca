@@ -43,13 +43,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
 const PORT = parseInt(process.env.PORT || '5098', 10);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -123,11 +117,11 @@ async function runLayerEventsSuite(browserType, browserName) {
     await page.setInputFiles('#model-file', CUBE_MODEL_PATH);
 
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && !btn.disabled;
     }, null, { timeout: 15000 });
 
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
 
     // Wait for Preview screen switch and toolpaths
     await page.waitForFunction(() => {
@@ -352,14 +346,23 @@ async function runLayerEventsSuite(browserType, browserName) {
     // -------------------------------------------------------------------------
     console.log(`[${browserName}] Step 8: Verifying multi-plate isolation...`);
 
-    // Add Plate 2
+    // Put a copy of the cube on a second plate. The Preview shows a plate after it is sliced.
     await page.evaluate(async () => {
-      await window.__platesStore?.getState().addPlate('Plate 2');
+      const cube = window.__plateStore.getState().objects[0];
+      window.__plateStore.getState().selectObject(cube.id, cube.instances[0].id);
+      await window.__plateStore.getState().duplicateSelected();
+      await window.__platesStore.getState().addPlate('Plate 2');
+      const [x, y] = window.__platesStore.getState().plates[1].origin;
+      const copy = window.__plateStore.getState().objects[0].instances[1];
+      await window.__plateStore.getState().setInstanceTransform(cube.id, copy.id, { offset: [x + 150, y + 150, copy.offset[2]], rotation: copy.rotation, scale: copy.scale });
+      await window.__platesStore.getState().fetchPlates();
     });
-
-    // Switch to Plate 2 (index 1)
-    await page.click('#orca-preview-view #plate-tab-1');
-    await page.waitForFunction(() => window.__platesStore?.getState().activePlateIndex === 1);
+    const showPlate = async (index) => {
+      await page.evaluate((i) => window.__platesStore.getState().slicePlate(i), index);
+      await page.click('#tab-preview');
+      await page.waitForFunction((i) => window.__platesStore.getState().activePlateIndex === i && window.__previewStore.getState().layersCount > 0, index, { timeout: 60000 });
+    };
+    await showPlate(1);
 
     // Plate 2 must have 0 events initially
     await page.waitForFunction(() => {
@@ -385,8 +388,7 @@ async function runLayerEventsSuite(browserType, browserName) {
     assert.equal(hasTick39OnPlate2, null, 'Plate 2 must not show Plate 1 ticks');
 
     // Switch back to Plate 1 (index 0)
-    await page.click('#orca-preview-view #plate-tab-0');
-    await page.waitForFunction(() => window.__platesStore?.getState().activePlateIndex === 0);
+    await showPlate(0);
 
     // Plate 1 must show tick 39 and NOT tick 29
     await page.waitForSelector('#layer-tick-39', { state: 'visible', timeout: 5000 });
@@ -394,8 +396,7 @@ async function runLayerEventsSuite(browserType, browserName) {
     assert.equal(hasTick29OnPlate1, null, 'Plate 1 must not show Plate 2 ticks');
 
     // Switch back to Plate 2
-    await page.click('#orca-preview-view #plate-tab-1');
-    await page.waitForFunction(() => window.__platesStore?.getState().activePlateIndex === 1);
+    await showPlate(1);
     await page.waitForSelector('#layer-tick-29', { state: 'visible', timeout: 5000 });
 
     results.push({ name: 'Plate switching & layer event isolation', pass: true });
@@ -450,7 +451,7 @@ async function main() {
     await startServer(PORT, 'layer-events');
 
     await runLayerEventsSuite(chromium, 'chromium');
-    await runLayerEventsSuite(firefox, 'firefox');
+    if (process.env.SKIP_FIREFOX !== '1') await runLayerEventsSuite(firefox, 'firefox');
 
     console.log('\n==================================================');
     console.log('ALL TESTS PASSED SUCCESSFULLY ON CHROMIUM & FIREFOX');

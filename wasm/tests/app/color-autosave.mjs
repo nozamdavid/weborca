@@ -1,7 +1,7 @@
 /** Persist preview color immediately; flush real dirty projects without re-exporting clean ones. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 const port = Number(process.env.PORT || 5322);
 const cube = fs.readFileSync(new URL('../../../tests/data/20mm_cube.obj', import.meta.url), 'utf8');
@@ -45,7 +45,7 @@ async function suite(browserType) {
     await page.evaluate(() => window.__previewStore.getState().setViewTypeAction('Tool'));
     await page.waitForFunction(() => window.__colorAutosave.completedWrites === 2);
     assert.equal(await page.evaluate(() => window.__colorAutosave.exports), 1, 'color choice immediately flushes the real dirty edit');
-    const record = await page.evaluate(() => window.__autosave.readAutosave().then(record => ({ options: record.setup.options, bytes: record.bytes.byteLength })));
+    const record = await page.evaluate(() => window.__autosave.readAutosave().then(record => ({ options: record.setup.options, bytes: record.bytes.size })));
     assert.equal(record.options.layer_height, '0.21');
     assert.ok(record.bytes > 0);
 
@@ -74,5 +74,5 @@ async function suite(browserType) {
 await startServer(port, 'color-autosave', { frozenDist: process.env.APP_TEST_FROZEN === '1' });
 try {
   if (process.env.APP_TEST_BROWSER !== 'firefox') await suite(chromium);
-  if (process.env.APP_TEST_BROWSER !== 'chromium') await suite(firefox);
+  if (process.env.SKIP_FIREFOX !== '1') await suite(firefox);
 } finally { await stopServer(port); }

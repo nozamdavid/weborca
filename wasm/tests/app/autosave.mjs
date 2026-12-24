@@ -2,7 +2,7 @@
 /** Browser test of autosave and recovery: a backup is offered after a reload, restores the objects, and Discard drops it. */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const PORT = parseInt(process.env.PORT || '5118', 10);
@@ -93,7 +93,10 @@ async function runSuite(browserType, name) {
       await window.__autosave.clearAutosave();
     });
     await ready();
-    assert.equal(await page.evaluate(() => window.__appStore.getState().activeUserPreset.process), 'Remembered recovery baseline');
+    assert.equal(await page.evaluate(() => {
+      const s = window.__appStore.getState();
+      return s.selectedUserPresets.process && s.selectedProcess;
+    }), 'Remembered recovery baseline');
     await page.waitForTimeout(1000);
     await ready();
     assert.equal(await page.locator('#recovery-dialog').count(), 0, 'untouched refresh has no recovery offer');
@@ -164,17 +167,20 @@ async function runSuite(browserType, name) {
     await page.hover('#plate-menu-primitive');
     await page.click('#plate-menu-cube');
     await page.waitForFunction(() => window.__plateStore.getState().objects.length === 1, null, { timeout: 120000 });
-    assert.equal(await page.evaluate(() => window.__autosave.writeAutosave()), true);
+    // Refused while the import is still recording its undo step.
+    await waitForBackup(() => window.__autosave.writeAutosave());
 
     log('discarding a backup invalidates an in-progress writer');
     const canceledWrite = await page.evaluate(async () => {
       window.__prefsStore.getState().setGeneralPref('autosave', false);
+      await window.__appStore.getState().applyOptionChange('notes', 'Discarded notes', 'print');
       const pending = window.__autosave.writeAutosave();
       await window.__autosave.clearAutosave();
       return await pending;
     });
     assert.equal(canceledWrite, false);
     assert.equal(await page.evaluate(() => window.__autosave.readAutosave()), undefined);
+    await page.evaluate(() => window.__appStore.getState().applyOptionChange('notes', 'Notes with object', 'print'));
     await page.evaluate(() => window.__prefsStore.getState().setGeneralPref('autosave', true));
     assert.equal(await page.evaluate(() => window.__autosave.writeAutosave()), true);
 
@@ -187,23 +193,18 @@ async function runSuite(browserType, name) {
     assert.equal(await page.evaluate(() => window.__appStore.getState().currentConfig.notes), 'Notes with object');
     await page.waitForSelector('#recovery-dialog', { state: 'detached' });
 
-    log('Escape dismisses the offer while preserving the backup');
-    assert.equal(await page.evaluate(() => window.__autosave.writeAutosave()), true);
+    log('Escape leaves the offer open and preserves the backup');
     await ready();
     await page.waitForSelector('#recovery-dialog', { timeout: 5000 });
     await page.keyboard.press('Escape');
-    await page.waitForSelector('#recovery-dialog', { state: 'detached' });
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('#recovery-dialog').count(), 1);
     assert.equal(await page.evaluate(async () => (await window.__autosave.readAutosave())?.objects), 1);
+    await page.click('#recovery-discard');
+    await page.waitForSelector('#recovery-dialog', { state: 'detached' });
 
     log('notes editor dirty dismissal');
-    // We already dismissed the recovery dialog with Escape, but a reload (ready) will make it reappear.
-    await ready();
-    
-    // The recovery dialog reappears because Escape just dismissed the dialog, it didn't clear the backup.
-    await page.waitForSelector('#recovery-dialog', { timeout: 5000 });
-    await page.keyboard.press('Escape');
-    await page.waitForSelector('#recovery-dialog', { state: 'detached' });
-    
+
     // open project notes dialog
     await page.click('button.menu-label:has-text("File")');
     await page.waitForSelector('.menu-popup', { state: 'visible' });
@@ -247,7 +248,7 @@ async function runSuite(browserType, name) {
     await page.hover('#plate-menu-primitive');
     await page.click('#plate-menu-cube');
     await page.waitForFunction(() => window.__plateStore.getState().objects.length === 1);
-    assert.equal(await page.evaluate(() => window.__autosave.writeAutosave()), true);
+    await waitForBackup(() => window.__autosave.writeAutosave());
     await page.evaluate(() => window.__plateStore.getState().deleteAll());
     await waitForBackup(async () => {
       const backup = await window.__autosave.readAutosave();
@@ -303,7 +304,7 @@ async function runSuite(browserType, name) {
 if (!process.env.ORCA_APP_URL) await startServer(PORT, 'autosave');
 try {
   await runSuite(chromium, 'chromium');
-  if (process.env.ORCA_QA_CHROMIUM_ONLY !== '1') await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All requested autosave browser tests passed.');
 } catch (err) {
   console.error('Autosave tests FAILED:', err);

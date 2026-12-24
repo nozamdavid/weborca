@@ -26,15 +26,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5064;
+const PORT = Number(process.env.PORT || 5064);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const SCREENSHOT_DIR = path.resolve(repoRoot, 'wasm/build/tests-app');
@@ -116,6 +110,13 @@ async function runBrowserSuite(browserType, browserName) {
 
     // 3. Click "+ Add Plate" button
     console.log(`[${browserName}] Adding Plate 2...`);
+    const view = () => page.evaluate(() => {
+      const { camera, orbitControls: { target } } = window.__plateScene;
+      return { x: Math.round(target.x), offset: camera.position.clone().sub(target).toArray().map(Math.round) };
+    });
+    // Until a view is chosen, the bed's artwork fits the view again whenever it has loaded
+    await page.evaluate(() => window.__plateScene.zoomToBed());
+    const firstView = await view();
     await page.click('#add-plate-btn');
 
     await page.waitForFunction(() => {
@@ -130,6 +131,8 @@ async function runBrowserSuite(browserType, browserName) {
     if (plates[1].origin[0] !== 360) {
       throw new Error(`Expected Plate 2 origin X to be 360, got ${plates[1].origin[0]}`);
     }
+    await page.waitForFunction((x) => Math.round(window.__plateScene.orbitControls.target.x) === x, firstView.x + 360, { timeout: 5000 });
+    assert.deepEqual((await view()).offset, firstView.offset, 'the new plate is seen from the same side and distance');
 
     // 4. Move cube instance to plate 2 (origin 360 + 150 = 510)
     console.log(`[${browserName}] Moving cube to Plate 2 coordinates...`);
@@ -250,6 +253,16 @@ async function runBrowserSuite(browserType, browserName) {
     }
 
     console.log(`[${browserName}] Verified coordinates translated to bed origin [0, width]: PASS`);
+
+    // On another bed the second plate is drawn where the engine has it
+    await page.click('#tab-prepare');
+    const drawn = () => page.evaluate(() => window.__plateScene.extraBedsGroup.children[0].position.x - window.__plateStore.getState().bedConfig.width / 2);
+    assert.equal(Math.round(await drawn()), 360);
+    await page.evaluate(() => window.__appStore.getState().applyOptionChange('printable_area', '0x0,270x0,270x270,0x270', 'printer'));
+    await page.waitForFunction(() => window.__plateStore.getState().bedConfig.width === 270);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(Math.round(await drawn()), 324);
+    assert.equal(await page.evaluate(async () => Math.round((await window.__orcaEngine.call('listPlates', {}))[1].origin[0])), 324);
 
     if (pageErrors.length > 0) {
       throw new Error(`Browser page errors encountered: ${pageErrors.join('; ')}`);

@@ -27,15 +27,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5075;
+const PORT = Number(process.env.PORT || 5075);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const BUILD_DIR = process.env.APP_DIST || path.resolve(repoRoot, 'wasm/app/dist');
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
@@ -234,7 +228,7 @@ async function runBrowserTestSuite(browserType, browserName) {
 
       // Trigger slice to verify tool change in G-code
       console.log(`[${browserName}] Slicing to verify multi-material tool change...`);
-      const sliceBtn = await page.$('#slice-btn, #slice-button, button:has-text("Slice")');
+      const sliceBtn = await page.$('#slice-plate-btn');
       if (sliceBtn) {
         await sliceBtn.click();
         await page.waitForFunction(() => {
@@ -266,7 +260,7 @@ async function runBrowserTestSuite(browserType, browserName) {
         await page.waitForTimeout(600);
       }
 
-      const sliceBtn = await page.$('#slice-btn, #slice-button, button:has-text("Slice")');
+      const sliceBtn = await page.$('#slice-plate-btn');
       if (sliceBtn) {
         await sliceBtn.click();
         await page.waitForFunction(() => {
@@ -291,7 +285,20 @@ async function runBrowserTestSuite(browserType, browserName) {
       results.push({ name: 'Undo checked (no active undo history)', pass: true });
     }
 
-    // 11. Screenshot
+    // 11. Prepare keeps showing the painted colors when the object gets a modifier, which cannot be painted
+    console.log(`[${browserName}] Adding a modifier to the painted object...`);
+    await page.evaluate(() => window.__paintToolsStore.getState().stopPainting());
+    const overlay = (previous) => page.waitForFunction((previous) => {
+      const shown = [...window.__plateScene.objectMeshes.values()].flatMap((mesh) => mesh.children)
+        .find((child) => child.name === '__paint_overlay_container__' && child.children.length);
+      return shown && shown.uuid !== previous && shown.uuid;
+    }, previous, { timeout: 10000 }).then((shown) => shown.jsonValue());
+    const painted = await overlay();
+    await page.evaluate((objectId) => window.__objectListStore.getState().addVolume({ objectId, type: 'modifier', shape: 'cube', size: 8, offset: [0, 30, 0] }), objectId);
+    await overlay(painted);
+    results.push({ name: 'Painting stays visible next to a modifier', pass: true });
+
+    // 12. Screenshot
     const screenshotPath = path.join(SCREENSHOT_DIR, `paint-tools-${browserName}.png`);
     await page.screenshot({ path: screenshotPath });
     console.log(`[${browserName}] Screenshot captured at: ${screenshotPath}`);
@@ -311,7 +318,7 @@ async function main() {
     await startServer(PORT, 'paint-tools');
     // Run sequentially: Chromium then Firefox
     await runBrowserTestSuite(chromium, 'chromium');
-    await runBrowserTestSuite(firefox, 'firefox');
+    if (process.env.SKIP_FIREFOX !== '1') await runBrowserTestSuite(firefox, 'firefox');
     console.log('\nAll paint-tools tests passed successfully!');
   } finally {
     await stopServer(PORT);

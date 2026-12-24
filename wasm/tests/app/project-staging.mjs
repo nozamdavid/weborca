@@ -1,7 +1,7 @@
-/** Project downloads own temporary VFS files; persistent sources/history remain intact. */
+/** Project downloads own temporary VFS files; the undo history stays intact. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 const port = Number(process.env.PORT || 5318);
 const cube = fs.readFileSync(new URL('../../../tests/data/20mm_cube.obj', import.meta.url), 'utf8');
@@ -66,7 +66,7 @@ self.onmessage = event => {
       const staging = files.filter(file => file.path.startsWith('/out/web_project_export_'));
       assert.ok(staging.length > 0, 'project downloads use private staging, independent of their display names');
       assert.ok(staging.every(file => file.size === 0 && file.capacity === 0), 'consumed export storage is released');
-      assert.equal(files.find(file => file.path === '/models/source-cube.obj').size, Buffer.byteLength(cube));
+      assert.ok(!files.some(file => file.path === '/models/source-cube.obj'), 'the imported source file does not stay in the engine');
       assert.deepEqual(await page.evaluate(async () => Array.from(await window.__orcaEngine.readFile('/out/autosave.3mf'))), [17, 18, 19]);
       assert.deepEqual(await page.evaluate(async () => Array.from(await window.__orcaEngine.readFile('/out/undo_slot_0.3mf'))), originalHistory);
       const cached = await page.evaluate(name => new Promise((resolve, reject) => {
@@ -136,6 +136,7 @@ self.onmessage = event => {
     await page.getByRole('button', { name: 'File', exact: true }).click();
     await page.getByText('Recent files', { exact: true }).hover();
     await page.getByText('project-download.3mf', { exact: true }).click();
+    await page.getByRole('button', { name: 'Open', exact: true }).click();
     await page.waitForFunction(() => window.__appStore.getState().modelFile?.name === 'project-download.3mf' && !window.__appStore.getState().isModelLoading);
     assert.equal(await page.evaluate(() => window.__appStore.getState().engineError), null);
     assert.equal(await page.evaluate(() => window.__orcaEngine.listObjects().then(objects => objects.length)), 1);
@@ -145,5 +146,5 @@ self.onmessage = event => {
 await startServer(port, 'project-staging', { frozenDist: process.env.APP_TEST_FROZEN === '1' });
 try {
   if (process.env.APP_TEST_BROWSER !== 'firefox') await suite(chromium);
-  if (process.env.APP_TEST_BROWSER !== 'chromium') await suite(firefox);
+  if (process.env.SKIP_FIREFOX !== '1') await suite(firefox);
 } finally { await stopServer(port); }

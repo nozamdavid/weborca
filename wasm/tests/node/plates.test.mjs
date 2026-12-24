@@ -485,4 +485,487 @@ describe('Orca WASM Engine Multiple Plates Test Suite', () => {
     assert.equal((await core.call('getWipeTowerPreview', { plateIndex: 1 })).enabled, false, 'disabled tower');
   });
 
+  test('deletePlate parks its objects off the plates and renumbers per-plate data', async () => {
+    let plates = await core.call('listPlates');
+    while (plates.length > 1) plates = await core.call('deletePlate', { plateIndex: plates.length - 1, deleteObjects: true });
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    await core.call('addPlate');
+    plates = await core.call('addPlate');
+    const [{ id: objectId, instances: [first] }] = await core.call('listObjects');
+    const ids = [first.id];
+    for (let i = 1; i < 3; i++) ids.push((await core.call('duplicateInstance', { objectId, instanceId: first.id })).instanceId);
+    for (const [i, instanceId] of ids.entries()) {
+      await core.call('setInstanceTransform', { objectId, instanceId, offset: [plates[i].origin[0] + 100, plates[i].origin[1] + 100, 10] });
+      await core.call('setLayerEvents', { plateIndex: i, events: [{ printZ: i + 1, type: 'pause' }] });
+    }
+    await core.call('setOptions', { options: { wipe_tower_x: '50,60,70' } });
+
+    plates = await core.call('deletePlate', { plateIndex: 1, deleteObjects: false });
+
+    const eventZ = async plateIndex => (await core.call('getLayerEvents', { plateIndex })).events.map(event => event.printZ);
+    assert.deepEqual([await eventZ(0), await eventZ(1), await eventZ(2)], [[1], [3], []]);
+    assert.equal((await core.call('getConfig')).wipe_tower_x, '50,70');
+
+    const instances = (await core.call('listObjects'))[0].instances;
+    const onPlate = ({ offset }, plate) => offset[0] >= plate.origin[0] && offset[0] <= plate.origin[0] + 256 &&
+      offset[1] >= plate.origin[1] && offset[1] <= plate.origin[1] + 256;
+    const parked = instances.find(instance => instance.id === ids[1]);
+    assert.ok(plates.every(plate => !onPlate(parked, plate)), `deleted plate's object is off every plate: ${parked.offset}`);
+    for (const [index, id] of [[0, ids[0]], [1, ids[2]]]) {
+      const { offset } = instances.find(instance => instance.id === id);
+      assert.deepEqual([offset[0] - plates[index].origin[0], offset[1] - plates[index].origin[1]], [100, 100]);
+    }
+  });
+
+  test('deleting a plate leaves the other towers where they were', async () => {
+    let plates = await core.call('listPlates');
+    while (plates.length < 3) plates = await core.call('addPlate');
+    while (plates.length > 3) plates = await core.call('deletePlate', { plateIndex: plates.length - 1, deleteObjects: true });
+    // The third plate has no position of its own and prints its tower where the first one does.
+    await core.call('setOptions', { options: { wipe_tower_x: '110,200', wipe_tower_y: '113,160' } });
+    await core.call('deletePlate', { plateIndex: 0, deleteObjects: true });
+    const config = await core.call('getConfig');
+    assert.deepEqual([config.wipe_tower_x, config.wipe_tower_y], ['200,110', '160,113']);
+  });
+
+  // Empties the project down to one plate holding one cube at (100, 100).
+  async function oneCube() {
+    let plates = await core.call('listPlates');
+    while (plates.length > 1) plates = await core.call('deletePlate', { plateIndex: plates.length - 1, deleteObjects: true });
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    const [{ id: objectId, instances: [{ id }] }] = await core.call('listObjects');
+    await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [100, 100, 10] });
+    return { objectId, id };
+  }
+
+  async function cubeOn(objectId, sourceId, plate, x = 100, y = 100) {
+    const { instanceId } = await core.call('duplicateInstance', { objectId, instanceId: sourceId });
+    await core.call('setInstanceTransform', { objectId, instanceId, offset: [plate.origin[0] + x, plate.origin[1] + y, 10] });
+  }
+
+  const members = async () => (await core.call('listPlates')).map(plate => plate.instances.length);
+
+  test('an object off every plate stays off every plate', async () => {
+    const { objectId, id } = await oneCube();
+    await cubeOn(objectId, id, (await core.call('addPlate'))[1]);
+    await core.call('deletePlate', { plateIndex: 1 });
+    assert.deepEqual(await members(), [1]);
+    await core.call('addPlate');
+    assert.deepEqual(await members(), [1, 0]);
+    await core.call('duplicatePlate', { plateIndex: 0 });
+    assert.deepEqual(await members(), [1, 0, 1]);
+    await core.call('saveProject', { path: '/out/parked.3mf' });
+    await core.call('openProject', { path: '/out/parked.3mf' });
+    assert.deepEqual(await members(), [1, 0, 1]);
+    assert.equal((await core.call('listObjects')).reduce((count, object) => count + object.instances.length, 0), 3);
+  });
+
+  test('deleting a plate with its objects keeps the others on their plates', async () => {
+    const { objectId, id } = await oneCube();
+    await core.call('addPlate');
+    for (const plate of (await core.call('addPlate')).slice(1)) await cubeOn(objectId, id, plate);
+    const plates = await core.call('deletePlate', { plateIndex: 0, deleteObjects: true });
+    assert.deepEqual(plates.map(plate => plate.instances.length), [1, 1]);
+    const [{ instances }] = await core.call('listObjects');
+    for (const plate of plates) {
+      const { offset } = instances.find(instance => instance.id === plate.instances[0].instanceId);
+      assert.deepEqual([Math.round(offset[0] - plate.origin[0]), Math.round(offset[1] - plate.origin[1])], [100, 100]);
+    }
+  });
+
+  test('a bed centred on the origin keeps each instance on its own plate', async () => {
+    const { printable_area } = await core.call('getConfig');
+    await core.call('setOptions', { options: { printable_area: '-150x-150,150x-150,150x150,-150x150' } });
+    const { objectId, id } = await oneCube();
+    await cubeOn(objectId, id, (await core.call('addPlate'))[1], -100, 0);
+    assert.deepEqual(await members(), [1, 1]);
+    await core.call('setOptions', { options: { printable_area } });
+  });
+
+  test('a smooth timelapse prints a tower with one filament, and preview, copies and slicing see it', async () => {
+    await core.call('selectPresets', { printer: 'Bambu Lab X1 Carbon 0.4 nozzle', process: '0.20mm Standard @BBL X1C',
+      filaments: ['Bambu PLA Basic @BBL X1C'] });
+    await core.call('setOptions', { options: { enable_prime_tower: '1', timelapse_type: '1', prime_tower_width: '20',
+      prime_tower_brim_width: '0', wipe_tower_x: '110', wipe_tower_y: '113', wipe_tower_rotation_angle: '0' } });
+    const { objectId, id } = await oneCube();
+    await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [120, 100, 10] });
+    const tower = await core.call('getWipeTowerPreview', { plateIndex: 0 });
+    assert.equal(tower.enabled, true);
+    const { instanceId } = await core.call('duplicateInstance', { objectId, instanceId: id });
+    const [x, y] = (await core.call('listObjects'))[0].instances.find(i => i.id === instanceId).offset;
+    assert.ok(x + 10 <= tower.x || x - 10 >= tower.x + tower.width || y + 10 <= tower.y || y - 10 >= tower.y + tower.depth,
+      `copy at ${x},${y} stands on the tower`);
+    // Off the bed, the tower is brought back before slicing, as the preview shows it.
+    await core.call('setOptions', { options: { wipe_tower_x: '300' } });
+    const moved = await core.call('getWipeTowerPreview', { plateIndex: 0 });
+    await core.call('slice', { plateIndex: 0, outPath: '/out/smooth.gcode', threads: 2 });
+    const [, sliced] = /^; wipe_tower_x = ([\d.]+)/m.exec(new TextDecoder().decode(core.readFile('/out/smooth.gcode')));
+    assert.equal(Number(sliced), Math.round(moved.x * 1000) / 1000);
+  });
+
+  test('a taller copy on another plate leaves the prime tower of this plate where it stands', async () => {
+    await core.call('resetOptions');
+    await core.call('selectPresets', { printer: 'Bambu Lab X1 Carbon 0.4 nozzle', process: '0.20mm Standard @BBL X1C',
+      filaments: ['Bambu PLA Basic @BBL X1C'] });
+    await core.call('setOptions', { options: { enable_prime_tower: '1', timelapse_type: '1', prime_tower_width: '20',
+      prime_tower_brim_width: '0', wipe_tower_x: '205', wipe_tower_y: '248', wipe_tower_rotation_angle: '0' } });
+    const { objectId, id } = await oneCube();
+    await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [215, 211, 10] });
+    const alone = await core.call('getWipeTowerPreview', { plateIndex: 0 });
+    const second = (await core.call('addPlate'))[1];
+    const { instanceId } = await core.call('duplicateInstance', { objectId, instanceId: id });
+    await core.call('setInstanceTransform', { objectId, instanceId, offset: [second.origin[0] + 130, second.origin[1] + 130, 60], scale: [1, 1, 6] });
+    assert.deepEqual(await core.call('getWipeTowerPreview', { plateIndex: 0 }), alone);
+    assert.equal((await core.call('getWipeTowerPreview', { plateIndex: 1 })).height, 120);
+  });
+
+  test('the preview shows a tower for a second filament that a feature or a height range prints', async () => {
+    await core.call('resetOptions');
+    await core.call('selectPresets', { printer: 'Bambu Lab X1 Carbon 0.4 nozzle', process: '0.20mm Standard @BBL X1C',
+      filaments: ['Bambu PLA Basic @BBL X1C', 'Bambu PLA Matte @BBL X1C'] });
+    await core.call('setOptions', { options: { enable_prime_tower: '1' } });
+    const { objectId } = await oneCube();
+    const enabled = async () => (await core.call('getWipeTowerPreview', { plateIndex: 0 })).enabled;
+    assert.equal(await enabled(), false);
+    for (const key of ['outer_wall_filament_id', 'sparse_infill_filament_id', 'top_surface_filament_id', 'support_filament']) {
+      await core.call('setOptions', { options: { [key]: '2', enable_support: key === 'support_filament' ? '1' : '0' } });
+      assert.equal(await enabled(), true, key);
+      await core.call('setOptions', { options: { [key]: '0', enable_support: '0' } });
+      assert.equal(await enabled(), false, `${key} back to the object's filament`);
+    }
+    await core.call('setLayerRanges', { objectId, ranges: [{ minZ: 3, maxZ: 7, config: { extruder: '2' } }] });
+    assert.equal(await enabled(), true, 'height range');
+  });
+
+  test('a smooth timelapse with one filament slices again and again on a single extruder printer', async () => {
+    await core.call('resetOptions');
+    await core.call('selectPresets', { printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron',
+      filaments: ['Generic PLA @System'] });
+    await core.call('setOptions', { options: { enable_prime_tower: '1', timelapse_type: '1' } });
+    for (let n = 0; n < 8; n++) {
+      const { objectId, id } = await oneCube();
+      await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [110 + n, 130, 10] });
+      assert.equal((await core.slice({ plateIndex: 0, outPath: '/out/timelapse.gcode', threads: 2 })).layers, 100);
+    }
+  });
+
+  test('a slice without a plate index does not read the plates of an earlier model', async () => {
+    await core.call('resetOptions');
+    await core.call('selectPresets', { printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron',
+      filaments: ['Generic PLA @System'] });
+    await core.call('setOptions', { options: { enable_prime_tower: '1' } });
+    const { objectId } = await oneCube();
+    for (let n = 0; n < 30; n++) await core.call('cloneObject', { objectId });
+    await core.call('arrange', {});
+    await core.call('listPlates'); // the plate now lists all of them
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    assert.equal((await core.slice({ outPath: '/out/stale.gcode', threads: 2 })).layers, 100);
+  });
+
+  async function twoFilaments(options, more = []) {
+    await core.call('resetOptions');
+    await core.call('selectPresets', { printer: 'Bambu Lab X1 Carbon 0.4 nozzle', process: '0.20mm Standard @BBL X1C',
+      filaments: ['Bambu PLA Basic @BBL X1C', 'Bambu PLA Matte @BBL X1C', ...more] });
+    await core.call('setOptions', { options: { enable_prime_tower: '1', prime_tower_width: '25', prime_tower_brim_width: '2',
+      wipe_tower_wall_type: 'rectangle', wipe_tower_x: '35', wipe_tower_y: '100', curr_bed_type: 'Textured PEI Plate',
+      brim_type: 'no_brim', ...options } });
+  }
+  const offTower = (tower, [x, y], half) =>
+    x + half <= tower.x || x - half >= tower.x + tower.width || y + half <= tower.y || y - half >= tower.y + tower.depth;
+
+  test('overlapping modifiers show the tower they need, and a copy stays off it', async () => {
+    await twoFilaments({ sparse_infill_density: '0%' });
+    const { objectId, id } = await oneCube();
+    await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [42, 84, 6], scale: 0.6 });
+    // The second modifier prints infill with filament 2 only where the first one gives it infill to print.
+    for (const [x, options] of [[8, { sparse_infill_density: '35%' }], [13, { sparse_infill_filament_id: '2' }]]) {
+      const { volumeId } = await core.call('addVolume', { objectId, type: 'modifier', shape: 'cube', size: [18, 24, 24], offset: [x, 10, 10] });
+      await core.call('setObjectConfig', { objectId, volumeId, options });
+    }
+    const tower = await core.call('getWipeTowerPreview', { plateIndex: 0 });
+    assert.equal(tower.enabled, true);
+    const { instanceId } = await core.call('duplicateInstance', { objectId, instanceId: id });
+    const { offset } = (await core.call('listObjects'))[0].instances.find(instance => instance.id === instanceId);
+    assert.ok(offTower(tower, offset, 6), `copy at ${offset} stands on the tower`);
+  });
+
+  test('printing by object, preview and print agree that copies of one object get no tower', async () => {
+    await twoFilaments({ outer_wall_filament_id: '2', print_sequence: 'by object' });
+    const { objectId, id } = await oneCube();
+    await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [105, 130, 6], scale: 0.6 });
+    const { instanceId } = await core.call('duplicateInstance', { objectId, instanceId: id });
+    for (const scale of [0.6, 0.7]) {
+      await core.call('setInstanceTransform', { objectId, instanceId, offset: [188, 130, 10 * scale], scale });
+      assert.equal((await core.call('getWipeTowerPreview', { plateIndex: 0 })).enabled, false, `copy at ${scale}`);
+      await core.call('slice', { plateIndex: 0, outPath: '/out/sequential.gcode', threads: 2 });
+      assert.match(new TextDecoder().decode(core.readFile('/out/sequential.gcode')), /^; enable_prime_tower = 0/m, `copy at ${scale}`);
+    }
+    await core.call('setOptions', { options: { print_sequence: 'by layer' } });
+    assert.equal((await core.call('getWipeTowerPreview', { plateIndex: 0 })).enabled, true);
+  });
+
+  async function previewShowsWhatPrints(name) {
+    const { enabled } = await core.call('getWipeTowerPreview', { plateIndex: 0 });
+    await core.call('slice', { plateIndex: 0, outPath: '/out/agree.gcode', threads: 2 });
+    assert.match(new TextDecoder().decode(core.readFile('/out/agree.gcode')), /^; FEATURE: Prime tower/m, `${name}: printed`);
+    assert.equal(enabled, true, `${name}: previewed`);
+  }
+
+  test('the preview measures a copy with the shrinkage compensation it prints with', async () => {
+    await twoFilaments({ filament_shrinkage_compensation_z: '98%,98%' });
+    const { objectId, id } = await oneCube();
+    await core.call('setLayerRanges', { objectId, ranges: [{ minZ: 12.1, maxZ: 15, config: { outer_wall_filament_id: '2' } }] });
+    // 12 mm tall, and 12.24 mm as sliced, so the range reaches it.
+    await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [105, 130, 6], scale: 0.6 });
+    await previewShowsWhatPrints('a height range just above the copy');
+  });
+
+  test('the preview sees a filament that only the taller copy of a part reaches', async () => {
+    await twoFilaments({});
+    const { objectId, id } = await oneCube();
+    await core.call('setLayerRanges', { objectId, ranges: [{ minZ: 14, maxZ: 18, config: { outer_wall_filament_id: '2' } }] });
+    await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [105, 130, 6], scale: 0.6 });
+    const { instanceId } = await core.call('duplicateInstance', { objectId, instanceId: id });
+    await core.call('setInstanceTransform', { objectId, instanceId, offset: [188, 130, 10], scale: 1 });
+    // The preview alone: a tower is refused at the slice for copies of different height under height ranges.
+    assert.equal((await core.call('getWipeTowerPreview', { plateIndex: 0 })).enabled, true);
+  });
+
+  // One part of two boxes above each other, 0 to 3 and 9 to 20 mm high.
+  function gappedPart() {
+    const cube = fs.readFileSync(path.join(repoRoot, 'tests/data/20mm_cube.obj'), 'utf8').trim().split('\n');
+    const box = (bottom, top, first) => cube.map((line) => {
+      const [kind, ...values] = line.trim().split(/\s+/);
+      if (kind === 'v') return `v ${values[0]} ${values[1]} ${Number(values[2]) ? top : bottom}`;
+      return kind === 'f' ? `f ${values.map((index) => Number(index) + first).join(' ')}` : '';
+    }).join('\n');
+    return strToU8(`${box(0, 3, 0)}\n${box(9, 20, 8)}\n`);
+  }
+
+  for (const [order, mirrored] of [['first', 0], ['second', 1]]) {
+    test(`the preview sees a filament that only the ${order} copy, mirrored in Z, of a part reaches`, async () => {
+      await twoFilaments({});
+      await oneCube();
+      core.writeFile('/models/gapped.obj', gappedPart());
+      await core.call('loadModel', { path: '/models/gapped.obj' });
+      const [{ id: objectId, instances: [{ id }] }] = await core.call('listObjects');
+      // Turned over, the part has material where it has its gap the right way up.
+      await core.call('setLayerRanges', { objectId, ranges: [{ minZ: 3, maxZ: 4, config: { outer_wall_filament_id: '2' } }] });
+      const { instanceId } = await core.call('duplicateInstance', { objectId, instanceId: id });
+      const copies = [id, instanceId];
+      for (const [index, x] of [105, 188].entries())
+        await core.call('setInstanceTransform', { objectId, instanceId: copies[index], offset: [x, 130, 0], scale: 0.6 });
+      await core.call('mirrorInstance', { objectId, instanceId: copies[mirrored], axis: 2 });
+      await previewShowsWhatPrints(`the ${order} copy mirrored`);
+    });
+  }
+
+  test('a repeated or edited slice compensates shrinkage as a first slice does', async () => {
+    // The tower's filament shrinks unlike the others, so the copy is compensated only when no tower is asked for.
+    const load = async (outerWall) => {
+      await twoFilaments({ wipe_tower_filament: '3', filament_shrinkage_compensation_z: '98%,98%,100%',
+        outer_wall_filament_id: outerWall }, ['Bambu PLA Basic @BBL X1C']);
+      const { objectId, id } = await oneCube();
+      await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [105, 130, 6], scale: 0.6 });
+      return objectId;
+    };
+    const slice = async () => {
+      const { layers, filamentMm } = await core.call('slice', { plateIndex: 0, outPath: '/out/repeat.gcode', threads: 2 });
+      return { layers, filamentMm };
+    };
+    await load('2');
+    const fresh = await slice();
+    assert.deepEqual(await slice(), fresh, 'sliced again');
+
+    await load('1');
+    await slice();
+    await core.call('setOptions', { options: { outer_wall_filament_id: '2' } });
+    assert.deepEqual(await slice(), fresh, 'sliced after an edit');
+
+    // Compensated, the copy would reach this range, and the second filament would call for a tower.
+    const objectId = await load('1');
+    await core.call('setLayerRanges', { objectId, ranges: [{ minZ: 12.1, maxZ: 15, config: { outer_wall_filament_id: '2' } }] });
+    const first = await slice();
+    for (const again of [2, 3]) assert.deepEqual(await slice(), first, `slice ${again} with a range above the copy`);
+  });
+
+  test('the preview leaves out the copies the slice leaves out', async () => {
+    // By object, a tower prints for one copy only.
+    await twoFilaments({ outer_wall_filament_id: '2', print_sequence: 'by object' });
+    const { objectId, id } = await oneCube();
+    await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [105, 130, 6], scale: 0.6 });
+    const { instanceId } = await core.call('duplicateInstance', { objectId, instanceId: id });
+    // Turned by 45 degrees at the bed's corner, the box around the copy reaches the bed and the copy does not.
+    await core.call('setInstanceTransform', { objectId, instanceId, offset: [-6, -14.5, 6], rotation: [0, 0, Math.PI / 4], scale: 0.6 });
+    await previewShowsWhatPrints('a copy beside the corner');
+  });
+
+  test('a copy off the plate does not move the tower of the slice from where the preview shows it', async () => {
+    await twoFilaments({ outer_wall_filament_id: '2', print_sequence: 'by object', wipe_tower_x: '105', wipe_tower_y: '250' });
+    const { objectId, id } = await oneCube();
+    await core.call('setInstanceTransform', { objectId, instanceId: id, offset: [105, 60, 6], scale: 0.6 });
+    const { instanceId } = await core.call('duplicateInstance', { objectId, instanceId: id });
+    // Beside the bed's corner, and tall: a tower sized for it would need more room at the bed's far edge.
+    await core.call('setInstanceTransform', { objectId, instanceId, offset: [-6, -14.5, 90], rotation: [0, 0, Math.PI / 4], scale: [0.6, 0.6, 9] });
+    const tower = await core.call('getWipeTowerPreview', { plateIndex: 0 });
+    await core.call('slice', { plateIndex: 0, outPath: '/out/placed.gcode', threads: 2 });
+    const gcode = new TextDecoder().decode(core.readFile('/out/placed.gcode'));
+    for (const axis of ['x', 'y'])
+      assert.ok(Math.abs(Number(gcode.match(new RegExp(`^; wipe_tower_${axis} = ([\\d.]+)`, 'm'))[1]) - tower[axis]) < 0.01,
+        `${axis}: previewed ${tower[axis]}, sliced ${gcode.match(new RegExp(`^; wipe_tower_${axis} = .*$`, 'm'))[0]}`);
+  });
+
+  test('merging after an object was deleted goes by the plates as they are', async () => {
+    const { objectId } = await oneCube();
+    const second = (await core.call('addPlate'))[1];
+    const ids = [];
+    for (const x of [80, 130]) {
+      await core.call('addModel', { path: '/models/cube.obj' });
+      const object = (await core.call('listObjects')).at(-1);
+      await core.call('setInstanceTransform', { objectId: object.id, instanceId: object.instances[0].id,
+        offset: [second.origin[0] + x, second.origin[1] + 100, 10] });
+      ids.push(object.id);
+    }
+    await core.call('listPlates');
+    await core.call('deleteObject', { objectId });
+    await core.call('mergeObjects', { objectIds: ids });
+    assert.deepEqual(await members(), [0, 1]);
+  });
+
+  // Random edits of objects and plates. Afterwards each plate must preview and slice as in a project made anew with
+  // the same layout. ORCA_RANDOM_SEQUENCES=200 makes it a long run.
+  test('random edits of objects and plates leave nothing stale', async () => {
+    let seed = Number(process.env.ORCA_RANDOM_SEED || 1);
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    const pick = (list) => list[Math.floor(random() * list.length)];
+    const spots = [70, 130, 190].flatMap(x => [60, 120, 180].map(y => [x, y]));
+    const origin = (index, count) => {
+      const root = Math.sqrt(count), columns = root > Math.round(root) ? Math.round(root) + 1 : Math.round(root);
+      return [(index % columns) * 307.2, -Math.floor(index / columns) * 307.2];
+    };
+    const objects = () => core.call('listObjects');
+    const trap = /out of bounds|unreachable|table index|null function|Aborted/;
+    // One added cube on one plate. loadModel would place its mesh otherwise than addModel does.
+    const addedCube = async () => {
+      const { objectId } = await oneCube();
+      await core.call('addModel', { path: '/models/cube.obj' });
+      await core.call('deleteObject', { objectId });
+    };
+
+    async function print(count) {
+      const found = [];
+      for (let plate = 0; plate < count; plate++) {
+        const tower = await core.call('getWipeTowerPreview', { plateIndex: plate });
+        let moves;
+        try {
+          await core.call('slice', { plateIndex: plate, outPath: '/out/random.gcode', threads: 2 });
+          moves = new TextDecoder().decode(core.readFile('/out/random.gcode')).split('\n').filter(line => /^G[0-3] /.test(line));
+        } catch (error) {
+          assert.doesNotMatch(error.message, trap);
+          moves = 'refused'; // an empty plate, say
+        }
+        found.push({ tower, moves });
+      }
+      return found;
+    }
+
+    for (let run = Number(process.env.ORCA_RANDOM_SEQUENCES || 2); run > 0; run--) {
+      const steps = [`seed ${seed}`];
+      await twoFilaments({ prime_tower_width: '60', wipe_tower_x: '35', wipe_tower_y: '250' });
+      await addedCube();
+      let plates = 1;
+      const place = async (plate, object, instance) => {
+        const [x, y] = pick(spots), [dx, dy] = origin(plate, plates);
+        await core.call('setInstanceTransform', { objectId: object.id, instanceId: instance.id, offset: [dx + x, dy + y, 10],
+          scale: [1, 1, pick([1, 1, 3, 8])] });
+      };
+      const add = async () => {
+        await core.call('addModel', { path: '/models/cube.obj' });
+        const object = (await objects()).at(-1);
+        if (random() < 0.5)
+          await core.call('setObjectConfig', { objectId: object.id, options: { outer_wall_filament_id: '2' } });
+        await place(Math.floor(random() * plates), object, object.instances[0]);
+      };
+
+      for (let step = 0; step < 16; step++) {
+        const list = await objects();
+        if (!list.length) { await add(); continue; }
+        const object = pick(list), instance = pick(object.instances), plate = Math.floor(random() * plates);
+        const kind = pick(['add', 'clone', 'duplicate', 'delete', 'deleteObject', 'move', 'move', 'addPlate', 'duplicatePlate',
+          'deletePlate', 'deletePlate', 'slice']);
+        steps.push(`${kind} ${plate}`);
+        if (kind === 'add') await add();
+        else if (kind === 'clone') await core.call('cloneObject', { objectId: object.id });
+        else if (kind === 'duplicate') await core.call('duplicateInstance', { objectId: object.id, instanceId: instance.id });
+        else if (kind === 'delete') await core.call('deleteInstances', { instances: [{ objectId: object.id, instanceId: instance.id }] });
+        else if (kind === 'deleteObject') await core.call('deleteObject', { objectId: object.id });
+        else if (kind === 'move') await place(plate, object, instance);
+        else if (kind === 'addPlate' && plates < 4) plates = (await core.call('addPlate')).length;
+        else if (kind === 'duplicatePlate' && plates < 4) plates = (await core.call('duplicatePlate', { plateIndex: plate })).length;
+        else if (kind === 'deletePlate' && plates > 1)
+          plates = (await core.call('deletePlate', { plateIndex: plate, deleteObjects: random() < 0.7 })).length;
+        else if (kind === 'slice') {
+          try { await core.call('slice', { plateIndex: plate, outPath: '/out/random.gcode', threads: 2 }); }
+          catch (error) { assert.doesNotMatch(error.message, trap, steps.join(', ')); }
+        }
+      }
+      if (!(await objects()).length) await add();
+
+      const live = await print(plates);
+      const members = async () => {
+        const list = await objects();
+        const index = new Map(list.flatMap((o, i) => o.instances.map((instance, j) => [`${o.id}/${instance.id}`, `${i}/${j}`])));
+        return (await core.call('listPlates')).map(p => p.instances.map(ref => index.get(`${ref.objectId}/${ref.instanceId}`)));
+      };
+      const layout = await objects(), membership = await members();
+      const settings = (await core.call('getObjectTree')).objects.map(o => o.config?.outer_wall_filament_id);
+      const { wipe_tower_x, wipe_tower_y } = await core.call('getConfig');
+
+      // The same layout from nothing.
+      await twoFilaments({ prime_tower_width: '60' });
+      await addedCube();
+      while ((await core.call('listPlates')).length < plates) await core.call('addPlate');
+      for (const [i, source] of layout.entries()) {
+        if (i) await core.call('addModel', { path: '/models/cube.obj' });
+        const object = (await objects())[i];
+        if (settings[i]) await core.call('setObjectConfig', { objectId: object.id, options: { outer_wall_filament_id: settings[i] } });
+        const ids = [object.instances[0].id];
+        while (ids.length < source.instances.length)
+          ids.push((await core.call('duplicateInstance', { objectId: object.id, instanceId: ids[0] })).instanceId);
+        for (const [j, { offset, scale }] of source.instances.entries())
+          await core.call('setInstanceTransform', { objectId: object.id, instanceId: ids[j], offset, scale });
+      }
+      await core.call('setOptions', { options: { wipe_tower_x, wipe_tower_y } });
+      assert.deepEqual(await members(), membership, steps.join(', '));
+      assert.deepEqual(await print(plates), live, steps.join(', '));
+    }
+  });
+
+  // Two objects on the first plate, one of them with a second copy on the second plate, beside a third object.
+  // Removing the first plate's objects shifts the indices, and placing the towers must not use the old ones.
+  // Last in the file: an old index traps a thread, and the engine answers nothing afterwards.
+  test('deleting a plate with its objects reads no old index when it places the towers', { timeout: 60_000 }, async () => {
+    await core.call('resetOptions');
+    await core.call('selectPresets', { printer: 'Bambu Lab X1 Carbon 0.4 nozzle', process: '0.20mm Standard @BBL X1C',
+      filaments: ['Bambu PLA Basic @BBL X1C'] });
+    await core.call('setOptions', { options: { enable_prime_tower: '1', timelapse_type: '1' } });
+    // The old index reads past a vector, which traps or not by what lies there: a few rounds of it.
+    for (let round = 0; round < 8; round++) {
+      await oneCube();
+      await core.call('addModel', { path: '/models/cube.obj' });
+      await core.call('addModel', { path: '/models/cube.obj' });
+      const plates = await core.call('addPlate');
+      const [cap, hinge, base] = await core.call('listObjects');
+      const { instanceId: copy } = await core.call('duplicateInstance', { objectId: hinge.id, instanceId: hinge.instances[0].id });
+      for (const [object, plate, x] of [[cap, 0, 65], [hinge, 0, 115], [base, 1, 160]])
+        await core.call('setInstanceTransform', { objectId: object.id, instanceId: object.instances[0].id,
+          offset: [plates[plate].origin[0] + x, 110, 0] });
+      await core.call('setInstanceTransform', { objectId: hinge.id, instanceId: copy,
+        offset: [plates[1].origin[0] + 75, 110, 0], scale: [1, 1, 1.5] });
+      await core.call('listPlates');
+      const left = await core.call('deletePlate', { plateIndex: 0, deleteObjects: true });
+      assert.deepEqual(left.map(plate => plate.instances.length), [2]);
+    }
+  });
+
 });

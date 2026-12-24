@@ -5,10 +5,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
+import { clickTool } from './lib/ui.mjs';
 
-const port = 5282;
+const port = Number(process.env.PORT || 5282);
 const shots = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../build/tests-app');
 fs.mkdirSync(shots, { recursive: true });
 
@@ -41,7 +42,7 @@ const world = (page, local) => page.evaluate(([lx, ly]) => {
 const screen = (page, [x, y]) => page.evaluate(([x, y, z]) => {
   const s = window.__plateScene, v = new (s.camera.position.constructor)(x, y, z).project(s.camera), r = s.renderer.domElement.getBoundingClientRect();
   const sx = r.x + (v.x + 1) * r.width / 2, sy = r.y + (1 - v.y) * r.height / 2;
-  if (document.elementFromPoint(sx, sy) !== s.renderer.domElement) throw new Error(`point ${x},${y} is covered`);
+  if (document.elementFromPoint(sx, sy) !== s.renderer.domElement) throw new Error(`point ${x},${y} is covered, camera ${s.camera.position.toArray().map(Math.round)}, target ${s.orbitControls.target.toArray().map(Math.round)}`);
   return { x: sx, y: sy };
 }, [x, y, Z]);
 
@@ -91,15 +92,15 @@ async function suite() {
     });
     const original = await packed(page);
     assert.equal(original.instances, 2);
-    await page.evaluate(([{ centre }, Z]) => {
-      const s = window.__plateScene, m = s.getSelectedMesh();
+    await page.evaluate(([{ object, second, centre }, Z]) => {
+      const s = window.__plateScene, m = s.objectMeshes.get(`${object}_${second}`);
       m.userData.tubeCentre = centre;
       s.orbitControls.target.set(m.position.x, m.position.y, Z);
       s.camera.position.set(m.position.x + 15, m.position.y - 45, Z + 120);
       s.camera.lookAt(s.orbitControls.target); s.orbitControls.update();
     }, [ids, Z]);
 
-    await page.click('#tool-cut-btn');
+    await clickTool(page, '#tool-cut-btn');
     await page.waitForSelector('#cut-tool-panel');
     await page.fill('#cut-z-input', String(Z));
     await page.waitForFunction((z) => window.__cutStore.getState().section?.length > 0 && window.__plateScene.cutPreview.plane.position.z === z, Z);
@@ -191,16 +192,18 @@ async function suite() {
         min[2] < Z + 0.5 && max[2] > Z - 0.5), `${label} connector is cut where previewed (${JSON.stringify(engineConnectors)})`);
     }
     await page.click('#cut-cancel-btn');
-    const lower = await page.evaluate((z) => {
+    const halves = await page.evaluate(() => {
       const s = window.__plateScene;
-      for (const m of s.objectMeshes.values()) {
+      return [...s.objectMeshes.values()].map((m) => {
         m.updateMatrixWorld(true);
         const box = new (s.selectionBounds.constructor)().setFromObject(m);
-        if (Math.abs(box.max.z - z) < 0.05 && box.min.z < 0.05 && Math.abs(m.position.x - s.orbitControls.target.x) < 40) return true;
-      }
-      return false;
-    }, Z);
-    assert.ok(lower, 'lower half of the cut instance stays in place below the plane');
+        return { x: m.position.x, y: m.position.y, bottom: box.min.z, top: box.max.z };
+      });
+    });
+    const cutAt = await page.evaluate(() => { const [x, y] = window.__platesStore.getState().plates[1].origin; return { x: x + 150, y: y + 150 }; });
+    // As on desktop, the halves rest on the bed at the first copy, so this copy may end above it.
+    assert.ok(halves.some((h) => Math.abs(h.top - h.bottom - Z) < 0.1 && Math.hypot(h.x - cutAt.x, h.y - cutAt.y) < 1),
+      `the lower half of the cut instance stays in its place: ${JSON.stringify({ cutAt, halves })}`);
 
     await page.evaluate(() => window.__historyStore.getState().undo());
     await page.waitForFunction(() => window.__plateStore.getState().objects.length === 1);

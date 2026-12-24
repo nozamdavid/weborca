@@ -19,13 +19,7 @@ import { startServer, stopServer } from './lib/dist.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
 const PORT = Number(process.env.PORT || 5067);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -261,7 +255,7 @@ async function main() {
   try {
     await startServer(PORT, 'canvas-contextmenu');
     await runBrowserSuite(chromium, 'chromium');
-    await runBrowserSuite(firefox, 'firefox');
+    if (process.env.SKIP_FIREFOX !== '1') await runBrowserSuite(firefox, 'firefox');
     console.log('\n==================================================');
     console.log('All 3D Viewer Context Menu browser tests passed on Chromium and Firefox!');
     console.log('==================================================');

@@ -98,4 +98,80 @@ describe('Engine getPresetConfig', () => {
     await assert.rejects(core.call('getPresetConfig', { kind: 'process', name: 'No such preset' }), /Unknown process preset/);
     await assert.rejects(core.call('getPresetConfig', { kind: 'nope', name: 'x' }), /Unknown preset kind/);
   });
+
+  test('one variant of a value stored once can be read, changed and reset', async () => {
+    const key = 'outer_wall_speed';
+    await core.call('selectPresets', { printer: 'Bambu Lab H2D 0.4 nozzle', process: '0.20mm Standard @BBL H2D',
+      filaments: ['Bambu PLA Basic @BBL H2D'] });
+    const [, second] = (await core.call('getConfig', {}))[key].split(',');
+    await core.call('setOption', { key, value: '25' });
+    assert.equal((await core.call('getOption', { key, layoutIndex: 1 })).value, '25');
+    await assert.rejects(core.call('getOption', { key, layoutIndex: 2 }), /Invalid layout index/);
+    assert.equal((await core.call('setOption', { key, value: '55', layoutIndex: 1 })).success, true);
+    assert.equal((await core.call('getConfig', {}))[key], '25,55');
+    await core.call('setOption', { key, value: '25' });
+    await core.call('resetOptions', { key, layoutIndex: 1 });
+    assert.equal((await core.call('getConfig', {}))[key], `25,${second}`);
+    // A batch that changes the nozzle count and the speeds is judged by the printer it makes.
+    await core.call('selectPresets', { printer: 'Bambu Lab X1 Carbon 0.4 nozzle', process: '0.20mm Standard @BBL X1C',
+      filaments: ['Bambu PLA Basic @BBL X1C'] });
+    assert.deepEqual((await core.call('setOptions', { options: { nozzle_diameter: '0.4,0.4', [key]: '40,50' } })).errors, []);
+    assert.equal((await core.call('getConfig', {}))[key], '40,50');
+    await core.call('resetOptions', {});
+  });
+
+  // Desktop saves a preset with one value per nozzle variant: an X1 Carbon holds 2, an H2D 7.
+  test('a system preset\'s own values, normalized with its name, are accepted and change nothing', async () => {
+    const identity = ['inherits', 'printer_settings_id', 'print_settings_id', 'compatible_printers', 'compatible_printers_condition'];
+    for (const [printer, first, filament] of [
+      ['Bambu Lab X1 Carbon 0.4 nozzle', '0.20mm Standard @BBL X1C', 'Bambu PLA Basic @BBL X1C'],
+      ['Bambu Lab H2D 0.4 nozzle', '0.20mm Standard @BBL H2D', 'Bambu PLA Basic @BBL H2D'],
+      ['Voron 2.4 300 0.4 nozzle', '0.20mm Standard @Voron', 'Generic PLA @System'],
+    ]) {
+      await core.call('selectPresets', { printer, process: first, filaments: [filament] });
+      const processes = (await core.call('listPresets', { kind: 'process', compatibleOnly: true })).filter(p => p.isSystem && p.isCompatible);
+      assert.ok(processes.length > 3, printer);
+      for (const [kind, name] of [['printer', printer], ...processes.map(p => ['process', p.name])]) {
+        await core.call('selectPresets', { printer, process: kind === 'process' ? name : first, filaments: [filament] });
+        const before = await core.call('getConfig', {});
+        const own = await core.call('getPresetConfig', { kind, name });
+        for (const key of identity) delete own[key];
+        const { options } = await core.call('normalizeOptions', { options: own, preset: { kind, name } });
+        assert.deepEqual((await core.call('setOptions', { options })).errors.filter(e => e.fatal), [], name);
+        assert.deepEqual(await core.call('getConfig', {}), before, name);
+      }
+    }
+  });
+
+  test('each H2D extruder prints with the value of its own nozzle variant', async () => {
+    const printer = 'Bambu Lab H2D 0.4 nozzle', name = '0.20mm Standard @BBL H2D';
+    const filament = 'Bambu PLA Basic @BBL H2D';
+    await core.call('selectPresets', { printer, process: name, filaments: [filament, filament] });
+    core.writeFile('/models/cube.obj', fs.readFileSync(path.join(repoRoot, 'tests/data/20mm_cube.obj')));
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    await core.call('cloneObject', { objectId: (await core.call('listObjects'))[0].id });
+    const objects = await core.call('listObjects');
+    for (const [i, object] of objects.entries())
+      await core.call('setInstanceTransform', { objectId: object.id, instanceId: object.instances[0].id, offset: [100 + 100 * i, 100, 10] });
+    const right = (await core.call('getObjectTree', {})).objects.find(o => o.id === objects[1].id);
+    await core.call('setVolumeExtruder', { objectId: right.id, volumeId: right.volumes[0].id, extruder: 2 });
+    const { options } = await core.call('normalizeOptions', {
+      options: { outer_wall_speed: '60,61,62,70,71,72,73' }, preset: { kind: 'process', name },
+    });
+    assert.equal(options.outer_wall_speed, '60,70');
+    await core.call('setOptions', { options: { ...options, slow_down_for_layer_cooling: '0,0',
+      enable_prime_tower: '0', filament_map_mode: 'Manual', filament_map: '1,2' } });
+    await core.call('slice', { threads: 4, outPath: '/out/h2d.gcode' });
+    let tool, type, layer = 0;
+    const speeds = {};
+    for (const line of new TextDecoder().decode(core.readFile('/out/h2d.gcode')).split('\n')) {
+      tool = /^(T[01])\b/.exec(line)?.[1] ?? tool;
+      if (line.startsWith('; FEATURE: ')) type = line.slice(11);
+      if (line === '; CHANGE_LAYER') layer++;
+      const feed = /^G1 F(\d+)$/.exec(line)?.[1];
+      if (feed && type === 'Outer wall' && layer > 3) (speeds[tool] ??= new Set()).add(feed / 60);
+    }
+    assert.ok(speeds.T0.has(60) && !speeds.T0.has(70), `left ${[...speeds.T0]}`);
+    assert.ok(speeds.T1.has(70) && !speeds.T1.has(60), `right ${[...speeds.T1]}`);
+  });
 });

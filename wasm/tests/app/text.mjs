@@ -6,7 +6,7 @@
  * and font reselect UI elements.
  */
 
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import os from 'node:os';
@@ -31,7 +31,7 @@ if (!fs.existsSync(CYLINDER_MODEL_PATH)) {
   fs.writeFileSync(CYLINDER_MODEL_PATH, obj);
 }
 
-const SCREENSHOT_DIR = path.join(REPO_ROOT, 'wasm/tests/app/screenshots');
+const SCREENSHOT_DIR = path.join(REPO_ROOT, 'wasm/build/tests-app');
 
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
@@ -111,8 +111,12 @@ async function runBrowserTextSuite(browserType, browserName) {
 
     // 4. Open Text Tool via toolbar button
     console.log(`[${browserName}] Opening 3D Text tool...`);
-    const textToolBtn = await page.waitForSelector('#tool-text-btn', { timeout: 5000 });
-    await textToolBtn.click();
+    const openTextTool = async () => {
+      // Narrow canvases move the last tools into the toolbar's "More" menu.
+      if (!await page.locator('#tool-text-btn').isVisible()) await page.click('#tool-more-btn');
+      await page.click('#tool-text-btn');
+    };
+    await openTextTool();
 
     // Verify panel appeared
     await page.waitForSelector('#text-emboss-panel', { timeout: 5000 });
@@ -375,6 +379,14 @@ async function runBrowserTextSuite(browserType, browserName) {
     const liveVol = liveTree.find((v) => v.name === 'UncommittedRollback');
     assert.ok(liveVol, 'Live uncommitted update must reflect in model before close');
 
+    // Characters the font cannot draw are named, and the note goes away with them
+    assert.equal(await page.locator('#text-missing-glyphs').count(), 0);
+    await page.fill('#text-input', 'Orca 日本');
+    await page.waitForFunction(() => document.querySelector('#text-missing-glyphs')?.textContent === 'The font has no glyph for: 日 本', null, { timeout: 5000 });
+    await page.fill('#text-input', 'UncommittedRollback');
+    await page.waitForSelector('#text-missing-glyphs', { state: 'detached', timeout: 5000 });
+    results.push({ name: 'Missing glyphs are named in the panel', pass: true });
+
     // Close panel without committing: must roll back to committed state (OrcaEdit)
     const closeBtn = await page.waitForSelector('#close-text-btn', { timeout: 5000 });
     await closeBtn.click();
@@ -382,18 +394,16 @@ async function runBrowserTextSuite(browserType, browserName) {
       return document.getElementById('text-emboss-panel') === null;
     }, null, { timeout: 5000 });
 
-    const afterRollback = await page.evaluate((objId) => {
-      const tree = window.__objectListStore?.getState();
-      const obj = tree?.objects.find((o) => o.id === objId);
-      return obj ? obj.volumes.map((v) => ({ id: v.id, name: v.name })) : [];
-    }, currentObjIdAfterRedo);
-    const rolledBackVol = afterRollback.find((v) => v.name === 'OrcaEdit');
-    assert.ok(rolledBackVol, 'Uncommitted live edit must roll back to committed OrcaEdit on panel close');
+    // The panel closes at once, and the model follows
+    await page.waitForFunction((objId) => {
+      const obj = window.__objectListStore?.getState().objects.find((o) => o.id === objId);
+      return obj?.volumes.some((v) => v.name === 'OrcaEdit');
+    }, currentObjIdAfterRedo, { timeout: 5000 });
     results.push({ name: 'Uncommitted live edit rolls back on panel close', pass: true });
 
     // 10. Verify custom font upload and font reselect UI elements
     console.log(`[${browserName}] Verifying font reselect and custom upload elements...`);
-    await textToolBtn.click();
+    await openTextTool();
     await page.waitForSelector('#text-emboss-panel', { timeout: 5000 });
 
     const fileInput = await page.waitForSelector('#custom-font-file-input', { state: 'attached', timeout: 5000 });
@@ -443,7 +453,7 @@ async function main() {
     await runBrowserTextSuite(chromium, 'chromium');
 
     // Run Firefox suite
-    await runBrowserTextSuite(firefox, 'firefox');
+    if (process.env.SKIP_FIREFOX !== '1') await runBrowserTextSuite(firefox, 'firefox');
 
     console.log(`\n==================================================`);
     console.log(`All 3D Text Browser Suites Passed on Chromium & Firefox!`);

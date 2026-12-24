@@ -6,7 +6,7 @@ import { createEngineCore } from '../../web/engine-core.js';
 
 const repoRoot = path.resolve(import.meta.dirname, '../../..');
 const modulePath = path.resolve(process.env.ORCA_ENGINE_MODULE ||
-  path.join(repoRoot, 'wasm/build/orca-step-runtime/wasm/engine/orca_engine.mjs'));
+  path.join(repoRoot, 'wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs'));
 const key = 'extruder_printable_area';
 const first = '0x0,100x0,100x100,0x100';
 const second = '100x0,200x0,200x100,100x100';

@@ -1,25 +1,11 @@
-import { spawn, execSync } from 'node:child_process';
-import http from 'node:http';
+import { execSync } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { preview } from '../../../app/node_modules/vite/dist/node/index.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '../../../..');
-
-async function isServerRunning(port) {
-  const url = `http://127.0.0.1:${port}`;
-  return new Promise((resolve) => {
-    const req = http.get(url, (res) => {
-      resolve(res.statusCode === 200 || (process.env.ORCA_ALPHA_GATE_ENABLED === '1' && res.statusCode === 401));
-    });
-    req.on('error', () => resolve(false));
-    req.setTimeout(1000, () => {
-      req.destroy();
-      resolve(false);
-    });
-  });
-}
+export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
+const appDir = path.resolve(repoRoot, 'wasm/app');
 
 function getMaxMtime(dirPath) {
   if (!fs.existsSync(dirPath)) return 0;
@@ -32,90 +18,47 @@ function getMaxMtime(dirPath) {
   return max;
 }
 
-let serverProcess = null;
+/** Builds the app into outDir. */
+export function buildApp(outDir) {
+  console.log(`[Server] Building into ${outDir} ...`);
+  execSync(`npx vite build --outDir ${outDir} --emptyOutDir`, { cwd: appDir, stdio: 'inherit' });
+}
 
-async function startServer(port, testName, { frozenDist = process.env.APP_TEST_FROZEN_DIST === '1' } = {}) {
+/** Refuses a build that is older than the app source or the compiled modules. */
+export function assertCurrentDist(outDir) {
+  // Same engine and STEP module directories as wasm/app/vite.config.ts.
+  const engineBuildDir = path.resolve(repoRoot, process.env.ORCA_ENGINE_DIR || 'wasm/build/orca-wasm64/wasm/engine');
+  const stepModuleDir = path.resolve(repoRoot, process.env.ORCA_STEP_MODULE_DIR || 'wasm/build/step-module');
+  const inputs = [...['src', 'public', 'vite.config.ts', 'index.html'].map(name => path.join(appDir, name)),
+    path.resolve(repoRoot, 'wasm/web'), path.join(engineBuildDir, 'orca_engine.wasm'), path.join(stepModuleDir, 'step_tessellate.wasm')];
+  if (getMaxMtime(outDir) < Math.max(...inputs.map(getMaxMtime))) {
+    throw new Error(`The dist directory (${outDir}) is older than the source files. Refusing to run.`);
+  }
+}
+
+let server = null;
+
+/**
+ * Serves the app on the port with Vite's preview server, inside this process so that it cannot outlive the suite.
+ * APP_TEST_DIST names a finished build. APP_TEST_FROZEN_DIST=1 or frozenDist accepts it when it is older than the source.
+ */
+export async function startServer(port, testName, { frozenDist = false } = {}) {
   let outDir;
   if (process.env.APP_TEST_DIST) {
     outDir = path.resolve(process.env.APP_TEST_DIST);
+    if (!frozenDist && process.env.APP_TEST_FROZEN_DIST !== '1') assertCurrentDist(outDir);
   } else {
-    const safeName = testName === 'calibration' ? 'calibration-test' : testName;
-    outDir = path.resolve(repoRoot, `wasm/build/ui-${safeName}-dist`);
-    console.log(`[Server] Building into ${outDir} ...`);
-    execSync(`npx vite build --outDir ${outDir} --emptyOutDir`, {
-      cwd: path.resolve(repoRoot, 'wasm/app'),
-      stdio: 'inherit'
-    });
+    outDir = path.resolve(repoRoot, `wasm/build/tests-app/dist-${testName}`);
+    buildApp(outDir);
   }
-
-  const srcDir = path.resolve(repoRoot, 'wasm/app/src');
-  const webDir = path.resolve(repoRoot, 'wasm/web');
-  // Same engine and STEP module directories as wasm/app/vite.config.ts.
-  const engineBuildDir = process.env.ORCA_ENGINE_DIR
-    ? path.resolve(process.env.ORCA_ENGINE_DIR)
-    : path.resolve(repoRoot, 'wasm/build/orca-wasm64/wasm/engine');
-  const stepModuleWasm = path.join(
-    process.env.ORCA_STEP_MODULE_DIR ? path.resolve(process.env.ORCA_STEP_MODULE_DIR) : path.resolve(repoRoot, 'wasm/build/step-module'),
-    'step_tessellate.wasm'
-  );
-  const engineWasm = path.join(engineBuildDir, 'orca_engine.wasm');
-
-  const appDir = path.resolve(repoRoot, 'wasm/app');
-  const latestSrcTime = Math.max(
-    getMaxMtime(srcDir),
-    getMaxMtime(path.join(appDir, 'public')),
-    getMaxMtime(path.join(appDir, 'vite.config.ts')),
-    getMaxMtime(path.join(appDir, 'index.html')),
-    getMaxMtime(webDir),
-    getMaxMtime(engineWasm),
-    getMaxMtime(stepModuleWasm)
-  );
-
-  const outDirTime = getMaxMtime(outDir);
-  // Performance comparisons deliberately run a specified pre-change artifact.
-  if (outDirTime < latestSrcTime && !(frozenDist && process.env.APP_TEST_DIST)) {
-    throw new Error(`The dist directory (${outDir}) is older than the source files. Refusing to run.`);
-  }
-
-  if (await isServerRunning(port)) {
-    throw new Error(`Port ${port} is occupied by an unrelated server; failing per test isolation requirements`);
-  }
-
-  const previewArgs = ['vite', 'preview', '--outDir', outDir, '--port', String(port), '--strictPort', '--host', '127.0.0.1'];
-
-  console.log(`[Server] Launching 'vite preview' on port ${port}...`);
-  serverProcess = spawn('npx', previewArgs, {
-    cwd: path.resolve(repoRoot, 'wasm/app'),
-    stdio: 'ignore',
-    detached: true
-  });
-
-  const start = Date.now();
-  let ready = false;
-  while (Date.now() - start < 15000) {
-    if (await isServerRunning(port)) { ready = true; break; }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-
-  if (!ready) {
-    await stopServer(port);
-    throw new Error(`Server failed to respond on port ${port} within timeout`);
-  }
+  server = await preview({ root: appDir, build: { outDir }, preview: { port, strictPort: true, host: '127.0.0.1' }, logLevel: 'error' });
   console.log(`[Server] Vite preview server ready at http://127.0.0.1:${port}`);
 }
 
-async function stopServer(port) {
-  console.log(`[Server] Terminating server on port ${port}...`);
-  if (serverProcess && serverProcess.pid) {
-    try {
-      process.kill(-serverProcess.pid, 'SIGTERM');
-      await new Promise((r) => setTimeout(r, 1000));
-      process.kill(-serverProcess.pid, 'SIGKILL');
-    } catch (e) {
-      // ignore
-    }
-    serverProcess = null;
-  }
+export async function stopServer() {
+  if (!server) return;
+  const { httpServer } = server;
+  server = null;
+  httpServer.closeAllConnections();
+  await new Promise(resolve => httpServer.close(resolve));
 }
-
-export { startServer, stopServer, isServerRunning };

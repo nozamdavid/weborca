@@ -8,19 +8,10 @@ import { createEngineCore } from '../../web/engine-core.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-const candidatePaths = [
-  process.env.ORCA_ENGINE_MODULE,
-  path.join(repoRoot, 'wasm', 'build', 'multipart-volume-api-runtime', 'wasm', 'engine', 'orca_engine.mjs'),
-  path.join(repoRoot, 'wasm', 'build', 'orca-step-runtime', 'wasm', 'engine', 'orca_engine.mjs'),
-  path.join(repoRoot, 'wasm', 'build', 'orca-wasm64', 'wasm', 'engine', 'orca_engine.mjs')
-].filter(Boolean);
-
-const modulePath = candidatePaths.find((p) => fs.existsSync(p));
+const modulePath = path.resolve(process.env.ORCA_ENGINE_MODULE ||
+  path.join(repoRoot, 'wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs'));
 
 async function createEngine() {
-  if (!modulePath) {
-    throw new Error('No candidate orca_engine.mjs module found on disk');
-  }
   const mod = await import(modulePath);
   const core = await createEngineCore({
     moduleFactory: mod.createOrcaEngine || mod.default,
@@ -110,7 +101,6 @@ describe('Object merge and volume type conversion test suite', () => {
   let core;
 
   before(async () => {
-    if (!modulePath) return;
     core = await createEngine();
   });
 
@@ -119,8 +109,6 @@ describe('Object merge and volume type conversion test suite', () => {
   });
 
   test('type conversions and last solid refusal', async (t) => {
-    if (!core) return t.skip('Engine module unavailable');
-
     const cubeData = fs.readFileSync(path.join(repoRoot, 'tests/data/20mm_cube.obj'));
     await core.loadModel('cube_type_test.obj', cubeData);
 
@@ -187,8 +175,6 @@ describe('Object merge and volume type conversion test suite', () => {
   });
 
   test('transform and selected duplicate preservation, metadata retention, atomic invalid merge, plate unaffected, save/reopen', async (t) => {
-    if (!core) return t.skip('Engine module unavailable');
-
     const cubeData = fs.readFileSync(path.join(repoRoot, 'tests/data/20mm_cube.obj'));
     await core.loadModel('model_a.obj', cubeData);
     await core.addModel('model_b.obj', cubeData);

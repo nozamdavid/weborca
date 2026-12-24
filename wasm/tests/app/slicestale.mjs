@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -27,10 +27,10 @@ async function runSuite(browserType, name) {
     await page.waitForFunction(() => Array.from(document.getElementById('process-select')?.options ?? []).some((o) => o.value === '0.20mm Standard @Voron'));
     await page.selectOption('#process-select', '0.20mm Standard @Voron');
     await page.setInputFiles('#model-file', CUBE);
-    await page.waitForFunction(() => document.getElementById('slice-btn') && !document.getElementById('slice-btn').disabled);
+    await page.waitForFunction(() => document.getElementById('slice-plate-btn') && !document.getElementById('slice-plate-btn').disabled);
 
     log('a finished slice is dropped when a process setting changes');
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => !window.__appStore.getState().isSlicing && window.__appStore.getState().sliceResult, null, { timeout: 180000 });
     await page.evaluate(() => window.__appStore.getState().applyOptionChange('layer_height', '0.16', 'print'));
     await page.waitForFunction(() => !window.__appStore.getState().sliceResult);
@@ -38,7 +38,7 @@ async function runSuite(browserType, name) {
 
     log('a slice in progress is cancelled by a setting change');
     await page.click('#tab-prepare').catch(() => {});
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => window.__appStore.getState().isSlicing);
     await page.evaluate(() => window.__appStore.getState().applyOptionChange('layer_height', '0.12', 'print'));
     await page.waitForFunction(() => !window.__appStore.getState().isSlicing, null, { timeout: 60000 });
@@ -52,7 +52,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'slicestale');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All slice staleness tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Slice staleness tests FAILED:', err);

@@ -6,8 +6,8 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { chromium } from 'playwright';
-import { startServer, stopServer } from './lib/dist.mjs';
+import { chromium } from './lib/browser.mjs';
+import { repoRoot, startServer, stopServer } from './lib/dist.mjs';
 
 assert.ok(process.env.APP_TEST_DIST, 'Set APP_TEST_DIST to the final verified candidate; this test must not build another candidate.');
 const { createOctoEverywhereGateway } = await import(pathToFileURL(path.resolve(process.env.APP_TEST_DIST, 'octoeverywhere-bridge.mjs')));
@@ -81,7 +81,7 @@ try {
   await page.route('https://**/*', route => route.abort());
   await page.addInitScript(() => localStorage.setItem('orca.wizard', JSON.stringify({ printers: [], filaments: [] })));
   const documentResponse = await page.goto(origin);
-  assert.equal(documentResponse.headers()['cross-origin-embedder-policy'], process.env.VITE_COEP || 'require-corp');
+  assert.equal(documentResponse.headers()['cross-origin-embedder-policy'], process.env.VITE_COEP || 'credentialless');
   assert.equal(documentResponse.headers()['cross-origin-opener-policy'], 'same-origin');
   assert.equal(await page.evaluate(() => crossOriginIsolated), true);
   console.log('Candidate isolation verified; waiting for app stores.');
@@ -100,7 +100,7 @@ try {
   assert.equal(calls.filter(call => call.path.includes('/webcam/snapshot')).length, 1, 'Device opens with one snapshot');
   assert.equal(calls.find(call => call.path.includes('/webcam/snapshot')).path, '/octoeverywhere-command-api/webcam/snapshot?index=1');
   assert.equal(calls.filter(call => call.path.includes('/webcam/stream')).length, 0, 'Device does not start streaming');
-  await page.screenshot({ path: 'wasm/build/tests-octoeverywhere-20261105/dashboard-desktop.png' });
+  await page.screenshot({ path: `${repoRoot}/wasm/build/tests-app/octoeverywhere-dashboard-desktop.png` });
   console.log('Synthetic remote monitoring connected.');
   const button = name => page.getByRole('button', { name, exact: true });
   const disclose = async name => {
@@ -170,7 +170,7 @@ try {
   const uploadProgress = page.getByRole('progressbar', { name: 'Uploading' });
   assert.equal(await uploadProgress.getAttribute('aria-valuenow'), '100');
   assert.equal(await page.getByText('Uploaded. Review print options before starting.').count(), 0);
-  await uploadProgress.locator('..').screenshot({ path: 'wasm/build/tests-octoeverywhere-20261105/upload-progress.png' });
+  await uploadProgress.locator('..').screenshot({ path: `${repoRoot}/wasm/build/tests-app/octoeverywhere-upload-progress.png` });
   uploadResponse.resolve();
   uploadResponse = undefined;
   const path = page.getByLabel('Existing virtual path');
@@ -242,9 +242,9 @@ try {
     });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), `document fit at ${width}`);
     assert.ok(await page.locator('.oe-remote').evaluate(el => el.scrollWidth <= el.clientWidth), `remote tools fit at ${width}`);
-    await page.screenshot({ path: `wasm/build/tests-octoeverywhere-20261105/integrated-${width}.png`, fullPage: true });
+    await page.screenshot({ path: `${repoRoot}/wasm/build/tests-app/octoeverywhere-integrated-${width}.png`, fullPage: true });
     await page.getByLabel('Existing virtual path').scrollIntoViewIfNeeded();
-    await page.screenshot({ path: `wasm/build/tests-octoeverywhere-20261105/integrated-files-${width}.png`, fullPage: true });
+    await page.screenshot({ path: `${repoRoot}/wasm/build/tests-app/octoeverywhere-integrated-files-${width}.png`, fullPage: true });
   }
   // Verify the concrete rotation/Stop regression in both themes and densities.
   for (const width of [1280, 390]) {
@@ -254,7 +254,7 @@ try {
       await button('Snapshot').click();
       await page.waitForFunction(() => document.querySelector('.oe-camera img')?.naturalWidth > 0);
       await page.locator('.oe-camera-view').scrollIntoViewIfNeeded();
-      await page.screenshot({ path: `wasm/build/tests-octoeverywhere-20261105/integrated-camera-${width}-${theme}.png`, fullPage: true });
+      await page.screenshot({ path: `${repoRoot}/wasm/build/tests-app/octoeverywhere-integrated-camera-${width}-${theme}.png`, fullPage: true });
       await button('Stop camera').click();
       await page.locator('.oe-camera img').waitFor({ state: 'detached' });
     }
@@ -287,7 +287,7 @@ try {
   const dialog = mobile.getByRole('dialog', { name: 'Printer connection' });
   await dialog.locator('#pc-name').fill('Mobile workshop printer');
   await dialog.locator('#pc-next').tap();
-  await dialog.locator('summary').filter({ hasText: 'OctoEverywhere' }).tap();
+  await dialog.locator('#pc-method-octoeverywhere').tap();
   // Exercise the mobile popup-blocked fallback using the real generated link.
   await mobile.evaluate(() => { window.open = () => null; });
   await dialog.getByRole('button', { name: 'Connect OctoEverywhere', exact: true }).tap();
@@ -335,7 +335,7 @@ try {
   await mobile.locator('#device-edit-printer').tap();
   await dialog.locator('#pc-name').fill('Renamed on mobile');
   await fitsPhone(dialog.locator('.printer-sheet'));
-  await mobile.screenshot({ path: 'wasm/build/tests-octoeverywhere-20261105/mobile-printer-settings.png' });
+  await mobile.screenshot({ path: `${repoRoot}/wasm/build/tests-app/octoeverywhere-mobile-printer-settings.png` });
   await mobile.keyboard.press('Escape');
   const discard = mobile.getByRole('alertdialog');
   await discard.waitFor();
@@ -352,7 +352,7 @@ try {
   await navigation.getByRole('button', { name: 'Device', exact: true }).tap();
   await mobile.waitForFunction(() => document.querySelector('.oe-camera img')?.naturalWidth > 0);
   await mobile.locator('.device-remote-body').evaluate(element => { element.scrollTop = 0; });
-  await mobile.screenshot({ path: 'wasm/build/tests-octoeverywhere-20261105/dashboard-phone.png' });
+  await mobile.screenshot({ path: `${repoRoot}/wasm/build/tests-app/octoeverywhere-dashboard-phone.png` });
   const materials = mobile.locator('.oe-material');
   assert.equal(await materials.locator('summary').textContent(), 'Materials');
   assert.doesNotMatch(await materials.innerText(), /Tool B · Unknown \/ Unknown °C/);

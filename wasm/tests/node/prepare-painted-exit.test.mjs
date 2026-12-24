@@ -34,7 +34,7 @@ test('paint exit restores Prepare color regions for every volume; re-entry and r
   const state = { sceneRef: { current: scene }, isPaintingActive: false, selectedObjectId: 1,
     isRestoring: false, objects, displayedObjects: { current: objects },
     selectedVolumeId: null, paintLayer: 'color', isEngineReady: true,
-    objectTree: [{ id: 1, volumes: [{ id: 10 }, { id: 11 }] }], filamentColours: '#009688;#ff0000',
+    objectTree: [{ id: 1, volumes: [{ id: 10, type: 'part' }, { id: 11, type: 'part' }, { id: 12, type: 'modifier' }] }], filamentColours: '#009688;#ff0000',
     usePaintToolsStore: { getState: () => ({ filamentColors: ['#009688', '#ff0000'] }) },
     getPaintOverlay: async args => { calls.push(args); return { buffer: empty ? null : overlay, states: overlay.states }; },
     parsePaintOverlayBinary: buffer => buffer };
@@ -44,7 +44,7 @@ test('paint exit restores Prepare color regions for every volume; re-entry and r
   let cleanup = run();
   await flush();
   assert.equal(rendered.length, 1, 'Prepare must display painted regions after exit');
-  assert.deepEqual(calls.map(c => c.volumeId), [10, 11]);
+  assert.deepEqual(calls.map(c => c.volumeId), [10, 11], 'a modifier has no painted regions to ask for');
   assert.equal(rendered[0][1].triangleCount, 2, 'all volumes retain regions');
   assert.deepEqual([...rendered[0][1].indices], [0, 1, 2, 3, 4, 5]);
   assert.deepEqual(rendered[0][3], ['#009688', '#ff0000']);

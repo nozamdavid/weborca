@@ -6,7 +6,7 @@
  * checked for identical results.
  *
  * Usage: node wasm/tests/perf/engine-bench.mjs [--runs N] [--model PATH] [--out result.json]
- *   ORCA_ENGINE_MODULE selects the engine (default: the STEP runtime build).
+ *   ORCA_ENGINE_MODULE selects the engine (default: wasm/build/orca-wasm64).
  *   BENCH_SKIP_SLICE=1 skips slicing, BENCH_THREADS sets the slicing threads.
  */
 
@@ -33,7 +33,7 @@ const outFile = arg('--out', null);
 const threads = Number(process.env.BENCH_THREADS || 4);
 
 const modulePath = path.resolve(process.env.ORCA_ENGINE_MODULE ||
-  path.join(repoRoot, 'wasm/build/orca-step-runtime/wasm/engine/orca_engine.mjs'));
+  path.join(repoRoot, 'wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs'));
 const bundleDir = path.join(repoRoot, 'wasm/build/tests-node');
 
 function ensureBundles() {

@@ -10,15 +10,30 @@ Run any test directly with Node:
 node wasm/tests/app/smoke.mjs
 ```
 
-Each test automatically builds its own isolated copy of the app (`wasm/build/ui-<testname>-dist`) before starting its preview server, to ensure it doesn't run against stale artifacts. If the build succeeds, the test launches a Vite preview server and Playwright runs the browser interactions.
+Without further settings the test builds the app into `wasm/build/tests-app/dist-<testname>` and serves that build on `127.0.0.1` from its own process.
 
-If you want to skip the build and serve an existing dist directory, you can provide the `APP_TEST_DIST` environment variable:
+Run all suites, several at a time, with one line of output for each:
 
 ```bash
-APP_TEST_DIST=wasm/app/dist node wasm/tests/app/smoke.mjs
+node wasm/tests/app/run-all.mjs
+node wasm/tests/app/run-all.mjs --jobs 4 presets settings
 ```
 
-**Note**: When using `APP_TEST_DIST`, the test runner checks if the provided directory is older than the source files (in `wasm/app/src`, `wasm/web`, or the engine `.wasm`). If it's stale, the test will refuse to run.
+`run-all.mjs` builds the app once. It chooses the number of parallel suites from free memory and processor threads unless `--jobs` is given. The log and the last screen of each suite are in `wasm/build/tests-app/logs`. It leaves out `smoke` and `preview-performance`, which run on their own.
+
+| Variable | Effect |
+| --- | --- |
+| `APP_TEST_DIST` | Serves this finished build. The test stops if the build is older than `wasm/app/src`, `wasm/web` or the compiled modules. |
+| `APP_TEST_FROZEN_DIST=1` | Accepts an older build, for example to test one build while the source changes. |
+| `PORT` | Port of the server. |
+| `SKIP_FIREFOX=1` | Runs in Chromium only. `run-all.mjs` sets it when Playwright's Firefox is not installed. |
+
+## Writing a suite
+
+- Import the browser from `lib/browser.mjs`. It closes the first visit welcome and prints errors of the page.
+- Use the controls a user sees, such as `#slice-plate-btn`. `lib/ui.mjs` opens the menus of the toolbar and the top bar.
+- Suites that show one component without the app take their substitutes from `lib/stand-ins.mjs`.
+- Printers and cloud services are always mocks.
 
 ## Preview performance
 

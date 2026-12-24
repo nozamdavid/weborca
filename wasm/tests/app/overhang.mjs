@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const port = Number(process.env.PORT || 5169);
@@ -47,7 +47,7 @@ async function run(browserType, name) {
     assert.equal(await pixels(true, true, true), 0, 'rotation uses world face normals');
     assert.equal(await pixels(true, false, false, true), 0, 'faces resting on the bed are excluded');
     assert.equal(await pixels(false, false), 0, 'disabling restores the filament colours');
-    await page.evaluate(() => [...window.__plateScene.objectMeshes.values()][0].geometry.setDrawRange(0, 6));
+    await page.evaluate(() => [...window.__plateScene.objectMeshes.values()][0].traverse(node => node.geometry?.setDrawRange(0, 6)));
     assert.ok(await pixels(true, false, false, false, Math.PI / 6) > 100, 'a downward face at 30 degrees is highlighted');
     assert.equal(await pixels(true, false, false, false, Math.PI / 3), 0, 'a downward face at 60 degrees is excluded');
     assert.deepEqual(errors, [], 'no shader compilation or browser errors');
@@ -55,6 +55,6 @@ async function run(browserType, name) {
   } finally { await browser.close(); }
 }
 await startServer(port, 'overhang');
-try { await run(chromium, 'chromium'); await run(firefox, 'firefox'); }
+try { await run(chromium, 'chromium'); if (process.env.SKIP_FIREFOX !== '1') await run(firefox, 'firefox'); }
 catch (error) { console.error(error); process.exitCode = 1; }
 finally { await stopServer(port); }

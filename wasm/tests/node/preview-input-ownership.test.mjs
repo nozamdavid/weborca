@@ -5,6 +5,7 @@ import ts from '../../app/node_modules/typescript/lib/typescript.js';
 
 const source = fs.readFileSync(new URL('../../app/src/preview/orcaPreviewModule.ts', import.meta.url), 'utf8')
   .replace("import { preparePreview, cancelPreviewWorker } from './previewWorkerClient';", "const cancelPreviewWorker = () => {}; const preparePreview = async bytes => ({ packet: bytes.slice(), stats: { layers: 1, moves: 2 } });")
+  .replace("import { previewRuntimeDir } from './previewRuntime';", "const previewRuntimeDir = () => '/preview/';")
   .replace('let previewInstance: any = null;', 'let previewInstance: any = globalThis.__inputRenderer;')
   .replace('let previewModule: any = null;', 'let previewModule: any = globalThis.__inputModule;');
 const js = ts.transpile(source, { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 });
@@ -37,7 +38,7 @@ test('preview borrows read-only source bytes and releases the temporary file on 
   };
   try {
     const mod = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
-    assert.deepEqual(await mod.loadGcode(bytes), { layers: 1, moves: 2 });
+    assert.deepEqual(await mod.loadGcode(bytes), { layers: 1, moves: 2, fileFilaments: { names: [], colors: ['#0088FF'] } });
     assert.equal(mod.isGcodeLoaded(bytes), true);
     assert.equal(files.size, 0);
     assert.deepEqual(backing, before, 'the complete backing buffer including out-of-view bytes is unchanged');
@@ -86,7 +87,7 @@ test('pre-mutation replacement errors preserve the old preview identity while na
       assert.equal(mod.isGcodeLoaded(oldBytes), true, `${kind} leaves the native old preview valid`);
       assert.equal(mod.isGcodeLoaded(replacement), false);
       assert.equal(files.size, 0, 'even a partially written temporary file is unlinked');
-      assert.deepEqual(globalThis.window.previewStats, { layers: 1, moves: 2 });
+      assert.deepEqual(globalThis.window.previewStats, { layers: 1, moves: 2, fileFilaments: { names: [], colors: [] } });
     }
     assert.equal(nativeLoads, 2, 'a failed filesystem write never enters the native loader');
     for (const kind of ['trap', 'json']) {

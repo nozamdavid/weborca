@@ -44,6 +44,39 @@ test('failed create initialization disposes the failed worker', async () => {
   } finally { globalThis.Worker = original; }
 });
 
+test('a failed start says what to do, and an engine that stops later is reported', async t => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const result = await build({ entryPoints: [new URL('../../app/src/engine/orcaEngine.ts', import.meta.url).pathname], bundle: true, write: false,
+    format: 'esm', platform: 'node', plugins: [{ name: 'engine-start', setup(builder) {
+      builder.onResolve({ filter: /(?:web\/orca-engine\.js|\/i18n|\/prefsStore)$/ }, args => ({ path: args.path, namespace: 'engine-start' }));
+      builder.onLoad({ filter: /.*/, namespace: 'engine-start' }, ({ path }) => ({ contents: path.endsWith('i18n')
+        ? 'export const translate = key => key;'
+        : path.endsWith('prefsStore') ? 'export const usePrefsStore = { getState: () => ({ general: {} }) };'
+        : 'export const OrcaEngine = { create: options => globalThis.__createEngine(options) };' }));
+    } }] });
+  t.after(() => { delete globalThis.__createEngine; });
+  const { getEngine, useEngineStatus } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
+  const failAt = (phase, message) => { globalThis.__createEngine = async ({ onProgress }) => { onProgress({ phase }); throw new Error(message); }; };
+  // The engine reserves its memory before it downloads anything.
+  failAt('checking', 'WebAssembly.Memory(): could not allocate memory');
+  await assert.rejects(getEngine(), /^Error: The engine could not start\. Close other tabs or programs to free memory, then retry\.$/);
+  assert.match(String(logged.mock.calls[0].arguments[1]), /could not allocate memory/);
+  failAt('downloading', 'Failed to fetch');
+  await assert.rejects(getEngine(), /^Error: The engine download failed\. Check your connection and retry\.$/);
+  failAt('initializing', 'CompileError: WebAssembly.instantiateStreaming(): section out of bounds');
+  await assert.rejects(getEngine(), /download failed/);
+  // Nothing was heard from the worker, not even a phase.
+  globalThis.__createEngine = async () => { throw new Error('The slicing engine stopped', { cause: 'The worker did not start' }); };
+  await assert.rejects(getEngine(), /^Error: The slicing engine did not start in time\. Check your connection and try again\.$/);
+
+  let stop;
+  globalThis.__createEngine = async ({ onStopped }) => { stop = onStopped; return {}; };
+  await getEngine();
+  assert.equal(useEngineStatus.getState().stopped, false);
+  stop();
+  assert.equal(useEngineStatus.getState().stopped, true);
+});
+
 test('catalog is absent at import, deduplicates discovery and caches success; failure can retry', async () => {
   const result = await build({ entryPoints: [new URL('../../app/src/presets/printerCatalog.ts', import.meta.url).pathname], bundle: true, write: false, format: 'iife', globalName: 'catalog' });
   let requests = 0, fail = true;

@@ -1,14 +1,17 @@
-// Run against the combined candidate: ORCA_APP_URL=http://127.0.0.1:PORT node wasm/tests/app/background-engine.mjs
+// The app opens and its scene works while the engine download is held back or fails once.
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
-import { chromium } from '../node_modules/playwright/index.mjs';
+import { chromium } from './lib/browser.mjs';
+import { startServer, stopServer } from './lib/dist.mjs';
 
-const upstream = new URL(process.env.ORCA_APP_URL || 'http://127.0.0.1:5396');
+const port = Number(process.env.PORT || 5396);
+const upstream = new URL(`http://127.0.0.1:${port}`);
+await startServer(port, 'background-engine');
 const width = Number(process.env.ORCA_QA_WIDTH || 1280);
 let mode = 'hold', release, successfulRequests = 0;
 const proxy = http.createServer((req, res) => {
-  const engine = req.url.split('?')[0] === '/engine/orca_engine.wasm';
+  const engine = /^\/engine\/(memory64\/)?orca_engine\.wasm$/.test(req.url.split('?')[0]);
   if (engine) {
     if (mode === 'fail') { res.writeHead(503); res.end('synthetic engine outage'); return; }
   }
@@ -130,7 +133,7 @@ try {
     assert.equal(await page.evaluate(() => window.__plateStore.getState().objects.length), 1, 'ready native geometry hydrates the existing viewer');
     assert.equal(await page.evaluate(() => window.__plateScene === window.__earlyScene), true);
     assert.equal(successfulRequests, 1, 'one successful WASM response per startup');
-    assert.equal(await page.evaluate(() => window.__engineWorkers), failFirst ? 2 : 1, 'one worker per startup attempt');
+    assert.equal(await page.evaluate(() => window.__engineWorkers), failFirst ? 3 : 1, 'one worker per startup, and one more for the 32 bit engine it falls back to');
     assert.deepEqual(errors, []);
     console.log(`PASS early Prepare viewer ${width}px, ${failFirst ? 'failed download/retry' : 'held download'}, eventual readiness, one scene/context/controls`);
     await context.close();
@@ -139,4 +142,5 @@ try {
   await browser.close();
   proxy.closeAllConnections();
   await new Promise(resolve => proxy.close(resolve));
+  await stopServer();
 }

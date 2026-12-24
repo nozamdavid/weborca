@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { before, beforeEach, after, test } from 'node:test';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { tempFolder } from './lib/bundles.mjs';
 let client, directory, timers, timerId, requests;
 const storage = new Map();
 const source = { id: 'fixture', name: 'Fixture', host_type: 'snapmaker-cloud', print_host: 'id.snapmaker.com', cloud_region: 'global',
@@ -27,12 +27,12 @@ before(async () => {
     bundle:true,platform:'node',format:'esm',write:false,
     plugins:[{name:'locale',setup(b){b.onResolve({filter:/\/i18n$/},()=>({path:'locale',namespace:'fixture'}));b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const translate=s=>s;'}));}}],
     banner:{js:`import {createRequire} from 'node:module';const require=createRequire(${JSON.stringify(new URL('../../app/package.json',import.meta.url).href)});`}});
-  directory=await mkdtemp(join(tmpdir(),'snapmaker-telemetry-'));const file=join(directory,'client.mjs');await writeFile(file,bundle.outputFiles[0].text);client=await import(pathToFileURL(file));
+  directory=tempFolder('snapmaker-telemetry');const file=join(directory,'client.mjs');await writeFile(file,bundle.outputFiles[0].text);client=await import(pathToFileURL(file));
 });
-after(async()=>{delete globalThis.localStorage;delete globalThis.window;await rm(directory,{recursive:true,force:true});});
+after(async()=>{delete globalThis.localStorage;delete globalThis.window;});
 beforeEach(t=>{
   storage.clear();Socket.instances=[];timers=new Map();timerId=0;requests=[];
-  client.usePrinterConnectionStore.setState({printers:[],snapmakerSessions:[],selectedPrinterId:null});
+  client.usePrinterConnectionStore.setState({printers:[],selectedPrinterId:null});
   t.mock.method(globalThis,'setTimeout',(callback,ms)=>{timers.set(++timerId,{callback,ms});return timerId;});
   t.mock.method(globalThis,'clearTimeout',id=>timers.delete(id));
   t.mock.method(globalThis,'fetch',async(url,options)=>{requests.push([url,options]);return response(url.endsWith('/account')?{code:200,data:{id:'A'}}:{code:0,data:[{deviceId:'D',name:'Synthetic U1',online:false}]});});
@@ -272,26 +272,26 @@ test('pending account fetch is aborted by selection switch and cannot create a l
   finish(response({code:200,data:{id:'A'}}));await flush();assert.equal(Socket.instances.length,0);assert.deepEqual(states,[]);assert.deepEqual(errors,[]);
 });
 
-test('session supersession tears down immediately and suppresses retained callbacks',async t=>{
-  const store=client.usePrinterConnectionStore;store.getState().saveSnapmakerSession(source);
+test('a new sign-in tears down immediately and suppresses retained callbacks',async t=>{
+  const store=client.usePrinterConnectionStore;store.getState().savePrinter(source);
   const {socket,states,errors}=await connect(t);socket.open();socket.frame({type:'snapshot',objects:{...snapshot,print_task_config:{filament_type:['PLA'],filament_exist:[true]}}});const late=socket.onmessage;
   assert.equal(states.at(-1).filamentSlots[0].material,'PLA');
   const received=states.at(-1), count=states.length;
-  store.getState().saveSnapmakerSession({...source,printhost_apikey:'new-login',cloud_refresh_token:'new-refresh'});
+  store.getState().savePrinter({...source,printhost_apikey:'new-login',cloud_refresh_token:'new-refresh'});
   assert.ok(socket.closed);assert.equal(states.length,count);assert.equal(states.at(-1),received);assert.equal(errors.length,1);assert.equal(timers.size,0);late({data:JSON.stringify({type:'snapshot',objects:snapshot})});assert.equal(states.length,count);assert.equal(errors.length,1);
-  assert.equal(store.getState().snapmakerSessions[0].printhost_apikey,'new-login');
+  assert.equal(store.getState().printers[0].printhost_apikey,'new-login');
 });
 
 test('missing selected device never opens a websocket; rotated access token is used in the initial frame',async t=>{
   const missing=await connect(t,{...source,cloud_device_id:'missing'});assert.equal(Socket.instances.length,0);assert.equal(missing.errors.length,1);
-  client.usePrinterConnectionStore.getState().saveSnapmakerSession(source);
+  client.usePrinterConnectionStore.getState().savePrinter(source);
   t.mock.method(globalThis,'fetch',async(url,o)=>{
     if(url.endsWith('/auth/refresh'))return response({code:200,data:{access_token:'rotated',refresh_token:'renewed'}});
     if(o.headers.Authorization==='Bearer access')return new Response('{}',{status:401});
     return response(url.endsWith('/account')?{code:200,data:{id:'A'}}:{code:0,data:[{deviceId:'D',name:'Synthetic U1'}]});
   });
   const rotated=await connect(t);rotated.socket.open();assert.equal(rotated.socket.sent[0].accessToken,'rotated');
-  assert.equal(client.usePrinterConnectionStore.getState().snapmakerSessions[0].cloud_refresh_token,'renewed');
+  assert.equal(client.usePrinterConnectionStore.getState().printers[0].cloud_refresh_token,'renewed');
 });
 
 test('missing access credentials fail locally without another rejected account request',async t=>{

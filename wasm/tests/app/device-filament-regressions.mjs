@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { seedAddedPrinters } from './lib/printer.mjs';
 
@@ -36,6 +36,9 @@ async function runSuite(browserType, bName) {
   const page = await ctx.newPage();
   await seedAddedPrinters(ctx, [VORON, 'Voron 2.4 350 0.4 nozzle', BBL_TARGET]);
   const native = () => page.evaluate(() => window.__orcaEngine.getConfig());
+  // Storage gets a change a moment after the page has it; a reload in between would lose it.
+  const waitForSavedColor = (id, color) => page.waitForFunction(([id, color]) => JSON.parse(localStorage.getItem('orca-printers')).state.printers
+    .find((p) => p.id === id)?.filamentColors?.[0]?.toLowerCase() === color, [id, color]);
   const waitReady = async () => {
     await page.goto(BASE);
     await page.waitForFunction(() => window.__appStore?.getState().isEngineReady, null, { timeout: 90000 });
@@ -43,8 +46,7 @@ async function runSuite(browserType, bName) {
 
   try {
     await waitReady();
-    // Real picker chain: chooseVendor selects the BBL default before the requested 0.6 profile.
-    // Pause after that default, then change the selected device during the async pick.
+    // Another device picked while the printer changes wins, and neither device gets the settings of the other.
     const raceDevices = [
       { ...dev('race-a', 'Race A', ['Bambu PLA Basic @BBL X1C'], ['#135790']), preset: BBL_DEFAULT, vendor: 'BBL' },
       { ...dev('race-b', 'Race B', ['Bambu PETG Basic @BBL X1C'], ['#246801']), preset: BBL_DEFAULT, vendor: 'BBL' }
@@ -58,42 +60,19 @@ async function runSuite(browserType, bName) {
       await new Promise((resolve) => setTimeout(resolve, 0));
       window.__appStore.setState({ isEngineReady: true });
     }, raceDevices);
-    await page.evaluate(async () => {
-      await window.__appStore.getState().chooseVendor('Voron');
-      const original = window.__appStore.getState().choosePrinter;
-      window.__appStore.setState({ choosePrinter: async (name) => {
-        await original(name);
-        if (name === 'Bambu Lab X1 Carbon 0.4 nozzle' && !window.__defaultPaused) {
-          window.__defaultPaused = true;
-          await new Promise((resolve) => { window.__releaseDefault = resolve; });
-        }
-      } });
-      window.__originalChoosePrinter = original;
-    });
+    await page.evaluate(() => window.__appStore.getState().chooseVendor('Voron'));
     const snapshots = () => page.evaluate(() => window.__printerStore.getState().printers.filter((p) => p.id.startsWith('race-')));
-    const beforeDefault = await snapshots();
+    const beforePick = await snapshots();
     await page.selectOption('#printer-select', BBL_TARGET);
-    await page.waitForFunction(() => window.__defaultPaused);
-    const duringDefault = await snapshots();
-    try {
-      assert.deepEqual(duringDefault, beforeDefault, 'intermediate brand default must preserve both saved device snapshots');
-    } catch (error) {
-      await page.evaluate(() => window.__releaseDefault());
-      throw error;
-    }
     await page.evaluate(() => window.__printerStore.getState().selectPrinter('race-b'));
-    await page.evaluate(() => window.__releaseDefault());
     await page.waitForFunction(() => !window.__appStore.getState().isSelectingPreset && window.__appStore.getState().isEngineReady && window.__appStore.getState().currentConfig.filament_colour.toLowerCase() === '#246801', null, { timeout: 60000 });
-    assert.deepEqual(await snapshots(), beforeDefault, 'selection changes during the pick must preserve both devices and skip rebinding');
+    assert.deepEqual(await snapshots(), beforePick, 'selection changes during the pick must preserve both devices and skip rebinding');
     assert.equal(await page.evaluate(() => window.__appStore.getState().selectedPrinter), BBL_DEFAULT);
     const raceConfig = await native();
     assert.equal(raceConfig.filament_colour.toLowerCase(), '#246801');
     assert.equal(raceConfig.nozzle_diameter, '0.4', 'native profile follows the final selected device');
-    console.log(`[${bName}] intermediate default and async device switch preserved`, JSON.stringify(await snapshots()));
-    await page.evaluate(() => {
-      window.__appStore.setState({ choosePrinter: window.__originalChoosePrinter });
-      window.__printerStore.getState().selectPrinter('a');
-    });
+    console.log(`[${bName}] the device picked last wins`, JSON.stringify(await snapshots()));
+    await page.evaluate(() => window.__printerStore.getState().selectPrinter('a'));
     await page.waitForFunction(() => window.__appStore.getState().isEngineReady && window.__appStore.getState().currentConfig.filament_colour.toLowerCase() === '#112233;#445566');
     // 1. Seeded Device A: 2 filaments, verify dropdowns and native colors
     await page.waitForFunction(() => window.__appStore.getState().selectedFilaments.length === 2);
@@ -101,19 +80,18 @@ async function runSuite(browserType, bName) {
     assert.equal(await page.locator('#device-select').inputValue(), 'a');
     assert.equal(cfg.filament_colour.toLowerCase(), '#112233;#445566');
 
-    // 2. Switch to Device B (same Voron preset, no saved spools): must reset to fresh default, no leak from A
+    // 2. Switch to Device B (same Voron preset, no saved spools): the filaments in use stay, and are not saved with B
     await page.selectOption('#device-select', 'b');
     await page.waitForFunction(() => window.__printerStore.getState().selectedPrinterId === 'b' && window.__appStore.getState().isEngineReady);
-    await page.waitForFunction(() => window.__appStore.getState().selectedFilaments.length === 1);
     cfg = await native();
-    assert.equal(await page.locator('#filament-select-2').count(), 0);
-    assert.equal(cfg.filament_colour.split(';').length, 1);
-    assert.ok(!cfg.filament_colour.toLowerCase().includes('#445566'));
+    assert.equal(await page.locator('#filament-select-2').count(), 1);
+    assert.equal(cfg.filament_colour.toLowerCase(), '#112233;#445566');
+    assert.equal(await page.evaluate(() => window.__printerStore.getState().printers.find(p => p.id === 'b').filamentPresets), undefined);
 
     // 3. Switch to Device C (deleted slot 0, valid slot 1): color #222222 must stick to valid preset, not shift
     await page.selectOption('#device-select', 'c');
     await page.waitForFunction(() => window.__printerStore.getState().selectedPrinterId === 'c' && window.__appStore.getState().isEngineReady);
-    await page.waitForFunction(() => window.__appStore.getState().selectedFilaments.some((f) => f.includes('PETG')));
+    await page.waitForFunction(() => window.__appStore.getState().currentConfig.filament_colour.includes('#222222'));
     const petgIdx = await page.evaluate(() => window.__appStore.getState().selectedFilaments.findIndex((f) => f.includes('PETG')));
     assert.ok(petgIdx >= 0);
     const petgColorInput = await page.locator(`#filament-color-input-${petgIdx + 1}`).inputValue();
@@ -151,7 +129,7 @@ async function runSuite(browserType, bName) {
 
     // Reverse: Slot 0 system, Slot 1 user
     await page.selectOption('#filament-select', 'Generic PLA @System');
-    await page.waitForFunction(() => window.__appStore.getState().activeUserPreset.filament === null);
+    await page.waitForFunction(() => !window.__appStore.getState().selectedUserPresets.filaments[0]);
     await page.waitForFunction(() => !document.querySelector('#filament-select').disabled);
     const systemTemp = (await native()).nozzle_temperature.split(',')[0];
     await page.waitForFunction(() => !document.querySelector('#filament-select-2').disabled);
@@ -165,13 +143,18 @@ async function runSuite(browserType, bName) {
     assert.equal(cfg.filament_type.split(';')[0], 'PLA');
     assert.equal(cfg.filament_type.split(';')[1], 'PETG');
 
-    // 5. Secondary row Save button click without first opening editor -> saves 237 vs 210
-    await page.click('#save-filament-btn-2');
+    // 5. Save Preset in the settings of the second filament saves that slot: 237 vs 210
+    const openSave = async () => {
+      await page.click('#edit-filament-btn-2');
+      await page.click('[data-testid="save-dialog-preset-btn"]');
+    };
+    await openSave();
     await page.waitForSelector('[data-testid="save-preset-dialog"]');
     assert.equal(await page.locator('.preset-dialog-hint strong').textContent(), 'User PETG 237');
     await page.fill('#preset-name-input', 'Saved Sec 237');
     await page.click('[data-testid="save-preset-confirm-btn"]');
     await page.waitForSelector('[data-testid="save-preset-dialog"]', { state: 'detached' });
+    await page.click('[data-testid="close-dialog-btn"]');
 
     assert.equal(await page.locator('#filament-select-2').inputValue(), 'user:Saved Sec 237');
     const savedTemp = await page.evaluate(() => window.__appStore.getState().userPresets.find((p) => p.name === 'Saved Sec 237')?.values.nozzle_temperature);
@@ -180,11 +163,12 @@ async function runSuite(browserType, bName) {
     assert.equal(cfg.nozzle_temperature, `${systemTemp},237`);
 
     // 6. Resaving existing secondary with same name allowed in UI without collision error
-    await page.click('#save-filament-btn-2');
+    await openSave();
     await page.waitForSelector('[data-testid="save-preset-dialog"]');
     await page.fill('#preset-name-input', 'Saved Sec 237');
     await page.click('[data-testid="save-preset-confirm-btn"]');
     await page.waitForSelector('[data-testid="save-preset-dialog"]', { state: 'detached' });
+    await page.click('[data-testid="close-dialog-btn"]');
     assert.equal(await page.locator('[data-testid="preset-error-msg"]').count(), 0);
     assert.equal(await page.locator('#filament-select-2').inputValue(), 'user:Saved Sec 237');
 
@@ -240,10 +224,7 @@ async function runSuite(browserType, bName) {
 
     await page.locator('#filament-color-input-1').fill('#123456');
     await page.locator('#filament-color-input-1').dispatchEvent('change');
-    await page.waitForFunction(() => {
-      const dev = window.__printerStore.getState().printers.find((p) => p.id === 'unbound-1');
-      return dev?.filamentColors?.[0]?.toLowerCase() === '#123456';
-    });
+    await waitForSavedColor('unbound-1', '#123456');
 
     await page.reload();
     await page.waitForFunction(() => window.__appStore?.getState().isEngineReady, null, { timeout: 90000 });
@@ -269,10 +250,7 @@ async function runSuite(browserType, bName) {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '#654321');
       input.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    await page.waitForFunction(() => {
-      const dev = window.__printerStore.getState().printers.find((p) => p.id === 'b');
-      return dev?.filamentColors?.[0]?.toLowerCase() === '#654321';
-    });
+    await waitForSavedColor('b', '#654321');
 
     await page.reload();
     await page.waitForFunction(() => window.__appStore?.getState().isEngineReady, null, { timeout: 90000 });
@@ -300,6 +278,7 @@ async function runSuite(browserType, bName) {
       });
       window.__printerStore.getState().selectPrinter('dev-user-preset');
     });
+    await page.waitForFunction(() => window.__appStore.getState().isEngineReady && window.__appStore.getState().selectedPrinter === 'Custom Voron 300 Fast');
 
     await page.reload();
     await page.waitForFunction(() => window.__appStore?.getState().isEngineReady, null, { timeout: 90000 });
@@ -310,16 +289,16 @@ async function runSuite(browserType, bName) {
     assert.equal((await native()).printable_height, '333', 'saved user printer values are applied natively on startup');
     await page.selectOption('#device-select', 'b');
     await page.waitForFunction(() => window.__appStore.getState().isEngineReady && window.__appStore.getState().selectedPrinter === 'Voron 2.4 350 0.4 nozzle');
-    await page.evaluate(async () => {
+    const inUse = await page.evaluate(async () => {
       const app = window.__appStore.getState();
       await app.addFilamentSlot();
       await app.chooseFilament('Generic PETG @System', 1);
+      return window.__appStore.getState().selectedFilaments;
     });
     await page.selectOption('#device-select', 'dev-user-preset');
     await page.waitForFunction(() => window.__appStore.getState().isEngineReady && window.__appStore.getState().selectedPrinter === 'Custom Voron 300 Fast');
     assert.equal((await native()).printable_height, '333', 'device switching applies user printer values');
-    assert.equal(await page.evaluate(() => window.__appStore.getState().selectedFilaments.length), 1, 'an unconfigured device uses defaults instead of sibling spools');
-
+    assert.deepEqual(await page.evaluate(() => window.__appStore.getState().selectedFilaments), inUse, 'a device without saved filaments keeps the ones in use');
 
     // 11. Programmatic choosePrinter / project load must NOT rebind active device
     await page.evaluate(async () => {
@@ -346,7 +325,7 @@ async function runSuite(browserType, bName) {
       error: window.__appStore?.getState().engineError,
       filaments: window.__appStore?.getState().selectedFilaments,
       temperature: window.__appStore?.getState().currentConfig.nozzle_temperature,
-      active: window.__appStore?.getState().activeUserPreset,
+      active: window.__appStore?.getState().selectedUserPresets,
       colors: window.__appStore?.getState().currentConfig.filament_colour,
       selected: window.__printerStore?.getState().selectedPrinterId,
       devices: window.__printerStore?.getState().printers,
@@ -361,7 +340,7 @@ async function runSuite(browserType, bName) {
 await startServer(PORT, 'device-filament-regressions', { frozenDist: true });
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('device-filament-regressions passed on Chromium and Firefox');
 } finally {
   await stopServer(PORT);

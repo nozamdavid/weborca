@@ -1,17 +1,16 @@
 #!/usr/bin/env node
-/** Frozen-artifact Chromium regression, following prefs.mjs and the app harness. */
+/** The slicing thread preference: its choices, how it is stored, and the thread count that reaches the engine. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { chromium } from '../node_modules/playwright/index.mjs';
-import { startServer, stopServer } from './lib/dist.mjs';
+import { chromium } from './lib/browser.mjs';
+import { repoRoot, startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
 const port = Number(process.env.PORT || 5317);
 const url = process.env.APP_TEST_BASE_URL || `http://127.0.0.1:${port}`;
-const output = process.env.APP_TEST_OUTPUT;
-assert.ok(output, 'APP_TEST_OUTPUT must name the private evidence directory');
-assert.equal(process.env.APP_TEST_FROZEN_DIST, '1');
+const output = process.env.APP_TEST_OUTPUT || `${repoRoot}/wasm/build/tests-app/slicing-thread-preference`;
+fs.mkdirSync(output, { recursive: true });
 const evidence = { checks: [], worker: [], errors: [], blocked: [], layouts: [] };
 const save = () => fs.writeFileSync(`${output}/results.json`, JSON.stringify(evidence, null, 2));
 const pass = name => { evidence.checks.push(name); console.log(`PASS ${name}`); save(); };
@@ -35,7 +34,8 @@ async function fresh(hardware, preference, failInit = false) {
       sessionStorage.setItem('thread-test-seeded', '1');
     }
     window.__threadMessages = [];
-    let count = 0, fail = failInit;
+    window.__failInit = failInit;
+    let count = 0;
     const Worker = window.Worker;
     window.Worker = new Proxy(Worker, { construct(target, args) {
       const worker = Reflect.construct(target, args), id = ++count;
@@ -45,8 +45,7 @@ async function fresh(hardware, preference, failInit = false) {
         if (['init', 'slice', 'abort'].includes(message?.method)) {
           const entry = { direction: 'request', worker: id, method: message.method, threads: message.args?.threads, plateIndex: message.args?.plateIndex, time: performance.now() };
           window.__threadMessages.push(entry); console.log('[thread-test] ' + JSON.stringify(entry));
-          if (message.method === 'init' && fail) {
-            fail = false;
+          if (message.method === 'init' && window.__failInit) {
             worker.terminate();
             setTimeout(() => worker.dispatchEvent(new ErrorEvent('error', { message: 'thread-test isolated init request failure' })), 100);
             return;
@@ -88,7 +87,7 @@ async function setupCube() {
   await page.evaluate(() => window.__prefsStore.getState().setGeneralPref('autosave', false));
   await page.selectOption('#process-select', '0.20mm Standard @Voron');
   await page.selectOption('#filament-select', 'Generic PLA @System');
-  await page.setInputFiles('#model-file', 'tests/data/20mm_cube.obj');
+  await page.setInputFiles('#model-file', `${repoRoot}/tests/data/20mm_cube.obj`);
   await page.waitForFunction(() => window.__appStore.getState().modelObjects?.length && !window.__appStore.getState().isModelLoading);
 }
 const messages = () => page.evaluate(() => window.__threadMessages);
@@ -100,6 +99,8 @@ async function slice(plate = false) {
   assert.equal(await page.evaluate(() => window.__appStore.getState().engineError), null);
   assert.ok(await page.evaluate(() => window.__appStore.getState().sliceResult?.gcode.length > 0));
 }
+// Without a change the engine returns the last slice before it reports any progress.
+const infill = (density) => page.evaluate(density => window.__appStore.getState().applyOptionChange('sparse_infill_density', density), density);
 async function result() {
   return page.evaluate(async () => {
     const state = window.__appStore.getState(), engine = window.__orcaEngine;
@@ -119,7 +120,7 @@ async function preview() {
   assert.ok(before > after.range);
 }
 try {
-  if (!process.env.APP_TEST_BASE_URL) await startServer(port, 'thread-preference');
+  if (!process.env.APP_TEST_BASE_URL) await startServer(port, 'slicing-thread-preference');
   let context = await fresh(32);
   await page.keyboard.press('Escape');
   await page.keyboard.press('Control+p');
@@ -129,7 +130,9 @@ try {
   for (const language of ['en', 'es']) for (const [width, height] of [[1280, 900], [390, 844]]) for (const fontScale of [100, 150]) {
     await page.setViewportSize({ width, height });
     await page.evaluate(({ language, fontScale }) => { window.__prefsStore.getState().setGeneralPref('language', language); window.__prefsStore.getState().setDisplayPref('fontScale', fontScale); }, { language, fontScale });
+    // In a narrow window the dialog becomes a sheet that slides in.
     await page.waitForTimeout(100);
+    await page.locator('#pref-slicing-threads').evaluate(node => Promise.all(node.closest('.ds-dialog').getAnimations().map(animation => animation.finished)));
     const layout = await page.evaluate(() => ['pref-slicing-threads', 'pref-slicing-threads-help', 'pref-close-btn'].map(id => {
       const element = document.getElementById(id), rect = element.getBoundingClientRect();
       return { id, text: element.textContent, visible: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight, clipped: element.scrollWidth > element.clientWidth };
@@ -154,9 +157,9 @@ try {
   context = await fresh(32);
   await page.keyboard.press('Escape');
   await setupCube();
-  assert.equal((await messages()).find(m => m.method === 'init').threads, 8);
-  await slice(); const eight = await result();
-  assert.equal((await messages()).filter(m => m.method === 'slice').at(-1).threads, 8);
+  assert.equal((await messages()).find(m => m.method === 'init').threads, 12);
+  await slice(); const auto = await result();
+  assert.equal((await messages()).filter(m => m.method === 'slice').at(-1).threads, 12);
   await page.evaluate(() => {
     const a = window.__appStore.getState(), p = window.__previewStore.getState();
     const before = [a.currentConfig, a.pendingOptions, a.sliceResult, a.gcodeUrl, p.stats, p.layersCount, window.__orcaEngine];
@@ -165,29 +168,31 @@ try {
     if (!before.every((value, i) => value === [b.currentConfig, b.pendingOptions, b.sliceResult, b.gcodeUrl, q.stats, q.layersCount, window.__orcaEngine][i])) throw new Error('Preference invalidated application state');
   });
   await slice(); const sixteen = await result();
-  assert.deepEqual(sixteen.config, eight.config);
-  assert.equal(hash(normalized(sixteen.gcode)), hash(normalized(eight.gcode)));
+  assert.deepEqual(sixteen.config, auto.config);
+  assert.equal(hash(normalized(sixteen.gcode)), hash(normalized(auto.gcode)));
   let requests = await messages();
   assert.equal(requests.filter(m => m.method === 'slice').at(-1).threads, 16);
   assert.equal(requests.filter(m => m.method === 'init').length, 1);
   await slice(true);
   assert.equal((await messages()).filter(m => m.method === 'slice').at(-1).threads, 16);
-  pass('hardware32 creation Auto8, ordinary Auto8/16 same real engine, plate16, exact config and narrow G-code parity, no preference invalidation');
+  pass('hardware32 creation Auto12, ordinary Auto12/16 same real engine, plate16, exact config and narrow G-code parity, no preference invalidation');
+  await infill('30%');
   await page.evaluate(() => { window.__prefsStore.getState().setGeneralPref('slicingThreads', 'auto'); window.__changeThreadDuringJob = true; });
   await slice();
   assert.equal(await page.evaluate(() => window.__midJobChanged), true);
-  assert.equal((await messages()).filter(m => m.method === 'slice').at(-1).threads, 8);
+  assert.equal((await messages()).filter(m => m.method === 'slice').at(-1).threads, 12);
   assert.equal(await page.evaluate(() => window.__prefsStore.getState().general.slicingThreads), 16);
   await slice();
   assert.equal((await messages()).filter(m => m.method === 'slice').at(-1).threads, 16);
-  pass('preference changed on real progress: submitted job8 completes, next job16');
+  pass('preference changed on real progress: submitted job12 completes, next job16');
+  await infill('40%');
   await page.evaluate(() => { window.__cancelPromise = window.__appStore.getState().startSlice(); });
   await page.waitForFunction(() => window.__threadMessages.filter(m => m.method === 'slice').length >= 6);
   await page.evaluate(() => window.__appStore.getState().cancelSlice());
   await page.evaluate(() => window.__cancelPromise);
   assert.ok((await messages()).some(m => m.method === 'abort'));
   assert.equal(await page.evaluate(() => window.__appStore.getState().isSlicing), false);
-  assert.equal(await page.evaluate(() => window.__appStore.getState().sliceStatusText), 'Slicing canceled.');
+  assert.equal(await page.evaluate(() => window.__appStore.getState().sliceStatusText), 'Slicing canceled');
   assert.equal(await page.evaluate(() => window.__appStore.getState().sliceResult), null);
   await slice(); await preview();
   pass('real worker abort followed by successful slice16 and preview coexistence');
@@ -199,52 +204,13 @@ try {
   pass('hardware8 persisted16 clamps creation and both real job paths to8');
   await context.close();
   context = await fresh(32, 'auto', true);
-  await page.waitForFunction(() => window.__appStore?.getState().engineError?.includes('isolated init request failure'));
-  await page.evaluate(async () => { window.__prefsStore.getState().setGeneralPref('slicingThreads', 16); await window.__appStore.getState().initApp(); });
+  await page.waitForFunction(() => window.__appStore?.getState().engineError?.startsWith('Engine initialization failed'));
+  await page.evaluate(async () => { window.__failInit = false; window.__prefsStore.getState().setGeneralPref('slicingThreads', 16); await window.__appStore.getState().initApp(); });
   await ready();
-  assert.deepEqual((await messages()).filter(m => m.method === 'init').map(m => m.threads), [8, 16]);
+  assert.deepEqual((await messages()).filter(m => m.method === 'init').map(m => m.threads), [12, 12, 16], 'both runtimes are tried before the start fails');
   await page.keyboard.press('Escape'); await setupCube(); await slice();
-  pass('isolated failed init request retries current preference16 and real engine slices');
+  pass('failed init requests of both runtimes, then a retry with current preference16 and real engine slices');
   await context.close();
-  if (process.env.APP_TEST_PRIVATE_PROJECT) {
-    context = await fresh(32, 16); await page.keyboard.press('Escape');
-    await page.evaluate(async () => { window.__prefsStore.getState().setGeneralPref('autosave', false); await window.__appStore.getState().chooseVendor('BBL'); });
-    await page.setInputFiles('#project-file-input', process.env.APP_TEST_PRIVATE_PROJECT);
-    await page.waitForFunction(() => window.__appStore.getState().engineError || (!window.__appStore.getState().isModelLoading && window.__appStore.getState().modelObjects?.length), null, { timeout: 180000 });
-    assert.equal(await page.evaluate(() => window.__appStore.getState().engineError), null);
-    await page.waitForFunction(() => window.__historyStore.getState().currentSnapshot?.modelFileName === window.__appStore.getState().modelFile.name, null, { timeout: 180000 });
-    await page.click('#slice-btn');
-    await page.waitForFunction(() => !window.__appStore.getState().isSlicing && (window.__appStore.getState().sliceResult || window.__appStore.getState().engineError), null, { timeout: 240000 });
-    assert.equal(await page.evaluate(() => window.__appStore.getState().engineError), null);
-    const actual = await result();
-    evidence.privateProject = { configHash: hash(JSON.stringify(actual.config)), normalizedHash: hash(normalized(actual.gcode)), canonicalHash: hash(actual.gcode.split('\n').filter(line => line.trim() && !line.trimStart().startsWith(';')).join('\n')), stats: { ...actual.stats, gcode: undefined } };
-    const readbackHash = await page.evaluate(async () => { const s = window.__appStore.getState(); const bytes = await window.__orcaEngine.readFile(s.sliceResult.gcodePath); return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))); });
-    assert.equal(Buffer.from(readbackHash).toString('hex'), hash(actual.gcode));
-    const referenceLog = fs.readFileSync('docs/superpowers/performance-20261013/resumed-sol/higher-thread-paired/resumed-accepted-1-slice.log', 'utf8');
-    const reference = JSON.parse(referenceLog.split('\n').find(line => line.startsWith('{"module"')));
-    evidence.privateProject.referenceConfigHash = reference.configHash;
-    if (evidence.privateProject.configHash === reference.configHash) {
-      assert.equal(evidence.privateProject.normalizedHash, reference.normalizedHash);
-      assert.equal(evidence.privateProject.canonicalHash, reference.commandHash);
-    } else evidence.privateProject.parityScope = 'UI project import configuration differs from the maintained engine fixture; normalization was not widened.';
-    save();
-    await preview();
-    // Await both operations together so a listener timeout is retained by catch.
-    const [download] = await Promise.all([
-      page.waitForEvent('download'),
-      page.click('#download-link')
-    ]);
-    await download.saveAs(`${output}/sylvanas-export.gcode`);
-    const exported = fs.readFileSync(`${output}/sylvanas-export.gcode`, 'utf8');
-    evidence.privateProject.exportBytes = Buffer.byteLength(exported);
-    evidence.privateProject.exportSha256 = hash(exported);
-    assert.equal(hash(exported.split('\n').filter(line => line.trim() && !line.trimStart().startsWith(';')).join('\n')), evidence.privateProject.canonicalHash);
-    await page.keyboard.press('Control+p'); await page.waitForSelector('#pref-slicing-threads');
-    await page.click('#pref-close-btn');
-    await page.screenshot({ path: `${output}/sylvanas-preview.png` });
-    pass('private local UI project import, slice16, export/readback, preview sliders and Preferences button response');
-    await context.close();
-  }
   assert.deepEqual(evidence.errors, []);
   assert.deepEqual(evidence.blocked, []);
 } catch (error) {

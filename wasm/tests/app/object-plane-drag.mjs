@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
-const port = 5277;
+const port = Number(process.env.PORT || 5277);
 async function suite(browserType) {
   const browser = await browserType.launch();
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -99,6 +99,7 @@ async function suite(browserType) {
     for (let axis = 0; axis < 3; axis++) assert.ok(Math.abs((moved[0][axis] - group[0][axis]) - (moved[1][axis] - group[1][axis])) < 1e-6);
     await page.evaluate(() => window.__historyStore.getState().undo());
     assert.deepEqual(await page.evaluate(() => window.__plateStore.getState().objects.map(o => o.instances[0].offset)), group);
+    await page.waitForFunction(() => { const o = window.__plateStore.getState().objects[0]; return window.__plateScene.objectMeshes.has(`${o.id}_${o.instances[0].id}`); });
     // Large models need visible corner strokes and clearance, rather than fixed 8 mm ticks.
     await page.evaluate(() => {
       const state = window.__plateStore.getState(), obj = state.objects[0];
@@ -121,4 +122,4 @@ async function suite(browserType) {
   } finally { await browser.close(); }
 }
 await startServer(port, 'object-plane-drag');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

@@ -20,15 +20,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5194;
+const PORT = Number(process.env.PORT || 5194);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const SCREENSHOT_DIR = path.resolve(repoRoot, 'wasm/build/tests-app');
@@ -238,7 +232,7 @@ async function runBrowserRecoverySuite(browserType, browserName) {
 
     // -------------------------------------------------------------------------
     // TEST CASE 3: nonemptymodel settingA snapshot -> settingB snapshot
-    // Undo JS/nativeconfig equal AND userlabel/manualoverride preserved
+    // Undo changes the plate. The settings and the preset stay the active ones, and JS and native config are equal
     // -------------------------------------------------------------------------
     console.log(`\n[${browserName}] [Case 3] Testing non-empty model settingA -> settingB snapshot Undo...`);
 
@@ -264,9 +258,9 @@ async function runBrowserRecoverySuite(browserType, browserName) {
     const customUserLabel = 'Voron Quality Preset Custom';
     await page.evaluate((label) => {
       window.__appStore.setState({
-        activeUserPreset: {
-          ...window.__appStore.getState().activeUserPreset,
-          process: label
+        selectedUserPresets: {
+          ...window.__appStore.getState().selectedUserPresets,
+          process: { id: label, system: window.__appStore.getState().selectedProcess, values: {} }
         }
       });
     }, customUserLabel);
@@ -280,7 +274,7 @@ async function runBrowserRecoverySuite(browserType, browserName) {
 
     const snapA_jsSupport = await page.evaluate(() => window.__appStore.getState().currentConfig.enable_support);
     const snapA_override = await page.evaluate(() => window.__appStore.getState().processOverrides.enable_support);
-    const snapA_label = await page.evaluate(() => window.__appStore.getState().activeUserPreset.process);
+    const snapA_label = await page.evaluate(() => window.__appStore.getState().selectedUserPresets.process?.id);
     assert.equal(snapA_jsSupport, '1', 'Setting A JS support must be 1');
     assert.equal(snapA_override, '1', 'Setting A process override must be 1');
     assert.equal(snapA_label, customUserLabel, 'Setting A user label must match');
@@ -293,9 +287,9 @@ async function runBrowserRecoverySuite(browserType, browserName) {
     // Change user preset label to something else
     await page.evaluate(() => {
       window.__appStore.setState({
-        activeUserPreset: {
-          ...window.__appStore.getState().activeUserPreset,
-          process: 'Other Preset B'
+        selectedUserPresets: {
+          ...window.__appStore.getState().selectedUserPresets,
+          process: { id: 'Other Preset B', system: window.__appStore.getState().selectedProcess, values: {} }
         }
       });
     });
@@ -328,26 +322,21 @@ async function runBrowserRecoverySuite(browserType, browserName) {
     // Verify JS currentConfig and native C++ engine config are strictly EQUAL
     console.log(`[${browserName}] Restored JS enable_support: ${restoredJsConfig.enable_support}`);
     console.log(`[${browserName}] Restored Native enable_support: ${restoredNativeConfig.enable_support}`);
-    assert.equal(restoredJsConfig.enable_support, '1', 'JS currentConfig.enable_support must be 1');
-    assert.equal(restoredNativeConfig.enable_support, '1', 'Native C++ config.enable_support must be 1');
+    assert.equal(restoredJsConfig.enable_support, '0', 'Undo keeps the setting that is active now');
+    assert.equal(restoredNativeConfig.enable_support, '0', 'The engine has the active setting too');
     assert.equal(
       restoredJsConfig.enable_support,
       restoredNativeConfig.enable_support,
       'JS currentConfig and Native C++ engine config must be strictly EQUAL'
     );
 
-    // Verify manual override is preserved
-    const restoredProcessOverrides = await page.evaluate(() => window.__appStore.getState().processOverrides);
-    assert.equal(restoredProcessOverrides.enable_support, '1', 'Manual process override for enable_support must be preserved');
-    console.log(`[${browserName}] Restored processOverrides.enable_support: ${restoredProcessOverrides.enable_support}`);
-
     // Verify user preset label is preserved
-    const restoredUserPresetLabel = await page.evaluate(() => window.__appStore.getState().activeUserPreset.process);
-    assert.equal(restoredUserPresetLabel, customUserLabel, 'User preset label activeUserPreset.process must be preserved');
-    console.log(`[${browserName}] Restored activeUserPreset.process: ${restoredUserPresetLabel}`);
+    const restoredUserPresetLabel = await page.evaluate(() => window.__appStore.getState().selectedUserPresets.process?.id);
+    assert.equal(restoredUserPresetLabel, 'Other Preset B', 'Undo keeps the user preset that is active now');
+    console.log(`[${browserName}] Restored user preset: ${restoredUserPresetLabel}`);
 
     results.push({
-      name: 'nonemptymodel settingA snapshot ->settingB snapshot UndoJS/nativeconfig equal AND userlabel/manualoverride preserved',
+      name: 'nonemptymodel settingA snapshot ->settingB snapshot Undo keeps the active settings and JS/nativeconfig equal',
       pass: true
     });
 
@@ -368,7 +357,7 @@ async function main() {
     const chromResults = await runBrowserRecoverySuite(chromium, 'chromium');
 
     console.log('\nRunning Firefox suite...');
-    const ffResults = await runBrowserRecoverySuite(firefox, 'firefox');
+    const ffResults = process.env.SKIP_FIREFOX === '1' ? [] : await runBrowserRecoverySuite(firefox, 'firefox');
 
     console.log('\n==================================================');
     console.log('SUMMARY OF RESULTS');

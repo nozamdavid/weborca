@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -48,8 +48,8 @@ async function runSuite(browserType, browserName) {
       await window.__appStore.getState().importModelFile(new File([new Uint8Array(bytes)], 'cube.obj'));
     }, Array.from(CUBE));
     await page.waitForFunction(() => window.__plateStore.getState().objects.length === 1);
-    await page.waitForFunction(() => !document.getElementById('slice-btn')?.disabled);
-    await page.click('#slice-btn');
+    await page.waitForFunction(() => !document.getElementById('slice-plate-btn')?.disabled);
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => {
       const s = window.__appStore.getState();
       return !s.isSlicing && s.sliceResult;
@@ -68,12 +68,12 @@ async function runSuite(browserType, browserName) {
     const dlg = page.locator('#send-to-printer-dialog');
     await dlg.waitFor({ state: 'visible' });
 
-    log('verify dialog DOM location: direct child of document.body via Portal');
-    const isDirectBodyChild = await page.evaluate(() => {
+    log('the dialog is rendered outside the statistics panel');
+    const insidePreview = await page.evaluate(() => {
       const el = document.getElementById('send-to-printer-dialog');
-      return el?.parentElement === document.body;
+      return !el || !!el.closest('#orca-preview-view, .slice-stats-panel');
     });
-    assert.equal(isDirectBodyChild, true, 'Dialog backdrop must be rendered as direct child of document.body');
+    assert.equal(insidePreview, false, 'no panel of the Preview may clip the dialog');
 
     log('verify dialog backdrop covers full viewport');
     const viewport = page.viewportSize();
@@ -84,7 +84,7 @@ async function runSuite(browserType, browserName) {
     assert.equal(backdropBox.height, viewport.height);
 
     log('verify modal content is centered in screen and outside stats box bounds');
-    const modalContent = dlg.locator('.modal-content');
+    const modalContent = dlg.locator('.printer-send');
     const modalBox = await modalContent.boundingBox();
     assert.ok(modalBox, 'modal content bounding box must exist');
     log(`modalContent bounding box: x=${modalBox.x}, y=${modalBox.y}, width=${modalBox.width}, height=${modalBox.height}`);
@@ -107,14 +107,14 @@ async function runSuite(browserType, browserName) {
     const activeId = await page.evaluate(() => document.activeElement?.id);
     assert.equal(activeId, 'send-filename', 'Filename input should have active focus on open');
 
-    const screenshotDir = path.resolve(__dirname, 'screenshots');
+    const screenshotDir = path.resolve(__dirname, '../../build/tests-app');
     fs.mkdirSync(screenshotDir, { recursive: true });
     const screenshotPath = path.resolve(screenshotDir, `send-to-printer-${browserName}.png`);
     await page.screenshot({ path: screenshotPath });
     log(`saved screenshot to ${screenshotPath}`);
 
     log('verify dismissal: click inside modal content does not close dialog');
-    await modalContent.locator('h3').click();
+    await modalContent.locator('h2').click();
     assert.equal(await dlg.count(), 1, 'Clicking inside must not dismiss');
 
     log('verify dismissal: click outside (on backdrop) closes dialog');
@@ -145,7 +145,7 @@ async function runSuite(browserType, browserName) {
 await startServer(PORT, 'send-to-printer-dialog');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('Send to printer dialog portal and dismissal tests PASSED on Chromium and Firefox.');
 } catch (err) {
   console.error('Send to printer dialog tests FAILED:', err);

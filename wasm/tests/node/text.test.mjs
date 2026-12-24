@@ -453,3 +453,55 @@ test('useSurface wraps text around cylindrical model', async () => {
     core.dispose();
   }
 });
+
+test('text on its own is placed in the middle of the plate it is added to and slices there', async () => {
+  const mod = await import(modulePath);
+  const core = await createEngineCore({ moduleFactory: mod.createOrcaEngine || mod.default, threads: 4 });
+  try {
+    for (const name of ['resources.json', 'profiles/OrcaFilamentLibrary.json', 'profiles/Voron.json'])
+      await core.addVendorBundle(JSON.parse(fs.readFileSync(path.join(bundleDir, name), 'utf8')));
+    await core.call('init', { resourcesDir: '/resources', dataDir: '/data' });
+    await core.call('loadVendors', {});
+    await core.call('selectPresets', {
+      printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron', filaments: ['Generic PLA @System'] });
+    core.writeFile('/fonts/DejaVuSans.ttf', fs.readFileSync(path.join(repoRoot, 'wasm/app/public/fonts/DejaVuSans.ttf')));
+    const style = { text: 'ORCA', fontPath: '/fonts/DejaVuSans.ttf', fontName: 'DejaVu Sans', size: 10, depth: 2 };
+    await core.call('addPlate', {});
+
+    for (const plateIndex of [undefined, 1]) {
+      const added = await core.call('addText', { volumeType: 'new_object', ...style, plateIndex });
+      const list = await core.call('listPlates', {});
+      const plate = (list.plates ?? list)[plateIndex ?? 0];
+      assert.ok(plate.instances.some(item => item.objectId === added.objectId));
+      const [minX, minY, minZ, maxX, maxY] = added.boundingBox;
+      assert.ok(Math.abs((minX + maxX) / 2 - (plate.origin[0] + 150)) < 0.01, `x ${minX} ${maxX}`);
+      assert.ok(Math.abs((minY + maxY) / 2 - (plate.origin[1] + 150)) < 0.01, `y ${minY} ${maxY}`);
+      assert.ok(Math.abs(minZ) < 0.001, `z ${minZ}`);
+      await core.call('slice', { outPath: '/out/text.gcode', threads: 4, plateIndex: plate.index });
+    }
+    await assert.rejects(core.call('addText', { volumeType: 'new_object', ...style, plateIndex: 5 }), /Invalid plate index/);
+    assert.equal((await core.call('getObjectTree', {})).objects.length, 2);
+  } finally {
+    core.dispose();
+  }
+});
+
+test('text reports the characters its font has no glyph for', async () => {
+  const mod = await import(modulePath);
+  const core = await createEngineCore({ moduleFactory: mod.createOrcaEngine || mod.default, threads: 4 });
+  try {
+    await core.call('init', { resourcesDir: '/resources', dataDir: '/data' });
+    core.writeFile('/fonts/DejaVuSans.ttf', fs.readFileSync(path.join(repoRoot, 'wasm/app/public/fonts/DejaVuSans.ttf')));
+    core.writeFile('/models/cube.obj', fs.readFileSync(path.join(repoRoot, 'tests/data/20mm_cube.obj')));
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    const [{ id: objectId }] = (await core.call('getObjectTree', {})).objects;
+    const style = { fontPath: '/fonts/DejaVuSans.ttf', fontName: 'DejaVu Sans', size: 6, depth: 1 };
+    const added = await core.call('addText', { objectId, volumeType: 'part', text: 'AB日本日', ...style });
+    assert.deepEqual(added.missingGlyphs, ['日', '本']);
+    const updated = await core.call('updateText', { objectId, volumeId: added.volumeId, text: 'AB', ...style });
+    assert.deepEqual(updated.missingGlyphs, []);
+    await assert.rejects(core.call('addText', { objectId, volumeType: 'part', text: '日本', ...style }), /no glyph for: 日 本/);
+  } finally {
+    core.dispose();
+  }
+});

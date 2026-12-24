@@ -21,7 +21,7 @@ const legend = {title:'Line Type',type:'features',items:[{id:2,name:'Outer wall'
 export const usePreviewStore = create((set,get) => ({
   isInitialized:true,isLoading:false,layersCount:12,layersZs:Array.from({length:12},(_,i)=>(i+1)*.2),
   minLayer:0,maxLayer:11,minMove:10,maxMove:110,currentMove:110,viewType:'FeatureType',showGcodeWindow:false,legend,
-  stats:{layers:12,timeS:125,filamentMm:2200,filamentG:6.6,features:[{name:'Outer wall',timeS:70,percent:56}]},
+  stats:{layers:12,timeS:125,filamentMm:2200,filamentG:6.6,flushedMm:700,flushedG:2.1,features:[{name:'Outer wall',timeS:70,percent:56}]},
   setLayerRangeAction:(minLayer,maxLayer)=>{calls.push(['layers',minLayer,maxLayer]);set({minLayer,maxLayer})},
   resetLayersAction:()=>set({minLayer:0,maxLayer:11}),
   setViewTypeAction:viewType=>{calls.push(['scheme',viewType]);set({viewType})},
@@ -33,11 +33,17 @@ export const usePreviewStore = create((set,get) => ({
 export const usePrefsStore = create((set,get)=>({display:{previewLowQuality:false,previewLighting:true,previewShowFps:false},setDisplayPref:(key,value)=>set({display:{...get().display,[key]:value}})}));
 export const usePlatesStore = create(()=>({activePlateIndex:0}));
 export const usePrinterConnectionStore = create(set=>({sendDialogOpen:false,openSendDialog:()=>{calls.push(['send']);set({sendDialogOpen:true})}}));
+export const acrossTabs = (_name, job) => Promise.resolve().then(job);
+export const withSignIn = (_printer, send) => send();
 export const useHistoryStore = create(()=>({}));
 export const requestNewProject = () => {};
 export const requestOpenProject = () => {};
 export const exportGcode = ()=>calls.push(['export']);
+// The calibration code is bundled along and imports these; the preview does not call them.
+export const captureSettings = () => null, restoreSnapshot = async () => {};
+export const dropUnchanged = () => {}, isNumberList = () => false, optionKind = () => undefined, recordEdits = () => ({});
 export const useTranslation = ()=>({t:key=>key});
+export const translate = key=>key;
 export const SavedPrinterSelector = ()=>null;
 export const SettingInput = ()=>null;
 export const SendToPrinterDialog = ({getGcode,defaultFilename})=>usePrinterConnectionStore(s=>s.sendDialogOpen)
@@ -137,7 +143,7 @@ test('mobile preview sheets retain live actions and state, export, and honest em
       await stats.getByRole('button',{name:'Send to printer'}).scrollIntoViewIfNeeded();
       if(process.env.EVIDENCE_DIR) await page.screenshot({path:`${process.env.EVIDENCE_DIR}/preview-stats-${width}-${scale}.png`});
     }
-    assert.match(await stats.innerText(),/2m 5s/); assert.match(await stats.innerText(),/6.60 g/);
+    assert.match(await stats.innerText(),/2m 5s/); assert.match(await stats.innerText(),/6.60 g/); assert.match(await stats.innerText(),/Flushed 700 mm \(2\.10 g\)/);
     assert.match(await stats.innerText(),/0.42/); assert.match(await stats.innerText(),/Fixture PLA/);
     await stats.getByRole('button',{name:'Download G-code'}).click();
     await stats.getByRole('button',{name:'Send to printer'}).click();

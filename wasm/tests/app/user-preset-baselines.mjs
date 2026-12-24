@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-/** Saved preset reset targets must survive slot changes, empty recovery and Undo. */
+/** Saved preset reset targets must survive slot changes, a reload and Undo. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const port = Number(process.env.PORT || 5220);
@@ -90,17 +90,19 @@ async function run(browserType, name) {
     assert.equal(await page.evaluate(() => window.__autosave.writeAutosave()), true);
     await page.reload();
     await page.waitForFunction(() => window.__appStore?.getState().isEngineReady, null, { timeout: 90000 });
-    await page.waitForSelector('#recovery-dialog');
-    await page.click('#recovery-restore');
-    await page.waitForFunction(() => !document.querySelector('#recovery-dialog') || document.querySelector('#recovery-dialog [role="alert"]'), null, { timeout: 60000 });
-    assert.equal(await page.locator('#recovery-dialog').count(), 0, 'recovery completes');
+    // The start itself brings the saved setup back, so a backup without objects is not offered.
+    await page.waitForFunction(() => window.__appStore.getState().selectedFilaments.length === 2);
+    assert.equal(await page.locator('#recovery-dialog').count(), 0, 'nothing is left to recover');
     await verify();
     assert.deepEqual(await page.evaluate(() => [window.__appStore.getState().selectedProcess, window.__appStore.getState().selectedPrinter]), [processName, printerName]);
-    assert.equal(await page.evaluate(async () => (await window.__orcaEngine.getConfig()).nozzle_temperature.split(',')[1]), '237', 'empty recovery retains the second user filament');
+    assert.equal(await page.evaluate(async () => (await window.__orcaEngine.getConfig()).nozzle_temperature.split(',')[1]), '237', 'the reload retains the second user filament');
+    // Undo moves the settings only for a step that recorded them, as removing a filament does.
     await page.evaluate(async () => {
       await window.__historyStore.getState().initHistory();
+      const { selectedVendor, selectedPrinter, selectedProcess, selectedFilaments, selectedUserPresets, calibrationChanges, currentConfig } = window.__appStore.getState();
+      const settingsBefore = { selection: { selectedVendor, selectedPrinter, selectedProcess, selectedFilaments }, selectedUserPresets, calibrationChanges, currentConfig };
       await window.__appStore.getState().chooseProcess('0.20mm Standard @Voron');
-      await window.__historyStore.getState().commitTransaction('System process');
+      await window.__historyStore.getState().commitTransaction('System process', { settingsBefore });
       await window.__historyStore.getState().undo();
     });
     await verify();
@@ -109,7 +111,7 @@ async function run(browserType, name) {
     assert.equal(await page.evaluate(async () => (await window.__orcaEngine.getConfig()).layer_height), '0.2', 'Redo restores the system process');
     await page.evaluate(() => window.__historyStore.getState().undo());
     await verify();
-    console.log(`[${name}] saved reset targets, slot changes, resaving, empty recovery and Undo/Redo passed`);
+    console.log(`[${name}] saved reset targets, slot changes, resaving, reload and Undo/Redo passed`);
   } catch (error) {
     console.error(await page.evaluate(() => ({ error: window.__appStore?.getState().engineError,
       recoveryError: document.querySelector('#recovery-dialog [role="alert"]')?.textContent })));
@@ -122,7 +124,7 @@ async function run(browserType, name) {
 await startServer(port, 'user-preset-baselines');
 try {
   await run(chromium, 'chromium');
-  await run(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await run(firefox, 'firefox');
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

@@ -5,6 +5,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createEngineCore } from '../../web/engine-core.js';
+import { unzipSync, zipSync, strFromU8, strToU8 } from '../../app/node_modules/fflate/esm/index.mjs';
+import { hashGcode } from '../lib/gcode_hash.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -218,6 +220,242 @@ sys.stdout.buffer.write(output.getvalue())
     const restored = await core.call('getObjectTree', {});
     assert.equal(restored.objects[0].config.extruder, '2');
     assert.equal(restored.objects[0].volumes[0].extruder, 2);
+  });
+
+  test('openProject keeps the bed type stored in the project', async () => {
+    await core.call('selectPresets', {
+      printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron', filaments: ['Generic PLA @System']
+    });
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    await core.call('setOptions', { options: { curr_bed_type: 'Engineering Plate' } });
+    await core.call('saveProject', { path: '/out/bed-type.3mf' });
+    await core.call('openProject', { path: '/out/bed-type.3mf' });
+    assert.equal((await core.call('getConfig')).curr_bed_type, 'Engineering Plate');
+  });
+
+  test('a saved Bambu project slices the same in a session without the BBL profiles', async () => {
+    await core.call('selectPresets', {
+      printer: 'Bambu Lab X1 Carbon 0.4 nozzle', process: '0.20mm Standard @BBL X1C', filaments: ['Bambu PLA Basic @BBL X1C']
+    });
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    const [{ id: objectId, instances: [{ id: instanceId }] }] = await core.call('listObjects');
+    await core.call('setInstanceTransform', { objectId, instanceId, offset: [128, 128, 10] });
+    await core.call('saveProject', { path: '/out/bambu.3mf' });
+    const sliceSaved = async (engine) => {
+      await engine.call('openProject', { path: '/out/bambu.3mf' });
+      await engine.call('slice', { outPath: '/out/bambu.gcode', threads: 2 });
+      return hashGcode(Buffer.from(engine.readFile('/out/bambu.gcode')));
+    };
+
+    const mod = await import(modulePath);
+    const fresh = await createEngineCore({ moduleFactory: mod.createOrcaEngine || mod.default, threads: 2 });
+    try {
+      for (const file of ['resources.json', 'profiles/OrcaFilamentLibrary.json', 'profiles/Voron.json'])
+        await fresh.addVendorBundle(JSON.parse(fs.readFileSync(path.join(bundleDir, file), 'utf8')));
+      await fresh.call('init', { resourcesDir: '/resources', dataDir: '/data' });
+      await fresh.call('loadVendors', {});
+      fresh.writeFile('/out/bambu.3mf', core.readFile('/out/bambu.3mf'));
+      assert.equal(await sliceSaved(fresh), await sliceSaved(core));
+    } finally {
+      fresh.dispose();
+    }
+  });
+
+  test('loading a brand leaves the open project as it is', async () => {
+    const settings = {
+      filament_colour: '#000000;#FFFFFF', enable_prime_tower: '1', wipe_tower_x: '200', wipe_tower_y: '60',
+      flush_volumes_matrix: '0,111,222,0', flush_multiplier: '0.75', curr_bed_type: 'Engineering Plate'
+    };
+    await core.call('selectPresets', {
+      printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron',
+      filaments: ['Generic PLA @System', 'Generic PLA @System']
+    });
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    await core.call('addModel', { path: '/models/cube.obj' });
+    await core.call('arrange', {});
+    const [, second] = (await core.call('getObjectTree')).objects;
+    await core.call('setVolumeExtruder', { objectId: second.id, volumeId: second.volumes[0].id, extruder: 2 });
+    assert.deepEqual((await core.call('setOptions', { options: settings })).errors, []);
+    await core.call('saveProject', { path: '/out/keep.3mf' });
+
+    // The same project with a filament preset that only this file has.
+    const archive = unzipSync(core.readFile('/out/keep.3mf'));
+    const entry = 'Metadata/project_settings.config';
+    const project = JSON.parse(strFromU8(archive[entry]));
+    project.filament_settings_id[0] = 'My PLA';
+    // No system preset behind it, so it stays a preset of its own.
+    project.inherits_group = ['', '', '', ''];
+    // The first half of the values are the first filament's variants.
+    project.nozzle_temperature.fill('231', 0, project.nozzle_temperature.length / 2);
+
+    const mod = await import(modulePath);
+    const fresh = await createEngineCore({ moduleFactory: mod.createOrcaEngine || mod.default, threads: 2 });
+    const addBundle = (file) => fresh.addVendorBundle(JSON.parse(fs.readFileSync(path.join(bundleDir, file), 'utf8')));
+    const state = async () => {
+      const objects = await fresh.call('listObjects');
+      const config = await fresh.call('getConfig');
+      await fresh.call('slice', { outPath: '/out/keep.gcode', threads: 2 });
+      return { objects, config, gcode: hashGcode(Buffer.from(fresh.readFile('/out/keep.gcode'))) };
+    };
+    const brandOf = async (name) =>
+      (await fresh.call('listPresets', { kind: 'printer', compatibleOnly: false })).find((p) => p.name === name)?.bundle;
+    try {
+      await addBundle('resources.json');
+      await addBundle('profiles/OrcaFilamentLibrary.json');
+      await fresh.call('init', { resourcesDir: '/resources', dataDir: '/data' });
+      await fresh.call('loadVendors', {});
+
+      // The project's own brand arrives after it, so all its presets come from the file.
+      fresh.writeFile('/out/keep.3mf', core.readFile('/out/keep.3mf'));
+      await fresh.call('openProject', { path: '/out/keep.3mf' });
+      let before = await state();
+      assert.equal(before.config.flush_multiplier, '0.75');
+      assert.equal(before.config.wipe_tower_x, '200');
+      await addBundle('profiles/Voron.json');
+      await fresh.call('loadVendors', {});
+      assert.deepEqual(await state(), before);
+      assert.equal(await brandOf('Voron 2.4 300 0.4 nozzle'), 'Voron');
+
+      // Another brand is looked at, with a preset of the file's own selected; then it is looked at again.
+      fresh.writeFile('/out/own.3mf', zipSync({ ...archive, [entry]: strToU8(JSON.stringify(project)) }));
+      await fresh.call('openProject', { path: '/out/own.3mf' });
+      before = await state();
+      assert.match(before.config.filament_settings_id, /My PLA/);
+      assert.match(before.config.nozzle_temperature, /^231,/);
+      await addBundle('profiles/BBL.json');
+      for (let i = 0; i < 2; i++) {
+        await fresh.call('loadVendors', {});
+        assert.deepEqual(await state(), before);
+        assert.equal(await brandOf('Bambu Lab X1 Carbon 0.4 nozzle'), 'BBL');
+      }
+    } finally {
+      fresh.dispose();
+    }
+  });
+
+  test('a loaded brand replaces the library filament it has its own of, also while that one is selected', async () => {
+    const mod = await import(modulePath);
+    const fresh = await createEngineCore({ moduleFactory: mod.createOrcaEngine || mod.default, threads: 2 });
+    const addBundle = (file) => fresh.addVendorBundle(JSON.parse(fs.readFileSync(path.join(bundleDir, file), 'utf8')));
+    try {
+      for (const file of ['resources.json', 'profiles/OrcaFilamentLibrary.json', 'profiles/Voron.json']) await addBundle(file);
+      await fresh.call('init', { resourcesDir: '/resources', dataDir: '/data' });
+      await fresh.call('loadVendors', {});
+      await fresh.call('selectPresets', {
+        printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron', filaments: ['Generic PLA @System']
+      });
+      await fresh.call('setOptions', { options: { nozzle_temperature: '231' } });
+      await addBundle('profiles/BBL.json');
+      await fresh.call('loadVendors', {});
+      const { compatibleFilaments } = await fresh.call('getCompatiblePresets', { printer: 'Bambu Lab X1 Carbon 0.4 nozzle' });
+      assert.ok(compatibleFilaments.includes('Generic PLA'), 'the brand\'s own');
+      assert.ok(!compatibleFilaments.includes('Generic PLA @System'), 'not the library one as well');
+      assert.match((await fresh.call('getConfig')).nozzle_temperature, /^231/, 'the unsaved value stays');
+    } finally {
+      fresh.dispose();
+    }
+  });
+
+  // A 20 mm cube twice, or once with a second part, saved and given other heights in the file.
+  const freshCube = async () => {
+    for (const o of await core.call('listObjects')) await core.call('deleteObject', { objectId: o.id });
+    await core.call('addModel', { path: '/models/cube.obj' });
+    const [cube] = await core.call('listObjects');
+    await core.call('setInstanceTransform', { objectId: cube.id, instanceId: cube.instances[0].id, offset: [130, 130, 10] });
+    return cube;
+  };
+  const withHeights = async (heights, autoDrop = 1) => {
+    const path = '/out/heights.3mf';
+    await core.call('saveProject', { path });
+    const archive = unzipSync(core.readFile(path));
+    const model = '3D/3dmodel.model', settings = 'Metadata/model_settings.config';
+    let item = 0;
+    archive[model] = strToU8(strFromU8(archive[model]).replace(/<item [^>]+>/g, line =>
+      line.replace(/transform="([^"]+)"/, (_, transform) => {
+        const cells = transform.trim().split(/\s+/);
+        cells[11] = heights[item++];
+        return `transform="${cells.join(' ')}"`;
+      })));
+    assert.equal(item, heights.length);
+    archive[settings] = strToU8(strFromU8(archive[settings]).replace('auto_drop="1"', `auto_drop="${autoDrop}"`));
+    core.writeFile(path, zipSync(archive));
+    return path;
+  };
+  const heights = async () => (await core.call('listObjects'))[0].instances.map(i => Math.round(i.offset[2] * 100) / 100);
+  const members = async () => (await core.call('listPlates')).flatMap(p => p.instances.map(i => i.instanceIndex));
+
+  test('each instance is seated by its own height and a buried one stays down', async () => {
+    const cube = await freshCube();
+    await core.call('duplicateInstance', { objectId: cube.id, instanceId: cube.instances[0].id });
+    for (const [given, opened, onPlates] of [
+      [[10, -30], [10, -30], [0]], [[-30, 10], [-30, 10], [1]], [[30, 10], [10, 10], [0, 1]], [[10, 30], [10, 10], [0, 1]],
+    ]) {
+      const path = await withHeights(given);
+      await core.call('openProject', { path });
+      assert.deepEqual(await heights(), opened, `opened ${given}`);
+      assert.deepEqual(await members(), onPlates, `on plates ${given}`);
+      // An import drops everything onto the bed.
+      await core.call('loadModel', { path });
+      assert.deepEqual(await heights(), [10, 10], `imported ${given}`);
+    }
+    // Removing the other instance leaves the buried one alone.
+    await core.call('openProject', { path: await withHeights([10, -30]) });
+    const [object] = await core.call('listObjects');
+    await core.call('deleteInstances', { instances: [{ objectId: object.id, instanceId: object.instances[0].id }] });
+    assert.deepEqual(await heights(), [-30]);
+    assert.deepEqual(await members(), []);
+  });
+
+  test('an edit that buries one instance seats it at once, not when another plate goes', async () => {
+    const cube = await freshCube();
+    const { instanceId } = await core.call('duplicateInstance', { objectId: cube.id, instanceId: cube.instances[0].id });
+    await core.call('setInstanceTransform', { objectId: cube.id, instanceId: cube.instances[0].id, offset: [80, 90, 10], rotation: [Math.PI / 2, 0, 0] });
+    await core.call('setInstanceTransform', { objectId: cube.id, instanceId, offset: [180, 90, 10] });
+    const [volume] = (await core.call('getObjectTree')).objects[0].volumes;
+    await core.call('setVolumeTransform', { objectId: cube.id, volumeId: volume.id, offset: [0, 0, -40] });
+    assert.deepEqual(await members(), [0, 1]);
+    assert.equal((await heights())[1], 50);
+  });
+
+  test('opening a project keeps the height of an object with several parts', async () => {
+    const cube = await freshCube();
+    await core.call('addVolume', { objectId: cube.id, type: 'part', shape: 'cube', size: [20, 20, 20], offset: [30, 0, 0] });
+    await core.call('openProject', { path: await withHeights([40]) });
+    assert.deepEqual(await heights(), [40]);
+    // Jobs that leave it where it is do not drop it either.
+    const [object] = await core.call('listObjects');
+    await core.call('renameObject', { objectId: object.id, name: 'raised' });
+    assert.deepEqual(await heights(), [40]);
+    await core.call('openProject', { path: await withHeights([-30]) });
+    assert.deepEqual(await heights(), [-9.95]);
+  });
+
+  test('moving an object with auto-drop switched off does not drop it', async () => {
+    await freshCube();
+    await core.call('openProject', { path: await withHeights([30], 0) });
+    const [object] = await core.call('listObjects');
+    await core.call('setInstanceTransform', { objectId: object.id, instanceId: object.instances[0].id, offset: [131, 130, 30] });
+    assert.deepEqual(await heights(), [30]);
+  });
+
+  test('each instance prints at its own height', async () => {
+    const cube = await freshCube();
+    const first = cube.instances[0].id;
+    const { instanceId: second } = await core.call('duplicateInstance', { objectId: cube.id, instanceId: first });
+    const move = (instanceId, offset, extra) => core.call('setInstanceTransform', { objectId: cube.id, instanceId, offset, ...extra });
+    const layers = async plateIndex => (await core.slice({ plateIndex, outPath: '/out/heights.gcode', threads: 1 })).layers;
+    // Twice as high as the first one: next to it, then on a plate of its own.
+    await move(first, [80, 130, 10]);
+    await move(second, [180, 130, 10], { scale: [1, 1, 2] });
+    assert.equal(await layers(0), 200, 'on one plate');
+    if ((await core.call('listPlates')).length < 2) await core.call('addPlate');
+    await move(second, [490, 130, 20]);
+    assert.equal(await layers(0), 100);
+    assert.equal(await layers(1), 200, 'on two plates');
+    // A first instance wholly below the bed leaves the other one as tall as it is.
+    await move(second, [490, 130, 10], { scale: [1, 1, 1] });
+    await core.call('openProject', { path: await withHeights([-30, 10]) });
+    assert.equal(await layers(1), 100, 'with the first one buried');
   });
 
 });

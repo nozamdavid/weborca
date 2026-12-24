@@ -12,18 +12,12 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium } = playwright;
+import { chromium } from './lib/browser.mjs';
 
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
-const PORT = parseInt(process.env.APP_TEST_PORT || process.env.PORT || '5140', 10);
+const PORT = parseInt(process.env.PORT || '5140', 10);
 const BASE_URL = process.env.APP_TEST_BASE_URL || `http://127.0.0.1:${PORT}`;
 
 async function runTest() {

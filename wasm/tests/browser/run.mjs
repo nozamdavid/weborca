@@ -1,5 +1,7 @@
 import { spawn, execSync } from 'node:child_process';
+import { once } from 'node:events';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -38,75 +40,50 @@ async function isServerRunning() {
   });
 }
 
-async function waitForServer(timeoutMs = 15000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    if (await isServerRunning()) return true;
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  return false;
-}
-
 let serverProcess = null;
 
 async function startServer() {
-  if (await isServerRunning()) {
-    console.log(`[Server] Static server already running on port ${PORT}`);
-    return;
-  }
+  // Another server on this port could serve other files, so the tests never use one they did not start.
+  const probe = net.createServer().listen(PORT, '127.0.0.1');
+  await once(probe, 'listening').catch((err) => {
+    throw new Error(`Port ${PORT} is not free (${err.code}); stop what uses it and run the tests again`);
+  });
+  await new Promise((resolve) => probe.close(resolve));
 
   console.log(`[Server] Starting static server on port ${PORT}...`);
   serverProcess = spawn(
-    'npx',
+    process.execPath,
     [
-      '--prefix',
-      'wasm/tests',
-      'serve',
+      'wasm/tests/node_modules/serve/build/main.js',
       '.',
       '-c',
       'wasm/web-smoke/serve.json',
       '-l',
-      String(PORT),
+      `tcp://127.0.0.1:${PORT}`,
+      '--no-port-switching',
       '--no-clipboard',
       '-L'
     ],
-    {
-      cwd: repoRoot,
-      stdio: 'ignore',
-      detached: true
-    }
+    { cwd: repoRoot, stdio: 'ignore' }
   );
 
-  const ready = await waitForServer();
-  if (!ready) {
-    throw new Error(`Server failed to start on port ${PORT} within timeout`);
+  const start = Date.now();
+  while (!(await isServerRunning())) {
+    if (serverProcess.exitCode !== null) throw new Error(`Server ended with code ${serverProcess.exitCode}`);
+    if (Date.now() - start > 15000) throw new Error(`Server failed to start on port ${PORT} within timeout`);
+    await new Promise((r) => setTimeout(r, 200));
   }
   console.log(`[Server] Server ready at ${BASE_URL}`);
 }
 
 async function stopServer() {
+  if (!serverProcess || serverProcess.exitCode !== null || serverProcess.signalCode !== null) return;
   console.log('[Server] Stopping static server...');
-  if (serverProcess && serverProcess.pid) {
-    try {
-      process.kill(-serverProcess.pid, 'SIGTERM');
-    } catch (_) {}
-  }
-
-  for (let i = 0; i < 20; i++) {
-    if (!(await isServerRunning())) break;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-
-  if (await isServerRunning()) {
-    if (serverProcess && serverProcess.pid) {
-      try {
-        process.kill(-serverProcess.pid, 'SIGKILL');
-      } catch (_) {}
-    }
-    try {
-      execSync(`fuser -k -TERM ${PORT}/tcp 2>/dev/null || true`);
-    } catch (_) {}
-  }
+  const ended = once(serverProcess, 'exit');
+  serverProcess.kill('SIGTERM');
+  const force = setTimeout(() => serverProcess.kill('SIGKILL'), 2000);
+  await ended;
+  clearTimeout(force);
   console.log('[Server] Server stopped.');
 }
 
@@ -212,7 +189,7 @@ async function runBrowserTests(browserType, browserName) {
         const evalRes = await page.evaluate(async () => {
           const { OrcaEngine } = await import('/wasm/web/orca-engine.js');
           const t0 = performance.now();
-          const engine = await OrcaEngine.create();
+          const engine = await OrcaEngine.create({ moduleUrl: '/wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs' });
           const tModule = performance.now() - t0;
 
           await engine.loadVendors(['Voron']);
@@ -310,7 +287,7 @@ async function runBrowserTests(browserType, browserName) {
       try {
         const cancelRes = await page.evaluate(async () => {
           const { OrcaEngine } = await import('/wasm/web/orca-engine.js');
-          const engine = await OrcaEngine.create();
+          const engine = await OrcaEngine.create({ moduleUrl: '/wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs' });
           await engine.loadVendors(['Voron']);
           await engine.selectPresets({
             printer: 'Voron 2.4 300 0.4 nozzle',

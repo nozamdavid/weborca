@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from '../node_modules/playwright/index.mjs';
+import { chromium } from './lib/browser.mjs';
+import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const base = process.env.APP_TEST_BASE_URL || 'http://127.0.0.1:5330';
-const out = process.env.APP_TEST_OUTPUT || path.join(root, 'docs/superpowers/mobile-touch-20261014');
+const port = Number(process.env.PORT || 5330);
+const base = process.env.APP_TEST_BASE_URL || `http://127.0.0.1:${port}`;
+if (!process.env.APP_TEST_BASE_URL) await startServer(port, 'mobile-touch');
+const out = process.env.APP_TEST_OUTPUT || path.join(root, 'wasm/build/tests-app/mobile-touch');
 const narrow = process.env.MOBILE_TOUCH_MODE && process.env.MOBILE_TOUCH_MODE !== 'regression';
 const hoverCheck = process.env.MOBILE_TOUCH_MODE?.startsWith('hover');
 fs.mkdirSync(out, { recursive: true });
@@ -114,7 +117,7 @@ try {
     const before = await camera(false);
     const selection = await page.evaluate(() => window.__plateStore.getState().selectedObjectId);
     await touch('touchStart', [finger(outside)]);
-    assert.equal(await page.locator(selector).count(), 0, 'new outside touch closes menu immediately');
+    await page.locator(selector).waitFor({ state: 'detached', timeout: 2000 }); // a new outside touch closes the menu before the release
     await touch('touchMove', [finger({ x: outside.x + 15, y: outside.y + 10 })]);
     await release();
     await page.waitForTimeout(600);
@@ -317,7 +320,7 @@ try {
     console.log('PASS next gesture after dismissal and inside item activation');
   }
   await page.setViewportSize({ width: 1280, height: 800 });
-  await page.click('#slice-btn');
+  await page.click('#slice-plate-btn');
   await page.waitForSelector('#canvas[data-preview-ready=true]', { timeout: 90000 });
   assert.equal(await page.locator('.slice-stats-panel:visible #stat-layers').innerText(), '100');
   await page.waitForFunction(() => window.__touchMatrices?.view_matrix && window.__touchMatrices?.projection_matrix);
@@ -343,6 +346,8 @@ try {
   const events = await page.evaluate(() => window.__trustedTouches);
   assert.ok(events.length > 10 && events.every(e => e.trusted), 'CDP produces trusted browser touch pointers');
   assert.ok(new Set(events.map(e => e.id)).size > 1);
-  assert.deepEqual(errors, []); assert.deepEqual(blocked, []);
+  assert.deepEqual(errors, []);
+  // The start asks the page's own server whether a cloud account is connected.
+  assert.deepEqual(blocked.filter(path => path !== '/_orca-cloud/status'), []);
   console.log('PASS public cube: 100 layers, trusted two-ID touch, unchanged transforms/config, no parse/upload, no page errors or external requests');
-} finally { await browser.close(); }
+} finally { await browser.close(); await stopServer(); }

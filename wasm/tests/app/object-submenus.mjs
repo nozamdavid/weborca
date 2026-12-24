@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
-const port = 5276;
+const port = Number(process.env.PORT || 5276);
 async function suite(browserType) {
   const browser = await browserType.launch();
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -38,4 +38,4 @@ async function suite(browserType) {
   } finally { await browser.close(); }
 }
 await startServer(port, 'object-submenus');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

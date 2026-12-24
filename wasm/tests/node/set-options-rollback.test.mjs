@@ -41,6 +41,7 @@ describe('Engine setOptions batch atomic rollback & error categorization', () =>
     if (fs.existsSync(resJsonPath)) await core.addVendorBundle(JSON.parse(fs.readFileSync(resJsonPath, 'utf8')));
     if (fs.existsSync(orcaFilJsonPath)) await core.addVendorBundle(JSON.parse(fs.readFileSync(orcaFilJsonPath, 'utf8')));
     if (fs.existsSync(voronJsonPath)) await core.addVendorBundle(JSON.parse(fs.readFileSync(voronJsonPath, 'utf8')));
+    await core.addVendorBundle(JSON.parse(fs.readFileSync(path.join(bundleDir, 'profiles', 'BBL.json'), 'utf8')));
 
     await core.call('init', { resourcesDir: '/resources', dataDir: '/data' });
     await core.call('loadVendors', {});
@@ -129,6 +130,32 @@ describe('Engine setOptions batch atomic rollback & error categorization', () =>
       assert.equal(config.layer_height, '0.2', value);
       assert.equal(config.wall_loops, baseline.wall_loops, value);
     }
+  });
+
+  test('a decimal comma is not stored as a value for a second extruder', async () => {
+    const baseline = await core.call('getConfig', {});
+    const { errors } = await core.call('setOptions', { options: { outer_wall_speed: '30,5', wall_loops: '4' } });
+    assert.deepEqual(errors.map(error => [error.key, error.fatal]), [['outer_wall_speed', true]]);
+    assert.equal((await core.call('setOption', { key: 'outer_wall_speed', value: '30,5' })).success, false);
+    const config = await core.call('getConfig', {});
+    assert.deepEqual([config.outer_wall_speed, config.wall_loops], [baseline.outer_wall_speed, baseline.wall_loops]);
+    // Lists of any length stay valid for options that are not one value per extruder.
+    assert.deepEqual((await core.call('setOptions', { options: { outer_wall_speed: '30', filament_colour: '#FF0000' } })).errors, []);
+  });
+
+  test('one value for both extruders can be replaced by two again', async () => {
+    await core.call('selectPresets', { printer: 'Bambu Lab H2D 0.4 nozzle', process: '0.20mm Standard @BBL H2D',
+      filaments: ['Generic PLA @System', 'Generic PLA @System'] });
+    core.writeFile('/models/cube.obj', fs.readFileSync(path.join(repoRoot, 'tests/data/20mm_cube.obj')));
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    const [{ id: objectId }] = await core.call('listObjects', {});
+    for (const value of ['40,50', '25', '40,50']) {
+      assert.deepEqual((await core.call('setOptions', { options: { outer_wall_speed: value } })).errors, [], value);
+      assert.deepEqual((await core.call('setObjectConfig', { objectId, options: { outer_wall_speed: value } })).errors, [], value);
+      assert.deepEqual((await core.call('setLayerRanges', { objectId, ranges: [{ minZ: 1, maxZ: 5, config: { outer_wall_speed: value } }] })).errors, [], value);
+    }
+    const { errors } = await core.call('setOptions', { options: { outer_wall_speed: '1,2,3' } });
+    assert.deepEqual(errors.map((error) => error.key), ['outer_wall_speed']);
   });
 
   test('filament composition rejects malformed values and ignores future keys', async () => {

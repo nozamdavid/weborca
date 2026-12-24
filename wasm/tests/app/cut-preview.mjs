@@ -4,10 +4,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
+import { clickTool } from './lib/ui.mjs';
 
-const port = 5281;
+const port = Number(process.env.PORT || 5281);
 const shots = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../build/tests-app');
 fs.mkdirSync(shots, { recursive: true });
 
@@ -92,12 +93,12 @@ async function cornerSuite(page) {
   const ids = await page.evaluate(() => { const o = window.__plateStore.getState().objects[0]; return [o.id, o.instances[0].id]; });
   await page.evaluate(([o, i]) => window.__plateStore.getState().selectObject(o, i), ids);
   await page.evaluate(() => { const s = window.__plateScene, m = [...s.objectMeshes.values()][0]; s.orbitControls.target.copy(m.position); });
-  // Root cause control: drawn in the opaque pass, the brackets are painted over by the later bed floor.
+  // The check must notice brackets that are not drawn.
   await orbit(page, 0.55, 0.55);
-  await page.evaluate(() => { const m = window.__plateScene.selectionOutline.material; m.transparent = false; m.needsUpdate = true; });
-  const opaque = await page.evaluate(cornerCheck);
-  await page.evaluate(() => { const m = window.__plateScene.selectionOutline.material; m.transparent = true; m.needsUpdate = true; });
-  assert.ok(opaque.missing.length > 0, `opaque-pass brackets lose samples to the bed floor (${opaque.missing.length}/${opaque.expected})`);
+  await page.evaluate(() => { window.__plateScene.selectionOutline.material.colorWrite = false; });
+  const undrawn = await page.evaluate(cornerCheck);
+  await page.evaluate(() => { window.__plateScene.selectionOutline.material.colorWrite = true; });
+  assert.ok(undrawn.missing.length > 0, `missing brackets are noticed (${undrawn.missing.length}/${undrawn.expected})`);
   let hidden = 0;
   for (let k = 0; k < 12; k++) {
     await orbit(page, k * 0.55, 0.25 + (k % 4) * 0.3);
@@ -152,7 +153,7 @@ const cutState = (page) => page.evaluate(() => {
 });
 
 const openCut = async (page) => {
-  await page.click('#tool-cut-btn');
+  await clickTool(page, '#tool-cut-btn');
   await page.waitForSelector('#cut-tool-panel');
   await page.waitForFunction(() => window.__cutStore.getState().section?.length > 0);
 };

@@ -1,6 +1,7 @@
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
+import { tempFolder } from './lib/bundles.mjs';
 
 // Preview worker client lifecycle against the real client and viewer module with a
 // deferred fake Worker: replies move only when the test drives them. Each test
@@ -48,11 +49,10 @@ before(async () => {
       }
     }]
   });
-  const { writeFile, mkdtemp } = await import('node:fs/promises');
-  const { tmpdir } = await import('node:os');
+  const { writeFile } = await import('node:fs/promises');
   const { join } = await import('node:path');
   const { pathToFileURL } = await import('node:url');
-  const directory = await mkdtemp(join(tmpdir(), 'orca-preview-worker-client-'));
+  const directory = tempFolder('preview-worker-client');
   const file = join(directory, 'client-lifecycle.mjs');
   await writeFile(file, result.outputFiles[0].text);
   bundleUrl = pathToFileURL(file).href;
@@ -107,22 +107,16 @@ test('a late error from a replaced worker must not terminate its replacement or 
   assert.equal(replacementResult.stats.layers, 5, 'replacement request must survive the old worker failure');
 });
 
-test('disposal rejects pending preparation; the later request runs on a fresh worker', async () => {
+test('disposing the viewer keeps a pending preparation running', async () => {
   const { client, previewModule, FakeWorker } = await stack();
   client.cancelPreviewWorker(true);
   const startInstances = FakeWorker.instances.length;
-  const startCreated = FakeWorker.created;
-  const bytes = new TextEncoder().encode('; gcode\n');
-  const pending = client.preparePreview(bytes);
+  const pending = client.preparePreview(new TextEncoder().encode('; gcode\n'));
   pending.catch(() => {});
   previewModule.disposePreview();
-  await assert.rejects(pending, error => error.name === 'AbortError');
-  assert.equal(FakeWorker.instances[startInstances].terminated, 1, 'disposal terminates the current worker');
-  const next = client.preparePreview(bytes);
-  assert.equal(FakeWorker.created - startCreated, 2, 'a fresh worker serves the request after disposal');
-  respond(FakeWorker.instances[startInstances + 1], statsJSON(9), new Uint8Array([9]));
-  const result = await next;
-  assert.equal(result.stats.layers, 9);
+  assert.equal(FakeWorker.instances[startInstances].terminated, 0, 'the worker keeps parsing');
+  respond(FakeWorker.instances[startInstances], statsJSON(9), new Uint8Array([9]));
+  assert.equal((await pending).stats.layers, 9);
 });
 
 test('an undecodable response rejects every pending request and allows recovery', async () => {
@@ -149,7 +143,7 @@ test('idle worker survives soft cancel and warmup; force or pending cancel termi
   client.warmupPreviewWorker();
   assert.equal(FakeWorker.created - startCreated, 1, 'warmup spawns one worker eagerly');
   const warmed = FakeWorker.instances.at(-1);
-  assert.equal(warmed.sent.length, 0, 'warmup sends no parse request');
+  assert.deepEqual(warmed.sent.map(({ message }) => Object.keys(message)), [['runtimeDir']], 'warmup sends no parse request');
 
   client.cancelPreviewWorker();
   assert.equal(warmed.terminated, 0, 'soft cancel keeps an idle worker alive');
@@ -172,4 +166,49 @@ test('idle worker survives soft cancel and warmup; force or pending cancel termi
   const replacement = FakeWorker.instances.at(-1);
   client.cancelPreviewWorker(true);
   assert.equal(replacement.terminated, 1, 'forced cancel terminates even an idle worker');
+});
+
+test('a worker grown by a large file is stopped once it has replied', async () => {
+  const { client, FakeWorker } = await stack();
+  client.cancelPreviewWorker(true);
+  const large = client.preparePreview(new Uint8Array(9 * 1024 * 1024));
+  const grown = FakeWorker.instances.at(-1);
+  respond(grown, statsJSON(2), new Uint8Array([2]));
+  assert.equal((await large).stats.layers, 2);
+  assert.equal(grown.terminated, 1, 'its memory can only be returned with the worker');
+
+  const small = client.preparePreview(new Uint8Array([1]));
+  const fresh = FakeWorker.instances.at(-1);
+  assert.notEqual(fresh, grown);
+  respond(fresh, statsJSON(3), new Uint8Array([3]));
+  assert.equal((await small).stats.layers, 3);
+  assert.equal(fresh.terminated, 0, 'a small parse keeps the warm worker');
+
+  // Another file is already waiting when the large one is done: the grown worker ends after it.
+  const queued = [client.preparePreview(new Uint8Array(9 * 1024 * 1024)), client.preparePreview(new Uint8Array([1]))];
+  const [first, second] = fresh.sent.slice(-2);
+  fresh.reply(first.message.id, statsJSON(4), new Uint8Array([4]));
+  assert.equal(fresh.terminated, 0, 'not while a file is waiting');
+  fresh.reply(second.message.id, statsJSON(5), new Uint8Array([5]));
+  assert.equal(fresh.terminated, 1);
+  await Promise.all(queued);
+});
+
+test('the 32-bit runtime keeps no idle preview worker', async () => {
+  const { client, FakeWorker } = await stack();
+  client.cancelPreviewWorker(true);
+  const own = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: 'iPhone', maxTouchPoints: 5 } });
+  try {
+    const created = FakeWorker.created;
+    client.warmupPreviewWorker();
+    assert.equal(FakeWorker.created, created, 'nor is one started ahead of a parse');
+    const parsing = client.preparePreview(new Uint8Array([1]));
+    const only = FakeWorker.instances.at(-1);
+    respond(only, statsJSON(6), new Uint8Array([6]));
+    assert.equal((await parsing).stats.layers, 6);
+    assert.equal(only.terminated, 1);
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', own);
+  }
 });

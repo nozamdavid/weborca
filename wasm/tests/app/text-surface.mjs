@@ -13,13 +13,14 @@
  *  7. 3MF save and reopen roundtrip persists useSurface setting
  */
 
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { startServer, stopServer } from './lib/dist.mjs';
+import { clickTool } from './lib/ui.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -53,7 +54,7 @@ if (!fs.existsSync(CYLINDER_MODEL_PATH)) {
   fs.writeFileSync(CYLINDER_MODEL_PATH, obj);
 }
 
-const SCREENSHOT_DIR = path.join(REPO_ROOT, 'wasm/tests/app/screenshots');
+const SCREENSHOT_DIR = path.join(REPO_ROOT, 'wasm/build/tests-app');
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
 async function runTextSurfaceSuite() {
@@ -99,8 +100,7 @@ async function runTextSurfaceSuite() {
 
     // 2. Verification 1: Unattached model validation (no target model selected)
     console.log('Verifying actionable error when enabling wrapping without target model...');
-    const textToolBtn = await page.waitForSelector('#tool-text-btn', { timeout: 5000 });
-    await textToolBtn.click();
+    await clickTool(page, '#tool-text-btn');
     await page.waitForSelector('#text-emboss-panel', { timeout: 5000 });
 
     const panelMetrics = await page.evaluate(() => {

@@ -8,14 +8,8 @@ import { createEngineCore } from '../../web/engine-core.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-const candidatePaths = [
-  process.env.ORCA_ENGINE_MODULE,
-  path.join(repoRoot, 'wasm', 'build', 'orca-step-runtime', 'wasm', 'engine', 'orca_engine.mjs'),
-  path.join(repoRoot, 'wasm', 'build', 'orca-wasm64', 'wasm', 'engine', 'orca_engine.mjs'),
-  path.join(repoRoot, 'wasm', 'build', 'native-parity-runtime', 'orca_engine.mjs')
-].filter(Boolean);
-
-let modulePath = candidatePaths.find((p) => fs.existsSync(p));
+const modulePath = path.resolve(process.env.ORCA_ENGINE_MODULE ||
+  path.join(repoRoot, 'wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs'));
 
 function makeCubeObj(size = 20) {
   const h = size / 2;
@@ -83,11 +77,6 @@ function makeCylinderObj(radius = 10, height = 20, segments = 32) {
 }
 
 test('Measurement API', async (t) => {
-  if (!modulePath) {
-    console.log('Engine module not yet present, skipping node test until runtime ready.');
-    return;
-  }
-
   const { default: moduleFactory } = await import(modulePath);
   const engine = await createEngineCore({ moduleFactory, threads: 2 });
 

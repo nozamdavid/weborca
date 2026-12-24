@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
-const port = 5279;
+const port = Number(process.env.PORT || 5279);
 const cube = readFileSync(new URL('../../../tests/data/20mm_cube.obj', import.meta.url), 'utf8');
 async function suite(browserType) {
   const browser = await browserType.launch(); const page = await browser.newPage();
@@ -22,7 +22,7 @@ async function suite(browserType) {
     });
     const saved = await page.evaluate(async () => {
       const record = await window.__autosave.readAutosave();
-      return { notes: record.setup.options.notes, objects: record.objects, bytes: record.bytes.length, savedAt: record.savedAt, error: window.__appStore.getState().engineError, sliced: !!window.__appStore.getState().sliceResult };
+      return { notes: record.setup.options.notes, objects: record.objects, bytes: record.bytes.size, savedAt: record.savedAt, error: window.__appStore.getState().engineError, sliced: !!window.__appStore.getState().sliceResult };
     });
     assert.equal(saved.error, null); assert.equal(saved.sliced, true);
     assert.equal(saved.notes, 'Save immediately before slicing'); assert.equal(saved.objects, 1); assert.ok(saved.bytes > 0);
@@ -43,4 +43,4 @@ async function suite(browserType) {
   } finally { await browser.close(); }
 }
 await startServer(port, 'slice-autosave');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

@@ -18,6 +18,15 @@ const tick=()=>{const work=[...queue.values()];queue.clear();work.forEach(f=>f()
 function fixture(){const s=Object.create(PlateScene.prototype);let frames=0; Object.assign(s,{objectGeneration:0,isDestroyed:false,hasVisibleSize:true,isInViewport:true,animationFrameId:null,scene:{userData:{lightTheme:false}},camera:{position:{z:1}},orbitControls:{update:()=>false},cutPreview:{frame(){}},updateSelectionOutline(){},updateVolumeMaterials(){},renderer:{render(){frames++;}},finishGroupDrag(){},geometries:new Map(),objectMeshes:new Map(),volumeMeshes:new Map(),meshVolumes:new Map(),updateLabels(){},syncCutPreview(){},updateViewerVisibility(){},updateTransformControls(){}});bind.call(s);return {s,frames:()=>frames};}
 test('idle stops; changes coalesce and damping continues',()=>{queue.clear();const {s,frames}=fixture();s.requestDraw();s.requestDraw();tick();assert.equal(frames(),1);assert.equal(queue.size,0);let damping=2;s.orbitControls.update=()=>damping-->0;s.requestDraw();tick();tick();tick();assert.equal(queue.size,0);assert.equal(frames(),4);});
 test('stale and destroyed retrievals never enter scene commit',async()=>{for(const destroyed of [false,true]){const {s}=fixture();let resolve;s.callbacks={getMesh:()=>new Promise(r=>resolve=r),getViewerMesh:async()=>null};const a=s.setObjects([{id:1}]);if(destroyed)s.isDestroyed=true;else assert.equal(await s.setObjects([]),true);resolve({});assert.equal(await a,false);assert.equal(s.geometries.size,0);}});
+test('an object without a mesh is reported and the other objects still appear',async()=>{
+ const T=await import('../../app/node_modules/three/build/three.module.js');
+ const {s}=fixture();Object.assign(s,{objectsGroup:new T.Group(),defaultMaterial:new T.MeshBasicMaterial(),selectedMaterial:new T.MeshBasicMaterial(),extraKeys:new Set(),applyVolumeColors(){}});
+ const data={positions:new Float32Array([0,0,0,1,0,0,0,1,0]),indices:new Uint32Array([0,1,2])}, errors=[];
+ s.callbacks={getMesh:async id=>{if(id===1)throw new Error('broken');return data;},getViewerMesh:async()=>null,onMeshError:(object,error)=>errors.push([object.id,error.message])};
+ const instances=[{id:0,offset:[0,0,0],rotation:[0,0,0],scale:[1,1,1]}];
+ assert.equal(await s.setObjects([{id:1,name:'Broken',instances},{id:2,name:'Good',instances}]),true);
+ assert.deepEqual([...s.objectMeshes.keys()],['2_0']);assert.deepEqual(errors,[[1,'broken']]);
+});
 test('store transforms reuse both binary caches; geometry refresh invalidates both',async()=>{
  globalThis.__sceneEngine={calls:0,bytes:0,async call(method){if(method==='getMesh'){this.calls++;this.bytes+=bytes.length;return {buffer:bytes,volumes:[]};}if(method==='listObjects')return [];},};
  const bytes=new Uint8Array(16+36+12), view=new DataView(bytes.buffer);view.setUint32(0,0x4D455348,true);view.setUint32(4,3,true);view.setUint32(8,1,true);
@@ -26,9 +35,10 @@ test('store transforms reuse both binary caches; geometry refresh invalidates bo
  '../engine/orcaEngine':'export const getEngine=async()=>globalThis.__sceneEngine; export const addModel=()=>{};',
  '../plates/platesStore':'export const usePlatesStore={getState:()=>({fetchPlates:async()=>[]})};',
  '../store/appStore':'export const useAppStore={setState(){},getState:()=>({})};',
- '../history':'export const useHistoryStore={getState:()=>({commitTransaction:async()=>{}})};',
+ '../history':'export const useHistoryStore={getState:()=>({commitTransaction:async()=>{},edit:(_,change)=>change()})};',
  '../engine/stepModule':'export const isStepFileName=()=>false;',
  './multiScale':'export const groupScaleEntries=()=>[];',
+ '../calibration/calibrationRunner':'export const endCalibration=async()=>{};',
  };
  const bundle=await build({entryPoints:['wasm/app/src/plate/plateStore.ts'],bundle:true,write:false,platform:'node',format:'esm',plugins:[{name:'store-boundaries',setup(b){if(process.env.SCENE_BASELINE)b.onLoad({filter:/plateStore\.ts$/},()=>({contents:execFileSync("git",["show","8e21361611:wasm/app/src/plate/plateStore.ts"],{encoding:"utf8"}),loader:"ts"}));b.onResolve({filter:/^\./},a=>a.importer.endsWith('plateStore.ts')&&stubs[a.path]?{path:a.path,namespace:'stub'}:undefined);b.onLoad({filter:/.*/,namespace:'stub'},a=>({contents:stubs[a.path]}));}}]});
  const {usePlateStore}=await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);

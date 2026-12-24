@@ -28,15 +28,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5075;
+const PORT = Number(process.env.PORT || 5075);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const ISOLATED_BUILD_DIR = process.env.APP_TEST_DIST || path.resolve(repoRoot, 'wasm/build/ui-preset-bundles-dist');
 
@@ -481,7 +475,7 @@ async function main() {
     // Run Chromium suite
     await runBrowserBundleSuite(chromium, 'chromium');
     // Run Firefox suite
-    await runBrowserBundleSuite(firefox, 'firefox');
+    if (process.env.SKIP_FIREFOX !== '1') await runBrowserBundleSuite(firefox, 'firefox');
     console.log('\nAll Preset Bundle tests passed successfully across Chromium and Firefox!');
   } finally {
     await stopServer(PORT);

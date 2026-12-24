@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
-const port = 5278;
+const port = Number(process.env.PORT || 5278);
 const cube = readFileSync(new URL('../../../tests/data/20mm_cube.obj', import.meta.url), 'utf8');
 async function suite(browserType) {
   const browser = await browserType.launch(); const page = await browser.newPage();
@@ -15,7 +15,7 @@ async function suite(browserType) {
       const preset = window.__appStore.getState().filaments.find(p => p.isCompatible && p.name.startsWith('Generic PLA'));
       await app.chooseFilament(preset.name);
       while (window.__appStore.getState().selectedFilaments.length < 4) await app.addFilamentSlot(preset.name);
-      await app.applyOptionChange('filament_colour', '#FF0000;#00FF00;#0000FF;#FFFFFF', 'filament');
+      for (const [slot, colour] of ['#FF0000', '#00FF00', '#0000FF', '#FFFFFF'].entries()) await app.setSlotColor(slot, colour);
       await app.importModelFile(new File([text], 'cube.obj'));
       const obj = window.__objectListStore.getState().objects[0];
       await window.__objectListStore.getState().setObjectExtruder(obj.id, 3);
@@ -59,4 +59,4 @@ async function suite(browserType) {
   } finally { await browser.close(); }
 }
 await startServer(port, 'preview-filament-usage');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

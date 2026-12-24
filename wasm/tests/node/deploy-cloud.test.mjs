@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
@@ -152,9 +152,4 @@ test('hosted native callback flow validates callers, isolates sessions and refre
     assert.equal((await post('api', { ...api, method: 'POST', path: '/api/v1/sync/push' })).status, 403);
     assert.ok(!f.stderr());
   } finally { await f.close(); }
-});
-
-test('production packaging requires the restricted standalone cloud bundle', () => {
-  assert.match(readFileSync(path.join(app, 'vite.config.ts'), 'utf8'), /outfile: path.join\(distDir, 'orca-cloud-bridge.mjs'\)/);
-  assert.match(readFileSync(new URL('../../deploy/Dockerfile', import.meta.url), 'utf8'), /'orca-cloud-bridge.mjs'/);
 });

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
+import { englishOnly, tempFolder } from './lib/bundles.mjs';
 
 const appDir = new URL('../../app', import.meta.url).pathname;
 let directory;
@@ -19,14 +19,14 @@ const json = (value, code = 200) => new Response(JSON.stringify(value), { status
 const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
 
 async function bundle(options, name) {
-  const result = await build({ bundle: true, platform: 'node', format: 'esm', write: false, ...options });
+  const result = await build({ bundle: true, platform: 'node', format: 'esm', write: false, ...options, plugins: [englishOnly, ...options.plugins ?? []] });
   const compiled = join(directory, name);
   await writeFile(compiled, result.outputFiles[0].text);
   return pathToFileURL(compiled).href;
 }
 
 before(async () => {
-  directory = await mkdtemp(join(tmpdir(), 'orca-cloud-startup-'));
+  directory = tempFolder('cloud-startup');
   accountUrl = await bundle({
     stdin: { contents: `export * from './src/orcaCloud/account'; export * from './src/presets/presetStorage';`, resolveDir: appDir, loader: 'ts' },
     loader: { '.css': 'empty' },
@@ -59,15 +59,26 @@ before(async () => {
         return new Promise(() => {});
       }`],
     ['./App', `export default function App() { return null; }`],
+    ['./AppBoundary', `export function AppBoundary() { return null; }`],
     ['./orcaCloud/CloudCallback', `export function CloudCallback(props) { globalThis.__startup.callbackProps = props; return null; }`],
     ['./printers/OctoEverywhereCallback', `export function OctoEverywhereCallback() { return null; }`],
     ['./store/appStore', `const state = { isSlicing: false, isModelLoading: false, isSelectingPreset: false,
         pendingOptions: {}, sessionRecovery: 'idle', isEngineReady: false };
-      export const useAppStore = { getState: () => state, setState() {} };
+      export const useAppStore = { getState: () => ({ ...state, ...globalThis.__startup.app }), setState() {} };
       export function stopAppStartup() { globalThis.__startup.events.push('stopAppStartup'); }`],
-    ['./history', `export const useHistoryStore = { getState: () => ({ isRestoring: false }) };`],
-    ['./shell/autosave', `export async function writeAutosave() {}
-      export async function readAutosave() { return null; }`],
+    ['./history', `export const useHistoryStore = { getState: () => ({ isRestoring: false }) };
+      export const isInStep = () => !globalThis.__startup.outOfStep;`],
+    ['./store/changes', `export const useChanges = { getState: () => ({ pending: globalThis.__startup.pending ?? 0 }) };
+      export async function settleOpenEdit() { globalThis.__startup.events.push('settle'); }
+      export async function cancelOpenEdit() { globalThis.__startup.events.push('cancel'); }`],
+    ['./engine/orcaEngine', `export const useEngineStatus = { getState: () => ({ stopped: !!globalThis.__startup.stopped }) };`],
+    ['./shell/autosave', `export async function writeAutosave() {
+        globalThis.__startup.events.push('backup');
+        if (globalThis.__startup.stopped) throw new Error('The slicing engine stopped');
+      }
+      export async function readAutosave() { return { objects: 1 }; }
+      export async function endAutosaveSession() { globalThis.__startup.events.push('endAutosaveSession'); }
+      export const describeLastBackup = () => 'The backup from 5:00 is kept.';`],
   ]);
   entryUrl = await bundle({
     entryPoints: [join(appDir, 'src/appEntry.tsx')],
@@ -95,7 +106,7 @@ before(async () => {
   globalThis.__storage = storage;
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
-    value: { locks: { request: (_name, work) => work() } },
+    value: { locks: { request: (_name, ...args) => args.at(-1)() } },
   });
   globalThis.location = { origin: 'https://app.example', href: 'https://app.example/', pathname: '/prepare' };
 });
@@ -103,7 +114,6 @@ before(async () => {
 after(async () => {
   delete globalThis.localStorage;
   delete globalThis.__storage;
-  if (directory) await rm(directory, { recursive: true, force: true });
 });
 
 test('startup renders before the optional cloud status request settles', async () => {
@@ -127,6 +137,39 @@ test('startup renders before the optional cloud status request settles', async (
   await stop();
   assert.equal(probe.checks[0].signal.aborted, true, 'teardown cancels the startup check');
   assert.ok(probe.events.includes('unmount'));
+});
+
+/** Signs out of an app whose engine runs, or ran. Returns what happened from then on. */
+async function signOut(state) {
+  const probe = globalThis.__startup = { events: [], checks: [], app: { isEngineReady: true }, ...state };
+  globalThis.window = {};
+  globalThis.document = { getElementById: () => ({}) };
+  globalThis.location = { origin: 'https://app.example', href: 'https://app.example/prepare', pathname: '/prepare' };
+  const stop = await (await import(`${entryUrl}?main`)).start();
+  probe.events.length = 0;
+  const notice = await stop().catch(error => error);
+  return { notice, events: probe.events };
+}
+
+test('a sign-out backs up the project, also while an older backup is on offer, closes the text and ends the session', async () => {
+  // Every element is there in this test, and with it the recovery dialog.
+  assert.deepEqual(await signOut(), { notice: undefined, events: ['settle', 'backup', 'cancel', 'stopAppStartup', 'unmount', 'endAutosaveSession'] });
+});
+
+test('a sign-out is refused while a change is on its way', async () => {
+  const { notice, events } = await signOut({ pending: 1 });
+  assert.match(notice.message, /still running/);
+  assert.deepEqual(events, ['settle']);
+});
+
+test('a sign-out after the engine stopped finishes and says what is left', async () => {
+  assert.deepEqual(await signOut({ stopped: true }),
+    { notice: 'The backup from 5:00 is kept.', events: ['cancel', 'stopAppStartup', 'unmount', 'endAutosaveSession'] });
+});
+
+test('a sign-out after a change failed halfway keeps the last backup and says so', async () => {
+  assert.deepEqual(await signOut({ outOfStep: true }),
+    { notice: 'The backup from 5:00 is kept.', events: ['settle', 'cancel', 'stopAppStartup', 'unmount', 'endAutosaveSession'] });
 });
 
 test('OAuth callback startup keeps the callback route and skips the app cloud check', async () => {

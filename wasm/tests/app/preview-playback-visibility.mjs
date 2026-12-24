@@ -1,6 +1,6 @@
 /** Playback pauses without changing position when its view or browser tab is hidden. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { detailedGcode } from '../lib/preview-performance-fixtures.mjs';
 
@@ -8,7 +8,7 @@ const port = Number(process.env.PORT || 5307);
 const externalUrl = process.env.PREVIEW_PLAYBACK_URL;
 if (!externalUrl) await startServer(port, 'preview-playback-visibility', { frozenDist: true });
 try {
-  for (const browserType of [chromium, firefox]) {
+  for (const browserType of process.env.SKIP_FIREFOX === '1' ? [chromium] : [chromium, firefox]) {
     const browser = await browserType.launch({ args: browserType === chromium ? ['--enable-unsafe-swiftshader'] : [] });
     try {
       const page = await browser.newPage();

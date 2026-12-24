@@ -8,7 +8,7 @@ import { createEngineCore } from '../../web/engine-core.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const modulePath = path.resolve(process.env.ORCA_ENGINE_MODULE ||
-  path.join(root, 'wasm/build/orca-step-runtime/wasm/engine/orca_engine.mjs'));
+  path.join(root, 'wasm/build/orca-wasm64/wasm/engine/orca_engine.mjs'));
 
 async function setupSvgCore(core) {
   for (const name of ['resources.json', 'profiles/OrcaFilamentLibrary.json', 'profiles/Voron.json']) {

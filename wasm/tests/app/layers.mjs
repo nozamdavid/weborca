@@ -11,7 +11,7 @@
  * 5. Clicks Adaptive (#layers-adaptive-btn) and verifies profile curve changes.
  * 6. Performs real pointer drag on the vertical profile bar canvas (#layer-profile-canvas).
  * 7. Verifies layer count and profile reflects interactive brush edit.
- * 8. Triggers slicing (#slice-btn) and verifies slicing completes successfully.
+ * 8. Triggers slicing (#slice-plate-btn) and verifies slicing completes successfully.
  * 9. Takes screenshot: wasm/build/tests-app/layers-<browser>.png.
  * 10. Shuts down preview server cleanly and confirms port 5076 is released.
  */
@@ -22,21 +22,16 @@ import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { startServer, stopServer } from './lib/dist.mjs';
+import { clickTool } from './lib/ui.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5086;
+const PORT = Number(process.env.PORT || 5086);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const DIST_DIR = process.env.APP_TEST_DIST || path.resolve(repoRoot, 'wasm/app/dist');
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
@@ -112,8 +107,7 @@ async function runBrowserLayersSuite(browserType, browserName) {
 
     // 4. Open Variable Layer Height tool
     console.log(`[${browserName}] Opening Variable Layer Height tool...`);
-    const varLayerBtn = await page.waitForSelector('#tool-varlayer-btn', { timeout: 5000 });
-    await varLayerBtn.click();
+    await clickTool(page, '#tool-varlayer-btn');
 
     // Verify tool panel appears
     await page.waitForSelector('#layer-height-tool', { timeout: 5000 });
@@ -160,7 +154,7 @@ async function runBrowserLayersSuite(browserType, browserName) {
 
     // 7. Trigger Slicing to verify slice reflects variable layers
     console.log(`[${browserName}] Triggering slice...`);
-    const sliceBtn = await page.waitForSelector('#slice-btn', { timeout: 5000 });
+    const sliceBtn = await page.waitForSelector('#slice-plate-btn', { timeout: 5000 });
     await sliceBtn.click();
 
     // Wait for slicing to complete
@@ -202,7 +196,7 @@ async function main() {
     await runBrowserLayersSuite(chromium, 'chromium');
 
     console.log('\n>>> Running Firefox suite...');
-    await runBrowserLayersSuite(firefox, 'firefox');
+    if (process.env.SKIP_FIREFOX !== '1') await runBrowserLayersSuite(firefox, 'firefox');
 
     console.log('\n==================================================');
     console.log('All browser variable layer height tests passed!');

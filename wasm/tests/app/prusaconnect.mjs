@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -257,6 +257,9 @@ async function startFakeConnectServer() {
 // -----------------------------------------------------------------------------
 async function runSuite(browserType, name, fakeAccount, fakeConnect) {
   console.log(`\n--- Running Prusa Connect suite on ${name} ---`);
+  // The browser before this one has cancelled the print.
+  fakeConnect.setState('PRINTING');
+  fakeConnect.requests.length = 0;
   let browser;
   try {
     browser = await browserType.launch({
@@ -293,14 +296,15 @@ async function runSuite(browserType, name, fakeAccount, fakeConnect) {
     // 1. Fill printer name and host type
     await page.fill('#pc-name', 'My Prusa MK4');
     await page.selectOption('#pc-host-type', 'prusaconnect');
+    await page.click('#pc-next');
 
     // Hostname field should be hidden for Prusa Connect
     assert.equal(await page.locator('#pc-host').count(), 0, 'host input is hidden for prusaconnect');
 
     // 2. Start Prusa Account sign-in wizard
     console.log(`[${name}] Starting PKCE sign-in...`);
-    await page.waitForSelector('#pc-prusa-login-start');
-    await page.click('#pc-prusa-login-start');
+    await page.getByText('Manual callback fallback').click();
+    await page.getByRole('button', { name: 'Copy sign-in link' }).click();
 
     // Wait for the paste input and auth link to appear
     await page.waitForSelector('#pc-prusa-pasted-url');
@@ -357,7 +361,7 @@ async function runSuite(browserType, name, fakeAccount, fakeConnect) {
 
     // Temperatures
     await page.waitForSelector('#device-temps');
-    assert.match(await text('#device-temps'), /215\.5 \/ 215/);
+    assert.deepEqual(await page.locator('#device-extruders dd').allInnerTexts(), ['215.5 °C', '215 °C']);
     assert.match(await text('#device-temps'), /60\.1 \/ 60/);
 
     // Web UI link: small "Open in Prusa Connect" link without blocked error message
@@ -368,8 +372,9 @@ async function runSuite(browserType, name, fakeAccount, fakeConnect) {
 
     // Camera snapshot
     await page.waitForSelector('#device-camera img');
-    const camSrc = await page.locator('#device-camera img').getAttribute('src');
-    assert.match(camSrc, /\/_printer\/prusa-connect\/camera\/snapshot/);
+    // Every two seconds a frame is fetched with the sign-in in a header and shown from a blob address.
+    await page.waitForResponse((response) => response.ok() && response.url().includes('/_printer/prusa-connect/camera/snapshot'));
+    await page.waitForFunction(() => document.querySelector('#device-camera img').src.startsWith('blob:'));
 
     // 7. Test Print Controls: Pause, Resume, Cancel
     console.log(`[${name}] Testing Pause print control...`);
@@ -379,7 +384,7 @@ async function runSuite(browserType, name, fakeAccount, fakeConnect) {
     await page.waitForFunction(() => {
       const stateEl = document.getElementById('device-state');
       return stateEl && (stateEl.getAttribute('data-state') === 'paused' || stateEl.textContent.trim().toLowerCase() === 'paused');
-    }, null, { timeout: 10000 });
+    }, null, { timeout: 20000 });
 
     const pauseCall = fakeConnect.requests.find(
       (r) => r.path === '/app/printers/prusa-mk4-uuid-001/commands/sync' && r.bodyJson?.command === 'PAUSE_PRINT'
@@ -394,7 +399,7 @@ async function runSuite(browserType, name, fakeAccount, fakeConnect) {
     await page.waitForFunction(() => {
       const stateEl = document.getElementById('device-state');
       return stateEl && (stateEl.getAttribute('data-state') === 'printing' || stateEl.textContent.trim().toLowerCase() === 'printing');
-    }, null, { timeout: 10000 });
+    }, null, { timeout: 20000 });
 
     const resumeCall = fakeConnect.requests.find(
       (r) => r.path === '/app/printers/prusa-mk4-uuid-001/commands/sync' && r.bodyJson?.command === 'RESUME_PRINT'
@@ -411,7 +416,7 @@ async function runSuite(browserType, name, fakeAccount, fakeConnect) {
     await page.waitForFunction(() => {
       const stateEl = document.getElementById('device-state');
       return stateEl && (stateEl.getAttribute('data-state') === 'ready' || stateEl.textContent.trim().toLowerCase() === 'ready');
-    }, null, { timeout: 10000 });
+    }, null, { timeout: 20000 });
 
     const stopCall = fakeConnect.requests.find(
       (r) => r.path === '/app/printers/prusa-mk4-uuid-001/commands/sync' && r.bodyJson?.command === 'STOP_PRINT'

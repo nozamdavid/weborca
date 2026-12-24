@@ -1,18 +1,18 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { tempFolder } from './lib/bundles.mjs';
 import { loadDrivers, restoreGlobals, useGateway } from './lib/driverHarness.mjs';
 import { sleep, startGateway } from './lib/gatewayHarness.mjs';
 import { startMockFlashforge } from './lib/mockPrinters.mjs';
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../app');
 const { build } = createRequire(path.join(appDir, 'package.json'))('esbuild');
+const outfile = path.join(tempFolder('flashforge'), 'flashforge.mjs');
 
 async function loadFlashforge() {
-  const outfile = path.join(os.tmpdir(), `orca-flashforge-${process.pid}.mjs`);
   await build({
     entryPoints: [path.join(appDir, 'src/printers/flashforge.ts')],
     bundle: true,
@@ -82,6 +82,30 @@ test('Flashforge authenticates, reports loaded slots and honors read-only upload
     restoreGlobals();
     await Promise.all([mock.close(), gateway.close(), readOnly.close()]);
   }
+});
+
+test('Flashforge reports the first missed poll, and marks a refusal by the printer', async t => {
+  const { FlashforgeApi } = await loadFlashforge();
+  const printer = { id: 'ff', name: 'Mock', host_type: 'flashforge', print_host: 'printer.invalid', serial: 'FF123', printhost_apikey: 'CODE', use_gateway: true };
+  let answer = () => Response.json({ code: 0, detail: { status: 'ready' } });
+  t.mock.method(globalThis, 'fetch', async () => answer());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const seen = [];
+  const stop = new FlashforgeApi(printer).connect(state => seen.push(state.state), error => seen.push(error.message), { pollIntervalMs: 15_000 });
+  t.after(stop);
+  const settle = async () => { for (let turn = 0; turn < 10; turn++) await new Promise(setImmediate); };
+  await settle();
+  answer = () => { throw new Error('Synthetic timeout'); };
+  t.mock.timers.tick(15_000);
+  await settle();
+  assert.deepEqual(seen, ['ready', 'Synthetic timeout']);
+
+  const upload = () => new FlashforgeApi(printer).upload({ filename: 'a.gcode', gcode: new Uint8Array(1), print: true });
+  answer = () => Response.json({ code: 1, message: 'Printer busy' });
+  await assert.rejects(upload(), error => error.refused && error.message === 'Printer busy');
+  // The answer arrived but says nothing: the print may have started.
+  answer = () => new Response('<html>');
+  await assert.rejects(upload(), error => !error.refused);
 });
 
 test('Flashforge parseNumber rejects booleans, arrays, objects, and empty/whitespace strings', async () => {

@@ -1,6 +1,6 @@
 /** Closing a project releases toolpaths; ordinary option invalidation keeps an outdated preview. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { detailedGcode } from '../lib/preview-performance-fixtures.mjs';
 
@@ -9,7 +9,7 @@ await startServer(port, 'preview-newproject-reset', {
   frozenDist: process.env.PREVIEW_NEWPROJECT_FROZEN_DIST === '1'
 });
 try {
-  for (const browserType of [chromium, firefox]) {
+  for (const browserType of process.env.SKIP_FIREFOX === '1' ? [chromium] : [chromium, firefox]) {
     const browser = await browserType.launch({ args: browserType === chromium ? ['--enable-unsafe-swiftshader'] : [] });
     try {
       const page = await browser.newPage();

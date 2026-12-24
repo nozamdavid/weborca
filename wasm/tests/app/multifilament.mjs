@@ -18,15 +18,9 @@ import { selectAddedPrinter } from './lib/printer.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5123;
+const PORT = Number(process.env.PORT || 5123);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const CUBE = fs.readFileSync(CUBE_MODEL_PATH);
@@ -123,8 +117,8 @@ async function runSuite(browserType, name) {
 
     // 4. Slice
     log('Triggering slice...');
-    await page.waitForFunction(() => !document.getElementById('slice-btn')?.disabled, null, { timeout: 10000 });
-    await page.click('#slice-btn');
+    await page.waitForFunction(() => !document.getElementById('slice-plate-btn')?.disabled, null, { timeout: 10000 });
+    await page.click('#slice-plate-btn');
 
     log('Waiting for slicing to complete...');
     await page.waitForFunction(() => {
@@ -141,14 +135,14 @@ async function runSuite(browserType, name) {
     assert.ok(gcodeText.includes('T1'), 'G-code must contain tool change command T1');
     log('Verified G-code contains T1');
 
-    // 6. Assert slice stats show two filaments
-    log('Verifying slice stats panel displays two filaments...');
+    // 6. Assert slice stats show the used filament under its own number
+    log('Verifying slice stats panel displays the used filament...');
     await page.waitForSelector('#stat-filaments-section', { timeout: 10000 });
-    await page.waitForSelector('#stat-filament-slot-1', { timeout: 5000 });
     await page.waitForSelector('#stat-filament-slot-2', { timeout: 5000 });
     const slot2Text = await page.locator('#stat-filament-slot-2').innerText();
     assert.ok(slot2Text.includes('#2'), `slot 2 stats should contain #2, got: ${slot2Text}`);
-    log('Verified slice stats show two filaments');
+    assert.equal(await page.locator('#stat-filament-slot-1').count(), 0, 'an unused filament has no statistics');
+    log('Verified slice stats show the used filament');
 
     // 7. Remove the slot again
     log('Switching back to Prepare tab to remove slot...');
@@ -169,7 +163,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'multifilament');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('\n==================================================');
   console.log('All multi-filament tests passed on Chromium and Firefox!');
   console.log('==================================================');

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { thumbnailUrl, createThumbnailHandler } from '../../deploy/model-thumbnail.mjs';
 const url = 'https://makerworld.bblmw.com/makerworld/model/US123/design/abc.png';
@@ -9,6 +10,32 @@ test('thumbnail destination is restricted to public model raster images without 
   assert.equal(thumbnailUrl(printablesUrl), printablesUrl);
   for (const bad of [url.replace('https:', 'http:'), url.replace('bblmw.com', 'bblmw.com.evil.test'), url.replace('/model/', '/private/'), url.replace('.png', '.svg'), url + '?token=x', url + '#x', url.replace('https://', 'https://user@'), url.replace('.com/', '.com:444/')]) assert.throws(() => thumbnailUrl(bad));
   for (const bad of [printablesUrl.replace('media.printables.com', 'media.printables.com.evil.test'), printablesUrl.replace('/media/prints/', '/media/other/'), printablesUrl.replace('/12345/', '/../'), printablesUrl + '?q=1']) assert.throws(() => thumbnailUrl(bad));
+});
+test('every raster format fits in 300 px; a small WebP is kept and a huge one refused before decoding', async () => {
+  const convert = (args, input) => execFileSync('/usr/bin/convert', args, { input });
+  const serve = async image => {
+    const res = { headers: {}, setHeader() {}, writeHead(status, headers) { this.status = status; Object.assign(this.headers, headers); }, end(body) { this.body = body; } };
+    await createThumbnailHandler(async () => new Response(image, { headers: { 'content-type': 'image/webp' } }))(
+      { method: 'GET', url: '/_model-thumbnail?url=' + encodeURIComponent(printablesUrl) }, res);
+    return res;
+  };
+  for (const output of [['png:-'], ['jpeg:-'], ['gif:-'], ['webp:-'], ['-define', 'webp:lossless=true', 'webp:-'], ['-alpha', 'set', '-channel', 'A', '-evaluate', 'set', '50%', 'webp:-']]) {
+    const res = await serve(convert(['-size', '640x480', 'gradient:red-blue', ...output]));
+    assert.equal(res.status, 200, output.join(' '));
+    assert.equal(res.headers['Content-Type'], 'image/webp');
+    assert.equal(convert(['webp:-', '-format', '%w %h', 'info:-'], res.body).toString(), '300 225', output.join(' '));
+  }
+  const small = convert(['-size', '300x200', 'gradient:red-blue', 'webp:-']);
+  assert.ok((await serve(small)).body.equals(small));
+  const huge = Buffer.alloc(30);
+  huge.write('RIFF'); huge.write('WEBPVP8X', 8); huge.writeUIntLE(7999, 24, 3); huge.writeUIntLE(5999, 27, 3);
+  assert.equal((await serve(huge)).status, 502);
+  // Bytes that only look like a small WebP are not passed on.
+  for (const [at, value] of [[12, 'JUNK'], [23, 'xxx']]) {
+    const broken = Buffer.from(small);
+    broken.write(value, at);
+    assert.equal((await serve(broken)).status, 502, value);
+  }
 });
 test('handler bounds response, validates bytes and caches successful public PNG', async () => {
   let calls = 0;

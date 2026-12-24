@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const port = Number(process.env.PORT || 5214);
@@ -42,6 +42,8 @@ async function run(browserType, name) {
     // Edit string setting containing newline and semicolon (filament_start_gcode)
     await page.click('[data-testid="dialog-tab-Advanced"]');
     await page.waitForSelector('#setting-input-filament_start_gcode');
+    // The field first shows the raw list and then the value of the slot. Text typed in between is added to the old one.
+    await page.waitForFunction(() => !document.querySelector('#setting-input-filament_start_gcode').value.startsWith('"'));
     const customGcode = 'M900 K0.05\n; some, comment';
     await page.fill('#setting-input-filament_start_gcode', customGcode);
     await page.waitForTimeout(200);
@@ -68,7 +70,7 @@ async function run(browserType, name) {
     const temperatures = fullConfig.nozzle_temperature.split(',').map(s => s.trim());
     assert.equal(temperatures[1], '245', 'Slot 2 temperature should be 245');
     assert.notEqual(temperatures[0], '245', 'Slot 1 temperature should remain unchanged');
-    assert.equal(await page.evaluate(() => window.__appStore.getState().activeUserPreset.filament), null, 'saving slot 1 does not mark slot 0 as a user preset');
+    assert.equal(await page.evaluate(() => window.__appStore.getState().selectedUserPresets.filaments[0]), undefined, 'saving slot 1 does not mark slot 0 as a user preset');
     await page.evaluate(async () => {
       const state = window.__appStore.getState();
       await state.chooseFilament(state.selectedFilaments[0], 0);
@@ -214,10 +216,10 @@ async function run(browserType, name) {
     });
     const saved = await page.evaluate(() => window.__appStore.getState().userPresets.find(p => p.name === 'Independent slot 1'));
     assert.equal(saved.values.filament_max_volumetric_speed, undefined, 'saving a slot does not freeze a sibling-only override');
-    assert.equal(saved.values.nozzle_temperature, '237');
+    assert.equal(saved.values.nozzle_temperature.split(',')[0], '237', 'the value of the nozzle in use, of one for each nozzle variant');
     // Saving an existing preset on a secondary slot is allowed without changing slot 0's label.
     await page.evaluate(async () => window.__appStore.getState().saveCurrentUserPreset('filament', 'Independent slot 1'));
-    assert.equal(await page.evaluate(() => window.__appStore.getState().activeUserPreset.filament), null);
+    assert.equal(await page.evaluate(() => window.__appStore.getState().selectedUserPresets.filaments[0]), undefined);
 
     console.log(`[${name}] Slot editor tests passed`);
   } catch (error) {
@@ -236,7 +238,7 @@ async function run(browserType, name) {
 await startServer(port, 'sloteditor');
 try {
   await run(chromium, 'chromium');
-  await run(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await run(firefox, 'firefox');
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

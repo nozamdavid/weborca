@@ -1,7 +1,7 @@
 /** Imported project bytes must remain available after their worker transfer consumes the upload. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 const port = Number(process.env.PORT || 5325);
 const cube = fs.readFileSync(new URL('../../../tests/data/20mm_cube.obj', import.meta.url), 'utf8');
@@ -52,7 +52,8 @@ async function suite(browserType) {
     await page.getByText('Recent files', { exact: true }).hover();
     await page.getByText('cached-project.3mf', { exact: true }).last().click();
     await page.getByTestId('confirm-ok').click();
-    await page.waitForFunction(() => window.__fileReadCounts['cached-project.3mf'] === 4 && !window.__appStore.getState().isModelLoading);
+    // Read three times more: is it a sliced package, the engine, Recent Files.
+    await page.waitForFunction(() => window.__fileReadCounts['cached-project.3mf'] === 5 && !window.__appStore.getState().isModelLoading);
     assert.equal(await page.evaluate(() => window.__appStore.getState().engineError), null);
     const afterGeometry = await page.evaluate(async () => {
       const objects = await window.__orcaEngine.listObjects();
@@ -75,5 +76,5 @@ async function suite(browserType) {
 await startServer(port, 'project-recent-upload', { frozenDist: process.env.APP_TEST_FROZEN === '1' });
 try {
   if (process.env.APP_TEST_BROWSER !== 'firefox') await suite(chromium);
-  if (process.env.APP_TEST_BROWSER !== 'chromium') await suite(firefox);
+  if (process.env.SKIP_FIREFOX !== '1') await suite(firefox);
 } finally { await stopServer(port); }

@@ -19,14 +19,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import draco3d from '../../app/node_modules/draco3d/draco3d.js';
 import { unzipSync, zipSync } from '../../app/node_modules/fflate/esm/index.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = 5122;
+const PORT = Number(process.env.PORT || 5122);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_PATH = path.resolve(__dirname, '../../../tests/data/20mm_cube.obj');
 const CUBE = fs.readFileSync(CUBE_PATH);
@@ -156,8 +156,8 @@ async function runSuite(browserType, name) {
     await page.selectOption('#process-select', '0.20mm Standard @Voron');
 
     await page.click('#tab-prepare');
-    await page.waitForFunction(() => !document.getElementById('slice-btn')?.disabled, null, { timeout: 30000 });
-    await page.click('#slice-btn');
+    await page.waitForFunction(() => !document.getElementById('slice-plate-btn')?.disabled, null, { timeout: 30000 });
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => {
       const s = window.__appStore.getState();
       return !s.isSlicing && s.sliceResult?.gcode;
@@ -206,10 +206,10 @@ async function runSuite(browserType, name) {
 
     log('8. Open .gcode file from disk and show in Preview tab...');
     // Create a standalone gcode file to test File > Open G-code
-    const testGcodeContent = `; test gcode file\
-G28\
-G1 Z0.2 F1200\
-G1 X100 Y100 E1.0 F1800\
+    const testGcodeContent = `; test gcode file
+G28
+G1 Z0.2 F1200
+G1 X100 Y100 E1.0 F1800
 `;
     const testGcodeBuffer = Buffer.from(testGcodeContent, 'utf8');
     await page.setInputFiles('#gcode-file-input', {
@@ -217,6 +217,8 @@ G1 X100 Y100 E1.0 F1800\
       mimeType: 'text/plain',
       buffer: testGcodeBuffer
     });
+    await page.getByTestId('confirm-dialog').getByRole('button', { name: 'New project' }).click();
+    await page.waitForFunction(() => window.__plateStore.getState().objects.length === 0);
     // App switches to Preview tab automatically
     await page.waitForFunction(() => {
       const active = document.getElementById('tab-preview')?.classList.contains('active');
@@ -385,7 +387,7 @@ G1 X100 Y100 E1.0 F1800\
 await startServer(PORT, 'fileio');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All file I/O tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('File I/O tests FAILED:', err);

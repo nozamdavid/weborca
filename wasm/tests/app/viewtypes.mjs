@@ -33,15 +33,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import(path.resolve(repoRoot, 'wasm/tests/node_modules/playwright/index.mjs'));
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5144;
+const PORT = Number(process.env.PORT || 5144);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const SCREENSHOT_DIR = path.resolve(repoRoot, 'wasm/build/tests-app');
@@ -123,11 +117,11 @@ async function runBrowserSuite(browserType, browserName) {
     await page.setInputFiles('#model-file', CUBE_MODEL_PATH);
 
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && !btn.disabled && !btn.textContent?.includes('Slicing');
     }, null, { timeout: 20000 });
 
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
 
     // 4. Wait for Slicing Completion & Switch to Preview Screen
     console.log(`[${browserName}] Step 4: Waiting for slice completion & Preview switch...`);
@@ -359,7 +353,7 @@ async function main() {
 
     for (const [bType, bName] of [
       [chromium, 'chromium'],
-      [firefox, 'firefox']
+      ...(process.env.SKIP_FIREFOX === '1' ? [] : [[firefox, 'firefox']])
     ]) {
       const res = await runBrowserSuite(bType, bName);
       suiteResults.push(res);

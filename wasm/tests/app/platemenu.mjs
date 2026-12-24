@@ -4,8 +4,8 @@
  * adds every primitive and the handy models as objects, and offers Add Models, Text, SVG and Show Labels.
  */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
-import { startServer, stopServer } from './lib/dist.mjs';
+import { chromium, firefox } from './lib/browser.mjs';
+import { repoRoot, startServer, stopServer } from './lib/dist.mjs';
 
 const PORT = parseInt(process.env.PORT || '5113', 10);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -24,7 +24,7 @@ async function runSuite(browserType, name) {
     await openMenu();
     await page.hover(submenuId);
     await page.click(itemId);
-    await page.waitForFunction(([n, l]) => { const o = window.__plateStore.getState().objects; return o.length === n && o[n - 1].name === l; }, [count, label], { timeout: 120000 });
+    await page.waitForFunction(([n, l]) => { const o = window.__plateStore.getState().objects; return o.length === n && o[n - 1].name === l && !window.__appStore.getState().isModelLoading; }, [count, label], { timeout: 120000 });
   };
 
   try {
@@ -38,8 +38,8 @@ async function runSuite(browserType, name) {
       assert.ok(await page.locator('#plate-submenu-primitive').getByText(label, { exact: true }).isVisible(), `${label} is listed`);
     }
     await page.hover('#plate-menu-handy');
-    assert.equal(await page.locator('#plate-submenu-handy [role="menuitem"]').count(), 7);
-    for (const label of ['Orca Cube', 'Orca Tolerance Test', '3DBenchy', 'Autodesk FDM Test', 'Voron Cube', 'Stanford Bunny', 'Orca String Hell']) {
+    assert.equal(await page.locator('#plate-submenu-handy [role="menuitem"]').count(), 10);
+    for (const label of ['Orca Cube', 'OrcaSliced Combo', 'Orca Badge', 'Orca Tolerance Test', '3DBenchy', 'Cali Cat', 'Autodesk FDM Test', 'Voron Cube', 'Stanford Bunny', 'Orca String Hell']) {
       assert.ok(await page.locator('#plate-submenu-handy').getByText(label, { exact: true }).isVisible(), `${label} is listed`);
     }
     await page.keyboard.press('Escape');
@@ -85,8 +85,9 @@ async function runSuite(browserType, name) {
     assert.ok(added[4].size[2] < added[4].size[0] / 4, 'a disc is flat');
 
     log('a handy model is added');
-    await addVia('#plate-menu-handy', '#plate-menu-handy-OrcaCube_v2', ++count, 'Orca Cube');
-    assert.equal((await objects()).at(-1).name, 'Orca Cube');
+    // The Orca Cube comes with its plug.
+    await addVia('#plate-menu-handy', '#plate-menu-handy-OrcaCube', count += 2, 'OrcaPlug_v2.stl');
+    assert.equal((await objects()).at(-2).name, 'Orca Cube');
     await addVia('#plate-menu-handy', '#plate-menu-handy-3DBenchy', ++count, '3DBenchy');
 
     // Standing on the plate: the lowest point of each object is at Z=0, and every triangle of a cube made it through
@@ -113,7 +114,7 @@ async function runSuite(browserType, name) {
     await page.evaluate(() => window.__plateStore.getState().selectObject?.(null));
     await page.evaluate(() => { const s = window.__plateScene; s.camera.position.set(60, -60, 60); s.orbitControls.target.set(130, 110, 0); s.orbitControls.update(); });
     await page.waitForTimeout(800);
-    await page.screenshot({ path: `wasm/build/tests-app/platemenu-${name}.png` });
+    await page.screenshot({ path: `${repoRoot}/wasm/build/tests-app/platemenu-${name}.png` });
 
     log('all checks passed');
   } finally {
@@ -124,7 +125,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'platemenu');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All plate menu tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Plate menu tests FAILED:', err);

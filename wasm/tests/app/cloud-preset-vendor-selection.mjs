@@ -3,12 +3,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium, firefox } from 'playwright';
-import { startServer, stopServer } from './lib/dist.mjs';
+import { chromium, firefox } from './lib/browser.mjs';
+import { repoRoot, startServer, stopServer } from './lib/dist.mjs';
 
 const port = Number(process.env.PORT || 5236);
 const origin = process.env.APP_TEST_BASE_URL || `http://127.0.0.1:${port}`;
-const evidence = path.resolve(process.env.APP_TEST_EVIDENCE || 'wasm/build/tests-cloud-preset-vendor/repro');
+const evidence = path.resolve(repoRoot, process.env.APP_TEST_EVIDENCE || 'wasm/build/tests-app/cloud-preset-vendor-selection');
 const preload = process.env.APP_TEST_PRELOAD_SNAPMAKER === '1';
 const name = 'Snapmaker U1 (0.4 nozzle) Timelapse';
 const inherits = 'Snapmaker U1 (0.4 nozzle)';
@@ -77,7 +77,7 @@ try {
       'machine_start_gcode', 'machine_end_gcode', 'layer_change_gcode', 'z_offset', 'print_host'];
     return {
       error: s.engineError, vendor: s.selectedVendor, printer: s.selectedPrinter,
-      active: s.activeUserPreset.printer,
+      active: !!s.selectedUserPresets.printer,
       saved: s.userPresets.find(p => p.kind === 'printer' && p.name === name),
       native: Object.fromEntries(keys.map(key => [key, config[key]])),
     };
@@ -88,7 +88,7 @@ try {
   console.log(JSON.stringify(report, null, 2));
   assert.equal(result.error, null, 'selectUserPreset must resolve the saved printer base across vendors');
   assert.equal(result.printer, name, 'saved user printer is selected');
-  assert.equal(result.active, name, 'saved user printer is active');
+  assert.equal(result.active, true, 'saved user printer is active');
   assert.equal(result.vendor, 'Snapmaker', 'printer vendor follows resolved system parent');
   assert.ok(await page.evaluate(inherits => window.__appStore.getState().printers.some(p => p.name === inherits), inherits),
     'printer list includes newly loaded parent');
@@ -122,7 +122,7 @@ try {
   const snapshot = () => page.evaluate(async () => {
     const s = window.__appStore.getState();
     return { vendor: s.selectedVendor, printers: s.printers, printer: s.selectedPrinter,
-      process: s.selectedProcess, filaments: s.selectedFilaments, active: s.activeUserPreset,
+      process: s.selectedProcess, filaments: s.selectedFilaments, active: s.selectedUserPresets,
       current: s.currentConfig, baseline: s.presetConfig,
       overrides: [s.processOverrides, s.filamentOverrides, s.printerOverrides],
       native: await window.__orcaEngine.getConfig() };
@@ -138,7 +138,7 @@ try {
     await page.evaluate(({ kind, invalidName }) => window.__appStore.getState().selectUserPreset(kind, invalidName),
       { kind, invalidName });
     assert.match(await page.evaluate(() => window.__appStore.getState().engineError),
-      new RegExp(`Unknown ${kind} preset: ${missing}`));
+      new RegExp(`base preset '${missing}' does not exist`));
     assert.deepEqual(await snapshot(), before, `unknown ${kind} parent preserves selection/config/overrides`);
   }
   console.log('PASS: unknown printer/process/filament parents preserve previous native and store state');

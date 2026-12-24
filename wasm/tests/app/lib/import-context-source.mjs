@@ -6,37 +6,50 @@ export async function importContextSourceTest() {
   const source = readFileSync(new URL('../../../app/src/store/appStore.ts', import.meta.url), 'utf8');
   const menu = readFileSync(new URL('../../../app/src/plate/PlateContextMenu.tsx', import.meta.url), 'utf8');
   const compile = async text => (await transform(text, { loader: 'ts' })).code;
-  const action = await compile(`const action = ${source.split('  importModelFile: async')[1].split('\n  startSlice:')[0].replace(/^/, 'async').replace(/,\s*$/, '')};`);
+  const action = await compile(`const action = ${source.split('  importModelFile: (file, ')[1].split('\n  startSlice:')[0].replace(/^/, '(file, ').replace(/,\s*$/, '')};`);
   const menuAction = await compile(`const importFile = ${menu.split('  const importFile = ')[1].split('\n  // Desktop sizes')[0]}`);
   // Extract just the Handy Item callback, including any object literal import context.
   const handyItem = menu.split('id={`plate-menu-handy-')[1].split(' />')[0];
   const callback = handyItem.slice(handyItem.indexOf('onClick={() => ') + 'onClick={() => '.length, -1);
-  let objects = [], offers = [], history = [], names = [], addOptions = [], nextId = 1;
-  const app = { engineError: null };
+  let objects = [], offers = [], history = [], names = [], addOptions = [], placed = [], activePlateIndex = 0, nextId = 1;
+  const importTarget = () => ({ project: 0, plate: activePlateIndex });
+  const app = { engineError: null, isEngineReady: true, selectedFilaments: [] };
   const plate = { getState: () => ({ objects, refreshObjects: async () => objects, arrange: async () => {} }) };
   const edit = { getState: () => ({ offerImportSimplification: async ids => offers.push(...ids.filter(id => objects.find(o => o.id === id).facets >= 100000)) }) };
-  const engine = { listObjects: async () => objects, call: async () => {} };
+  const engine = { listObjects: async () => objects,
+    call: async (op, args) => {
+      if (op === 'renameObject') objects.find(o => o.id === args.objectId).name = args.name;
+      if (op === 'placeObjects') placed.push(args.plateIndex);
+    } };
+  const historyStore = { getState: () => ({ commitTransaction: async label => history.push(label) }) };
   const modules = async name => {
-    if (name.includes('plateStore')) return { usePlateStore: plate };
-    if (name.includes('platesStore')) return { usePlatesStore: { getState: () => ({ activePlateIndex: 0 }) } };
+    if (name.includes('plateStore')) return { usePlateStore: plate, arrangeObjects: async () => {} };
+    if (name.includes('importSize')) return { offerImportScaling: async () => {} };
     if (name.includes('editOpsStore')) return { useEditOpsStore: edit };
-    if (name.includes('history')) return { useHistoryStore: { getState: () => ({ commitTransaction: async label => history.push(label) }) } };
     if (name.includes('prefsStore')) return { usePrefsStore: { getState: () => ({ general: {} }) } };
     if (name.includes('archiveModels')) return { readArchiveModels: async () => [{ name: 'same.stl', bytes: new Uint8Array([1]) }, { name: 'part.3mf', bytes: new Uint8Array([1]) }] };
     throw new Error(`Unexpected import ${name}`);
   };
   const env = { get: () => app, set: patch => Object.assign(app, patch), modules, getEngine: async () => engine,
     addModel: async (name, bytes, options) => { names.push(name); addOptions.push(options); objects.push({ id: nextId++, name, facets: bytes[0] ? 114720 : 12 }); return { objects }; },
-    showToast: () => {}, storeImportedRecentFile: async () => {} };
+    trackChange: change => change, importTarget, targetPlateIndex: ({ plate }) => plate, isCurrentProject: () => true, settleOpenEdit: async () => {}, useHistoryStore: historyStore,
+    captureSettings: () => ({ selection: {} }), usePreviewStore: { getState: () => ({ resetGcodeAction() {} }) },
+    selectedPresets: () => ({ filaments: [] }), readImportedFilamentColours: () => [], showToast: () => {}, removeSurplusSlots: async () => [], showRemovedSlots: () => {}, storeImportedRecentFile: async () => {} };
+  app.invalidateSlicePreview = () => {};
   app.importModelFile = Function('env', `with(env) { ${action.replaceAll('import(', 'modules(')}; return action; }`)(env);
-  const menuEnv = { usePlateStore: plate, useAppStore: { getState: () => app }, onClose: () => {}, activate: () => {},
-    renameObject: async (id, name) => { objects.find(o => o.id === id).name = name; }, showToast: () => {},
-    loadHandyModel: async () => [new File([new Uint8Array([1])], 'same.stl'), new File([new Uint8Array([1])], 'bundle.3mf')], model: { label: 'Curated example' } };
+  const menuEnv = { usePlateStore: plate, useAppStore: { getState: () => app }, onClose: () => {}, activate: () => { activePlateIndex = 1; }, showToast: () => {},
+    importTarget,
+    // Another plate is opened during the download.
+    loadHandyModel: async () => {
+      activePlateIndex = 0;
+      return [new File([new Uint8Array([1])], 'same.stl'), new File([new Uint8Array([1])], 'bundle.3mf')];
+    }, model: { label: 'Curated example' } };
   // Await the real menu's fire-and-forget operation without changing its production contract.
   const runMenu = menuAction.replace('void (async () =>', 'finished = (async () =>');
   const finished = Function('env', `with(env) { let finished; ${runMenu}; ${callback}; return finished; }`)(menuEnv);
   await finished;
   assert.equal(objects.length, 2, 'all Handy files, including bundled 3MF, imported');
+  assert.deepEqual(placed, [1, 1], 'Handy files land on the plate they were asked for');
   assert.deepEqual(offers, [], 'high-poly Handy originals do not offer automatic simplification');
   assert.equal(objects[0].name, 'Curated example', 'Handy import rename retained');
   assert.equal(history.length, 2, 'per-file import history retained');

@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -101,7 +101,9 @@ async function runSuite(browserType, name) {
     assert.equal(jaFallbackLabel?.trim(), 'Slicing threads');
 
     log('4. Switch to Simplified Chinese (zh_CN) and verify UI updates & fallback');
+    assert.equal(await page.locator('html').getAttribute('lang'), 'ja', 'the page tells the browser its language');
     await page.selectOption('#pref-language', 'zh_CN');
+    assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN');
     await page.waitForFunction(
       () => document.querySelector('label[for="pref-language"]')?.textContent === '语言',
       null,
@@ -129,7 +131,7 @@ async function runSuite(browserType, name) {
       null,
       { timeout: 15000 }
     );
-    await page.screenshot({ path: path.resolve(repoRoot, `docs/superpowers/thai-render-${name}.png`) });
+    await page.screenshot({ path: path.resolve(repoRoot, `wasm/build/tests-app/thai-render-${name}.png`) });
 
     // Switch to zh_CN to capture CJK render screenshot
     await page.selectOption('#pref-language', 'zh_CN');
@@ -138,7 +140,7 @@ async function runSuite(browserType, name) {
       null,
       { timeout: 15000 }
     );
-    await page.screenshot({ path: path.resolve(repoRoot, `docs/superpowers/cjk-render-${name}.png`) });
+    await page.screenshot({ path: path.resolve(repoRoot, `wasm/build/tests-app/cjk-render-${name}.png`) });
 
     log('7. Verify language choice survives reload');
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -172,7 +174,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'i18n');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All i18n tests completed.');
 } catch (err) {
   console.error('i18n tests FAILED:', err);

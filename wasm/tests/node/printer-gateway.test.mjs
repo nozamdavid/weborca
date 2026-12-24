@@ -4,6 +4,7 @@
  * printers on 127.0.0.1; nothing here touches a real printer.
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { after, before, describe, test } from 'node:test';
@@ -11,10 +12,10 @@ import { Aedes } from 'aedes';
 import mqtt from 'mqtt';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
-  bambuRequestAllowed, bambuRequestAllowedInReadOnly, checkRpcFrame, isSafeGcode, digestAuthorization, GatewayError, httpAllowedInReadOnly,
+  bambuRequestAllowed, bambuRequestAllowedInReadOnly, checkCaller, checkRpcFrame, configFromEnv, isSafeGcode, digestAuthorization, GatewayError, httpAllowedInReadOnly,
   isPrivateAddress, parseDigestChallenge, resolveTarget
 } from '../../app/gateway/policy.ts';
-import { close, listen, sleep, startGateway } from './lib/gatewayHarness.mjs';
+import { close, getWithBody, listen, scriptFetch as fetch, sleep, startGateway } from './lib/gatewayHarness.mjs';
 
 describe('policy', () => {
   test('private address ranges', () => {
@@ -160,6 +161,45 @@ describe('policy', () => {
     }
   });
 
+  test('only this app and scripts may call the LAN gateway', () => {
+    const refusal = (headers) => {
+      try {
+        checkCaller({ headers: { host: 'slicer.lan:5070', ...headers } }, ['weborca.example', '.ts.net', ' Nas.Example ', '.Tail.Example', '']);
+      } catch (error) {
+        assert.equal(error.status, 403);
+        return error.message;
+      }
+    };
+    const app = 'http://slicer.lan:5070', evil = 'http://evil.example';
+    for (const headers of [{ origin: app }, { origin: 'https://slicer.lan:5070' }, { referer: `${app}/device` }, { 'sec-fetch-site': 'same-origin' },
+      { 'x-orca-gateway': '1' }, { origin: app, referer: `${app}/`, 'sec-fetch-site': 'same-origin' },
+      // Privacy tools empty the Referer or cut it down to the site.
+      { origin: app, referer: '' }, { 'x-orca-gateway': '1', referer: '' }, { referer: app },
+      // A proxy may write the default port into Host; Origin never has it.
+      { host: 'slicer.lan:443', origin: 'https://slicer.lan' }, { host: 'slicer.lan:80', origin: 'http://slicer.lan' }, { host: '[fd12::1]:443', origin: 'https://[fd12::1]' }]) {
+      assert.equal(refusal(headers), undefined, JSON.stringify(headers));
+    }
+    for (const headers of [{}, { origin: evil }, { origin: 'null' }, { origin: `${app}/x` }, { origin: 'ws://slicer.lan:5070' }, { origin: 'http://user@slicer.lan:5070' },
+      { origin: 'http://slicer.lan' }, { referer: '' }, { referer: `${evil}/?${app}/` }, { referer: `${app}0/` }, { referer: `${app}0` }, { referer: `${app}.evil.example` },
+      { 'sec-fetch-site': 'cross-site' }, { 'sec-fetch-site': 'same-site' },
+      // One header that names another website is enough.
+      { origin: app, 'sec-fetch-site': 'cross-site' }, { 'x-orca-gateway': '1', origin: evil }, { 'sec-fetch-site': 'same-origin', referer: `${evil}/` }]) {
+      assert.match(refusal(headers) ?? 'accepted', /"X-Orca-Gateway: 1"/, JSON.stringify(headers));
+    }
+    // An address opened directly can be a link in a mail that starts a print.
+    assert.ok(refusal({ 'sec-fetch-site': 'none' }));
+
+    for (const host of ['192.168.0.5:5070', '[::1]', 'localhost:5070', 'app.localhost', 'nas', 'NAS.local', 'nas.home.arpa', 'nas.internal', 'weborca.example', 'a.tail.ts.net',
+      'nas.example', 'a.tail.example']) {
+      assert.equal(refusal({ host, 'x-orca-gateway': '1' }), undefined, host);
+    }
+    for (const host of ['evil.example', 'nas.local.evil.example', 'sub.weborca.example', 'evilts.net', 'slicer.lan/x', 'evil@slicer.lan', undefined]) {
+      assert.match(refusal({ host, 'x-orca-gateway': '1' }) ?? 'accepted', /ORCA_GATEWAY_HOSTS/, host);
+    }
+    assert.deepEqual(configFromEnv({ ORCA_PUBLIC_ORIGIN: 'https://weborca.example:8443', ORCA_GATEWAY_HOSTS: 'One.example, .two.example,' }).hosts,
+      ['weborca.example', 'one.example', '.two.example']);
+  });
+
   test('digest authorization matches the RFC 2617 example', () => {
     const challenge = parseDigestChallenge('Digest realm="testrealm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41"');
     assert.equal(challenge.realm, 'testrealm@host.com');
@@ -277,7 +317,7 @@ describe('gateway', () => {
     const gw = await startGateway({ proxy: 'private' });
     const res = await fetch(`${gw.url}/_printer/http/127.0.0.1:${upstreamPort}/printer/info?x=1`, {
       headers: {
-        origin: 'http://evil.example', cookie: 'a=b', 'x-api-key': 'k',
+        origin: gw.url, cookie: 'a=b', 'x-api-key': 'k',
         'x-http-method-override': 'DELETE', 'x-method-override': 'POST', 'x-http-method': 'PUT'
       }
     });
@@ -294,6 +334,132 @@ describe('gateway', () => {
     assert.equal(headers['x-method-override'], undefined);
     assert.equal(headers['x-http-method'], undefined);
     assert.equal(headers.host, `127.0.0.1:${upstreamPort}`);
+    await gw.close();
+  });
+
+  test('applies the caller rules to requests and sockets alike', async (t) => {
+    reset();
+    process.env.ORCA_GATEWAY_HOSTS = 'named.example';
+    t.after(() => { delete process.env.ORCA_GATEWAY_HOSTS; });
+    const gw = await startGateway({ proxy: 'private' }, { prepare: () => {}, allowedHosts: ['vite.example'] });
+    const target = `127.0.0.1:${upstreamPort}`;
+    const status = (headers, path = `http/${target}/printer/info`) => new Promise((resolve, reject) => {
+      const req = http.request(`${gw.url}/_printer/${path}`, { method: 'POST', headers, agent: false }, (res) => { res.resume(); resolve(res.statusCode); });
+      req.on('error', reject);
+      req.end();
+    });
+    const socketStatus = (headers) => new Promise((resolve) => {
+      const ws = new WebSocket(`${gw.wsUrl}/_printer/ws/${target}/websocket`, { headers });
+      ws.on('open', () => { ws.close(); resolve(101); });
+      ws.on('unexpected-response', (_req, res) => { res.resume(); resolve(res.statusCode); });
+      ws.on('error', () => {});
+    });
+    const script = { 'x-orca-gateway': '1' };
+    for (const headers of [{}, { origin: 'http://evil.example' }, { host: 'evil.example', origin: 'http://evil.example' }, { ...script, host: 'evil.example' }]) {
+      assert.equal(await status(headers), 403, JSON.stringify(headers));
+      assert.equal(await socketStatus(headers), 403, `socket ${JSON.stringify(headers)}`);
+    }
+    assert.equal(await status({}, 'bambu/ftp/127.0.0.1'), 403);
+    assert.equal(seen.length, 0);
+    for (const headers of [{ origin: gw.url }, script, { ...script, host: 'named.example' }, { ...script, host: 'vite.example' }]) {
+      assert.equal(await status(headers), 200, JSON.stringify(headers));
+      assert.equal(await socketStatus(headers), 101, `socket ${JSON.stringify(headers)}`);
+    }
+    assert.ok(seen.every(({ headers }) => headers['x-orca-gateway'] === undefined), 'the printer does not get the header');
+    await gw.close();
+  });
+
+  test('the app page keeps its address to itself; camera images name the app to the gateway', () => {
+    // The app's own requests send X-Orca-Gateway. An image cannot, and over plain http it carries no Origin either.
+    const read = (path) => readFileSync(new URL(`../../app/${path}`, import.meta.url), 'utf8');
+    assert.equal(/<meta name="referrer" content="([^"]+)"/.exec(read('index.html'))?.[1], 'no-referrer');
+    assert.match(read('src/printers/DevicePanel.tsx'), /<img [^>]*referrerPolicy="origin" src=\{cam\./);
+  });
+
+  test('a body never reaches the printer as another request', async () => {
+    reset();
+    const printer = `_printer/http/127.0.0.1:${upstreamPort}/printer/info`;
+    const gw = await startGateway({ proxy: 'private', readOnly: true });
+    for (const method of ['GET', 'HEAD', 'OPTIONS']) assert.deepEqual(await getWithBody(`${gw.url}/${printer}`, method), [400, 400], method);
+    const encoded = await new Promise((resolve, reject) => http.request(`${gw.url}/_printer/http/127.0.0.1:${upstreamPort}/detail`,
+      { method: 'POST', headers: { 'x-orca-gateway': '1', 'transfer-encoding': 'gzip, chunked' }, agent: false }, resolve).on('error', reject).end('x'));
+    assert.equal(encoded.statusCode, 400);
+    encoded.resume();
+    assert.deepEqual(seen, []);
+    await gw.close();
+
+    // Node before 24.21 hides the headers after the first thousand or so, which may be the ones that announce the body.
+    const old = await startGateway({ proxy: 'private' }, { prepare: ({ headers }) => {
+      headers['x-orca-gateway'] = '1';
+      delete headers['content-length'];
+      delete headers['transfer-encoding'];
+    } });
+    for (const method of ['GET', 'HEAD', 'DELETE', 'OPTIONS', 'POST']) {
+      seen = [];
+      await getWithBody(`${old.url}/${printer}`, method);
+      assert.deepEqual(seen.map(({ url, body }) => [url, body.length]), [['/printer/info', 0], ['/printer/info', 0]], method);
+    }
+    await old.close();
+  });
+
+  test('nothing more reaches the printer once the visitor has left', { timeout: 10_000 }, async (t) => {
+    const received = [];
+    let waiting, gone;
+    /** A wait of the gateway that lasts until the visitor has left. */
+    const visitorLeaves = async () => { waiting(); await gone; };
+    const printer = async (greeting, answer) => {
+      const server = net.createServer((socket) => {
+        socket.on('error', () => {});
+        socket.write(greeting);
+        socket.on('data', async (data) => {
+          received.push(data.toString().split('\r\n')[0]);
+          await visitorLeaves();
+          socket.write(answer);
+        });
+      });
+      t.after(() => server.close());
+      return listen(server);
+    };
+    const httpPort = await printer('', 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm="r", nonce="n", qop="auth"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    const ftpPort = await printer('220 ready\r\n', '230 logged in\r\n');
+    const gw = await startGateway({ proxy: 'private', bambu: { ftpPort, ftpSecure: false }, resolver: async () => { await visitorLeaves(); return ['127.0.0.1']; } },
+      { prepare: (req) => { gone = new Promise((resolve) => req.socket.once('close', resolve)); } });
+    t.after(() => gw.close());
+    const file = { 'x-bambu-filename': 'part.gcode', 'x-bambu-access-code': '1' };
+    const results = [];
+    for (const [path, headers] of [
+      [`http/printer.test:${httpPort}/printer/print/cancel`, {}], // leaves during the name lookup
+      [`http/127.0.0.1:${httpPort}/printer/print/cancel`, { 'x-orca-auth': 'digest maker:secret' }], // during the Digest challenge
+      ['bambu/ftp/printer.test', file],
+      ['bambu/ftp/127.0.0.1', file]]) { // during the login
+      const started = new Promise((resolve) => { waiting = resolve; });
+      const visitor = http.request(`${gw.url}/_printer/${path}`, { method: 'POST', headers: { 'x-orca-gateway': '1', ...headers }, agent: false });
+      visitor.on('error', () => {});
+      visitor.end();
+      await started;
+      visitor.destroy();
+      await gone;
+      await sleep(50);
+      results.push(received.splice(0));
+    }
+    assert.deepEqual(results, [[], ['GET /api/version HTTP/1.1'], [], ['OPTS UTF8 ON', 'QUIT']]);
+  });
+
+  test('survives a connection dropped during a WebSocket upgrade', async (t) => {
+    // Without the test runner, each of these would stop the server.
+    const crashes = [];
+    const onCrash = (error) => crashes.push(error.message);
+    process.on('uncaughtException', onCrash);
+    t.after(() => process.off('uncaughtException', onCrash));
+    const gw = await startGateway({ proxy: 'private', resolver: async () => { await sleep(20); return ['127.0.0.1']; } });
+    await Promise.all(Array.from({ length: 20 }, () => new Promise((resolve) => {
+      const socket = net.connect(gw.port, '127.0.0.1', () => socket.write(
+        `GET /_printer/ws/printer.test:${upstreamPort}/websocket HTTP/1.1\r\nHost: 127.0.0.1:${gw.port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`,
+        () => setTimeout(() => socket.resetAndDestroy(), 10)));
+      socket.on('close', resolve);
+    })));
+    await sleep(100);
+    assert.deepEqual(crashes, []);
     await gw.close();
   });
 
@@ -407,7 +573,7 @@ describe('gateway', () => {
     }
     const oversized = (declared) => new Promise((resolve, reject) => {
       const request = http.request(url, { method: 'POST', headers: {
-        'content-type': 'multipart/form-data; boundary=test',
+        'x-orca-gateway': '1', 'content-type': 'multipart/form-data; boundary=test',
         connection: 'close',
         ...(declared ? { 'content-length': max + 1 } : {})
       } }, response => {
@@ -647,6 +813,13 @@ describe('gateway', () => {
       assert.deepEqual(fromBridge()[2].payload, { print: { command: 'pause' } });
     });
 
+    test('a command that arrives before the printer is connected gets an answer', async (t) => {
+      const { ws, messages } = await bridge(t, false);
+      ws.send(JSON.stringify({ type: 'publish', payload: { print: { command: 'pause' } } }));
+      await until(() => messages.length > 0, 'an answer');
+      assert.deepEqual(messages, [{ type: 'error', message: 'MQTT broker is not connected.', refused: true }]);
+    });
+
     test('wrong access code is reported', async (t) => {
       const { ws, messages } = await bridge(t, false);
       ws.send(JSON.stringify({ type: 'connect', serial: SERIAL, accessCode: 'wrong' }));
@@ -672,7 +845,8 @@ describe('gateway', () => {
       await until(() => published.length === 3, 'the status request is forwarded');
       await sleep(200);
       assert.equal(published.length, 3);
-      assert.equal(messages.filter((m) => m.type === 'error').length, 3);
+      // `refused` tells the app that nothing was sent and the connection stands.
+      assert.deepEqual(messages.filter((m) => m.type === 'error').map((m) => m.refused), [true, true, true]);
     });
 
     test('FTP uploads are refused in read-only mode and for unsafe names', async () => {

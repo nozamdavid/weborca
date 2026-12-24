@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const port = Number(process.env.PORT || 5257);
 const cube = readFileSync(new URL('../../../tests/data/20mm_cube.obj', import.meta.url), 'utf8');
-const gcode = readFileSync(new URL('../parity/refs-macos-x86_64/cube-voron.gcode', import.meta.url), 'utf8');
 
 async function suite(browserType) {
   const browser = await browserType.launch();
@@ -13,23 +12,22 @@ async function suite(browserType) {
   try {
     await page.goto(`http://127.0.0.1:${port}`);
     await page.waitForFunction(() => window.__appStore?.getState().isEngineReady, null, { timeout: 90000 });
-    await page.evaluate(async () => {
+    await page.evaluate(async text => {
       await window.__appStore.getState().chooseVendor('Voron');
       await window.__appStore.getState().choosePrinter('Voron 2.4 300 0.4 nozzle');
-    });
+      await window.__appStore.getState().importModelFile(new File([text], 'cube.obj'));
+    }, cube);
     await page.getByRole('tab', { name: 'Preview', exact: true }).click();
     await page.waitForFunction(() => window.__previewStore?.getState().isInitialized);
     async function loadFinished() {
-      await page.evaluate(async text => {
-        await window.__appStore.getState().openGcodeFile(new File([text], 'finished.gcode'));
-      }, gcode);
-      assert.equal(await page.evaluate(() => !!window.__appStore.getState().sliceResult?.gcode), true);
+      await page.evaluate(() => window.__appStore.getState().startSlice());
+      await page.waitForFunction(() => window.__appStore.getState().sliceResult?.gcode);
     }
     async function checkInvalidated() {
       assert.deepEqual(await page.evaluate(() => {
         const state = window.__appStore.getState();
-        return { slice: state.sliceResult, url: state.gcodeUrl };
-      }), { slice: null, url: null });
+        return { sliced: !!state.sliceResult, url: state.gcodeUrl };
+      }), { sliced: false, url: null });
       await page.getByTestId('slice-outdated-banner').waitFor();
     }
     await loadFinished();
@@ -55,10 +53,7 @@ async function suite(browserType) {
     await page.evaluate(async () => window.__appStore.getState().selectUserPreset('filament', 'Invalidation filament'));
     await checkInvalidated();
     await page.getByRole('tab', { name: 'Prepare', exact: true }).click();
-    await page.evaluate(async text => {
-      await window.__appStore.getState().importModelFile(new File([text], 'cube.obj'));
-      window.__sliceUnderTest = window.__appStore.getState().startSlice();
-    }, cube);
+    await page.evaluate(() => { window.__sliceUnderTest = window.__appStore.getState().startSlice(); });
     await page.waitForFunction(() => window.__appStore.getState().isSlicing);
     const canceled = await page.evaluate(async () => {
       const state = window.__appStore.getState();
@@ -76,4 +71,4 @@ async function suite(browserType) {
 }
 
 await startServer(port, 'filament-slice-invalidation');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

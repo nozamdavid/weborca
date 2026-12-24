@@ -44,6 +44,19 @@ test('normal relay streams bytes with fresh CDN headers and rejects redirects', 
   }
 });
 
+test('a character split between two chunks reaches the CDN whole', async t => {
+  let asked;
+  t.mock.method(https, 'get', url => { asked = url.href; const request = new EventEmitter(); queueMicrotask(() => request.emit('error', new Error())); return request; });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const body = Buffer.from(JSON.stringify({ url: 'https://makerworld.bblmw.com/makerworld/model/US123/design/a.3mf?name=ñ' }));
+  const cut = body.indexOf('ñ') + 1;
+  const req = Object.assign(Readable.from([body.subarray(0, cut), body.subarray(cut)]), { method: 'POST', headers: {} });
+  const res = Object.assign(new EventEmitter(), { setHeader() {}, end() {} });
+  await handleBambuCloudApi(req, res, '/v1/design-service/model-bytes', { cloud: 'bambu-cloud' });
+  assert.equal(asked, 'https://makerworld.bblmw.com/makerworld/model/US123/design/a.3mf?name=%C3%B1');
+});
+
 test('MakerWorld destination accepts only observed HTTPS model paths', () => {
   const good = 'https://makerworld.bblmw.com/makerworld/model/US123/design/profile.3mf?signature=fixture';
   assert.equal(makerWorldDestination(good).href, good);

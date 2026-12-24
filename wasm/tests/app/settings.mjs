@@ -16,7 +16,6 @@
  * Always shuts down preview server and ensures port 5060 is freed.
  */
 
-import { spawn, execSync } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -29,19 +28,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5060;
+const PORT = Number(process.env.PORT || 5060);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CUBE_MODEL_PATH = path.resolve(repoRoot, 'tests/data/20mm_cube.obj');
 const SCREENSHOT_DIR = path.resolve(repoRoot, 'wasm/build/tests-app');
-const LAYOUT_PATH = path.resolve(repoRoot, 'wasm/build/settings/layout.json');
 
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
@@ -95,7 +87,7 @@ async function runBrowserSettingsSuite(browserType, browserName) {
     // (a) Desktop order of pages and groups
     // -------------------------------------------------------------------------
     console.log(`[${browserName}] (a) Checking print pages and Quality groups order vs layout.json...`);
-    const layout = JSON.parse(fs.readFileSync(LAYOUT_PATH, 'utf8'));
+    const layout = await page.evaluate(() => fetch('/settings/layout.json').then((r) => r.json()));
     const printTab = layout.tabs.find((t) => t.id === 'print');
     const expectedPages = printTab.pages.map((p) => p.title);
     const qualityPage = printTab.pages.find((p) => p.title === 'Quality');
@@ -158,7 +150,7 @@ async function runBrowserSettingsSuite(browserType, browserName) {
     // Load cube model
     await page.setInputFiles('#model-file', CUBE_MODEL_PATH);
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && !btn.disabled;
     }, null, { timeout: 15000 });
 
@@ -170,7 +162,7 @@ async function runBrowserSettingsSuite(browserType, browserName) {
     assert(modBadge, 'Quality tab should display modified count badge');
 
     // Slice cube with 0.3 layer height
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForSelector('#stat-layers', { state: 'attached', timeout: 30000 });
     const layersValModified = await page.$eval(
       '#stat-layers',
@@ -191,8 +183,8 @@ async function runBrowserSettingsSuite(browserType, browserName) {
     assert.strictEqual(resetBtnAfter, null, 'Reset button must disappear once restored');
 
     // Slice cube again with restored 0.2
-    await page.click('#slice-btn');
-    await page.waitForFunction(() => { const el = document.getElementById('stat-layers'); const btn = document.getElementById('slice-btn'); return el && el.textContent?.trim() === '100' && btn && !btn.disabled; }, null, { timeout: 30000 });
+    await page.click('#slice-plate-btn');
+    await page.waitForFunction(() => { const el = document.getElementById('stat-layers'); const btn = document.getElementById('slice-plate-btn'); return el && el.textContent?.trim() === '100' && btn && !btn.disabled; }, null, { timeout: 30000 });
     const prepTab2 = await page.$('#tab-prepare');
     if (prepTab2) await prepTab2.click();
     results.push({ name: '(c) Modified Marker, Slicing & Reset Arrow', pass: true });
@@ -359,12 +351,12 @@ async function runBrowserSettingsSuite(browserType, browserName) {
     // Re-import cube model
     await page.setInputFiles('#model-file', CUBE_MODEL_PATH);
     await page.waitForFunction(() => {
-      const btn = document.getElementById('slice-btn');
+      const btn = document.getElementById('slice-plate-btn');
       return btn && !btn.disabled;
     }, null, { timeout: 15000 });
 
     // Slice cube with user preset
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForSelector('#stat-layers', { state: 'attached', timeout: 30000 });
     await page.waitForFunction(() => !window.__appStore?.getState().isSlicing, null, { timeout: 30000 });
     const layersValUser = await page.$eval(
@@ -376,7 +368,7 @@ async function runBrowserSettingsSuite(browserType, browserName) {
     // Switch back to prepare and delete user preset
     await page.click('#tab-prepare');
     await page.waitForFunction(() => !document.querySelector('.tab-page.prepare-page')?.hidden, null, { timeout: 10000 });
-    if (await page.evaluate(() => window.__appStore?.getState().activeUserPreset.process !== 'Fast 0.3 User')) {
+    if (await page.evaluate(() => window.__appStore?.getState().selectedProcess !== 'Fast 0.3 User')) {
       await page.selectOption('#process-select', 'user:Fast 0.3 User');
     }
     await page.waitForSelector('[data-testid="delete-process-preset-btn"]', { timeout: 10000 });
@@ -539,7 +531,7 @@ async function main() {
     await startServer(PORT, 'settings', { frozenDist: true });
 
     const chromiumResults = await runBrowserSettingsSuite(chromium, 'chromium');
-    const firefoxResults = await runBrowserSettingsSuite(firefox, 'firefox');
+    const firefoxResults = process.env.SKIP_FIREFOX === '1' ? [] : await runBrowserSettingsSuite(firefox, 'firefox');
 
     console.log('\n================================================================================');
     console.log('SETTINGS TEST EXECUTION SUMMARY');
@@ -560,12 +552,6 @@ async function main() {
     console.log('================================================================================\n');
   } finally {
     await stopServer(PORT);
-    const portCheck = execSync(`ss -ltnp | grep ${PORT} || true`).toString().trim();
-    if (portCheck) {
-      console.warn(`[Warning] Port ${PORT} still in use: ${portCheck}`);
-    } else {
-      console.log(`[Server] Confirmed port ${PORT} is completely freed.`);
-    }
   }
 }
 

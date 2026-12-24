@@ -1,25 +1,63 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { transform } from '../../app/node_modules/esbuild/lib/main.js';
-import { effectivePreset } from '../../app/src/presets/effectivePreset.ts';
+import { startStores, removeStores, realEngine, loadBoxes } from './lib/storeHarness.mjs';
 
-test('empty-canvas history selects recursive system roots and restores snapshot values', async () => {
-  const source = readFileSync('wasm/app/src/history/historyStore.ts', 'utf8');
-  const action = source.slice(source.indexOf('async function restoreSettingsOnEmptyCanvas'), source.indexOf('async function restoreSnapshotInternal'));
-  const compiled = await transform(`export default function(deps:any){const {useAppStore,selectPresets,getConfig,evaluateRules,effectivePreset}=deps;${action};return restoreSettingsOnEmptyCanvas}`, { loader: 'ts', format: 'esm' });
-  const factory = (await import('data:text/javascript;base64,' + Buffer.from(compiled.code).toString('base64'))).default;
-  let state = { selectedPrinter: 'Printer', selectedProcess: 'Other', selectedFilaments: ['PLA'], userPresets: [
-    {kind:'process',name:'Parent',inherits:'System',values:{layer_height:'0.16'}},
-    {kind:'process',name:'Child',inherits:'Parent',values:{wall_loops:'4'}}
-  ] };
-  const selections = [], calls = [];
-  const restore = factory({ effectivePreset, useAppStore: {getState:()=>state,setState:v=>{state={...state,...v}}},
-    selectPresets: async v => selections.push(v), getConfig: async()=>({layer_height:'0.12'}), evaluateRules: async()=>null });
-  const engine = {call:async (name,args)=>{calls.push([name,args]);return {}}};
-  await restore(engine,{printer:'Printer',process:'Child',filaments:['PLA'],options:{layer_height:'0.12'}});
-  assert.equal(selections[0].process,'System'); assert.equal(state.selectedProcess,'Child');
-  assert.deepEqual(calls.find(([name])=>name==='setOptions')[1],{options:{layer_height:'0.12'}});
-  await restore(engine,{printer:'Printer',process:'Other',filaments:['PLA'],options:{}});
-  assert.equal(selections[1].process,'Other'); assert.equal(state.selectedProcess,'Other');
+const STANDARD = '0.20mm Standard @Voron';
+const PLA = 'Generic PLA @System';
+let core;
+after(async () => { core?.dispose(); await removeStores(); });
+
+/** Presets saved in this browser. The engine only knows the system presets that they are based on. */
+const saved = [
+  { kind: 'process', name: 'Parent', inherits: STANDARD, values: { layer_height: '0.16' } },
+  { kind: 'process', name: 'Child', inherits: 'Parent', values: { wall_loops: '4' } },
+  { kind: 'filament', name: 'Hot PLA', inherits: PLA, values: { nozzle_temperature: '235' } },
+];
+
+async function start() {
+  core ??= await realEngine();
+  const stores = await startStores({}, core);
+  stores.useAppStore.setState({ userPresets: saved });
+  await loadBoxes(stores, [20]);
+  const app = stores.useAppStore.getState;
+  const native = async () => {
+    const { layer_height, wall_loops, nozzle_temperature } = await core.call('getConfig', {});
+    return [layer_height, wall_loops, nozzle_temperature];
+  };
+  return { ...stores, app, native, history: stores.useHistoryStore.getState };
+}
+
+test('undo to the empty bed keeps saved presets with the values they inherit, per filament slot', async () => {
+  const { app, native, history } = await start();
+  await app().addFilamentSlot();
+  await app().chooseFilament('Hot PLA', 1);
+  await app().selectUserPreset('process', 'Child');
+  const chosen = await native();
+  assert.deepEqual(chosen.slice(0, 2), ['0.16', '4']);
+  assert.match(chosen[2], /,235$/);
+
+  while (history().canUndo) await history().undo();
+  assert.equal((await core.call('listObjects', {})).length, 0);
+  assert.deepEqual(await native(), chosen);
+  assert.deepEqual([app().selectedProcess, app().selectedFilaments], ['Child', [PLA, 'Hot PLA']]);
+  assert.equal(app().currentConfig.layer_height, '0.16');
+  while (history().canRedo) await history().redo();
+  assert.equal((await core.call('listObjects', {})).length, 1);
+  assert.deepEqual(await native(), chosen);
+});
+
+test('undo works while a deleted preset is still active in an earlier step', async () => {
+  const { app, native, history, useAppStore, useObjectListStore } = await start();
+  const [box] = useObjectListStore.getState().objects;
+  await app().addFilamentSlot();
+  await app().chooseFilament('Hot PLA', 1);
+  await useObjectListStore.getState().setObjectExtruder(box.id, 2);
+  // The slot goes with its step, and its preset is deleted afterwards.
+  await app().removeFilamentSlot();
+  useAppStore.setState({ userPresets: saved.filter(preset => preset.name !== 'Hot PLA') });
+  assert.equal(await history().undo(), true);
+  assert.equal(app().engineError, null);
+  // The values it had come back, under the name of the preset it was based on.
+  assert.deepEqual(app().selectedFilaments, [PLA, PLA]);
+  assert.match((await native())[2], /,235$/);
 });

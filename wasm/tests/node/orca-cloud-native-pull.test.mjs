@@ -68,7 +68,7 @@ test('successful native cloud pull imports all six printer profiles without muta
 
 test('native printer addresses, macros and metadata survive export, import and push encoding', async () => {
   const content = {
-    type: 'printer', name: 'Native printer', inherits: 'Native base', version: '2.3.1.10',
+    type: 'printer', name: 'Native printer', inherits: 'Native base', version: '2.3.1.10', printer_settings_id: 'Native printer',
     print_host: 'http://192.168.1.100:7125', print_host_webui: 'http://192.168.1.100/ui', host_type: 'flashforge',
     machine_start_gcode: 'START_PRINT\nG28', machine_end_gcode: 'END_PRINT',
     created_time: 1790252748, nozzle_diameter: ['0.4'], custom_meta: { future: true },

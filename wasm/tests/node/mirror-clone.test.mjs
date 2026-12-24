@@ -180,4 +180,117 @@ describe('Orca WASM engine: mirror, clone and arrange', () => {
     assert.deepEqual((await ids()).slice(-3), [a, b, c]);
     await assert.rejects(core.call('moveObject', { objectId: 123456789, toIndex: 0 }), /Object not found/);
   });
+
+  test('duplicate, clone and paste never put a copy on top of another object', async () => {
+    for (const object of await core.call('listObjects', {})) await core.call('deleteObject', { objectId: object.id });
+    await core.call('addModel', { path: '/models/wedge.obj' });
+    const [{ id: objectId, instances: [{ id: instanceId }] }] = await core.call('listObjects', {});
+    await core.call('setInstanceTransform', { objectId, instanceId, offset: [150, 150, 10] });
+    await core.call('duplicateInstance', { objectId, instanceId });
+    await core.call('cloneObject', { objectId });
+    await core.call('copySelection', { instances: [{ objectId, instanceId }] });
+    await core.call('pasteSelection', { offset: [0, 0, 0] });
+
+    const offsets = async () => (await core.call('listObjects', {})).flatMap((o) => o.instances.map((i) => i.offset));
+    const placed = await offsets();
+    assert.equal(placed.length, 5);
+    for (const [i, a] of placed.entries()) {
+      assert.ok(a[0] >= 10 && a[0] <= 290 && a[1] >= 10 && a[1] <= 290, `copy stays on the 300 mm bed: ${a}`);
+      for (const b of placed.slice(i + 1))
+        assert.ok(Math.abs(a[0] - b[0]) >= 20 || Math.abs(a[1] - b[1]) >= 20, `copies do not overlap: ${a} ${b}`);
+    }
+
+    // On a full plate the copy waits above the plate.
+    await core.call('setOptions', { options: { printable_area: '0x0,30x0,30x30,0x30' } });
+    for (const object of await core.call('listObjects', {})) await core.call('deleteObject', { objectId: object.id });
+    await core.call('addModel', { path: '/models/wedge.obj' });
+    const [only] = await core.call('listObjects', {});
+    await core.call('setInstanceTransform', { objectId: only.id, instanceId: only.instances[0].id, offset: [15, 15, 10] });
+    await core.call('duplicateInstance', { objectId: only.id, instanceId: only.instances[0].id });
+    const [first, second] = await offsets();
+    assert.deepEqual(first.slice(0, 2), [15, 15]);
+    assert.ok(second[1] - 10 > 30, `the copy is off the full plate: ${second}`);
+  });
+
+  // Offsets of a 20 mm wedge at (x, y) and of its duplicate.
+  async function wedgeAndCopy(options, x = 150, y = 150) {
+    await core.call('resetOptions');
+    for (const object of await core.call('listObjects', {})) await core.call('deleteObject', { objectId: object.id });
+    await core.call('setOptions', { options });
+    await core.call('addModel', { path: '/models/wedge.obj' });
+    const [{ id: objectId, instances: [{ id: instanceId }] }] = await core.call('listObjects', {});
+    await core.call('setInstanceTransform', { objectId, instanceId, offset: [x, y, 10] });
+    await core.call('duplicateInstance', { objectId, instanceId });
+    return (await core.call('listObjects', {}))[0].instances.map((i) => i.offset);
+  }
+
+  test('a copy keeps clear of brims, excluded regions, the edge of a round bed and other objects printed one by one', async () => {
+    const between = ([a, b]) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])) - 20;
+
+    const brim = await wedgeAndCopy({ brim_type: 'outer_only', brim_width: '5', brim_object_gap: '0' });
+    assert.ok(between(brim) >= 11 - 1e-6, `both brims and 1 mm stay free: ${brim}`);
+
+    // A frame around the bed, as on the Anycubic Kobra 3, leaves the middle free.
+    const framed = await wedgeAndCopy({ bed_exclude_area: '0x0,300x0,300x300,0x300,0x0,2x2,2x298,298x298,298x2,2x2' });
+    assert.ok(between(framed) <= 1 + 1e-6 && framed[1][1] < 288, `beside the original: ${framed}`);
+
+    const circle = Array.from({ length: 64 }, (_, i) => `${150 + 100 * Math.cos(i * Math.PI / 32)}x${150 + 100 * Math.sin(i * Math.PI / 32)}`);
+    const [, round] = await wedgeAndCopy({ printable_area: circle.join(',') }, 290, 150);
+    for (const dx of [-10, 10])
+      for (const dy of [-10, 10])
+        assert.ok(Math.hypot(round[0] + dx - 150, round[1] + dy - 150) <= 100.01, `inside the circle: ${round}`);
+
+    // A T-shaped bed: no corner of the bed or of the plate offers a spot, its middle does.
+    const [, stem] = await wedgeAndCopy({ printable_area: '0x0,100x0,100x10,50x10,50x100,20x100,20x10,0x10' }, 130, 50);
+    assert.ok(stem[0] >= 30 && stem[0] <= 40 && stem[1] >= 20 && stem[1] <= 90, `in the stem: ${stem}`);
+
+    const sequential = await wedgeAndCopy({ print_sequence: 'by object' });
+    const radius = Number((await core.call('getConfig')).extruder_clearance_radius);
+    assert.ok(between(sequential) >= radius - 1e-6, `the extruder clears the other copy: ${sequential}`);
+    await core.call('slice', { plateIndex: 0, outPath: '/out/sequential.gcode' });
+    await core.call('resetOptions');
+  });
+
+  test('a copy keeps clear of the prime tower', async () => {
+    await core.call('selectPresets', {
+      printer: 'Voron 2.4 300 0.4 nozzle', process: '0.20mm Standard @Voron',
+      filaments: ['Generic PLA @System', 'Generic PLA @System']
+    });
+    for (const object of await core.call('listObjects', {})) await core.call('deleteObject', { objectId: object.id });
+    await core.call('setOptions', { options: { enable_prime_tower: '1', wipe_tower_x: '145', wipe_tower_y: '162' } });
+    for (const x of [150, 60]) {
+      await core.call('addModel', { path: '/models/wedge.obj' });
+      const object = (await core.call('listObjects', {})).at(-1);
+      await core.call('setInstanceTransform', { objectId: object.id, instanceId: object.instances[0].id, offset: [x, 150, 10] });
+    }
+    const { objects: [source, other] } = await core.call('getObjectTree', {});
+    await core.call('setVolumeExtruder', { objectId: other.id, volumeId: other.volumes[0].id, extruder: 2 });
+    const tower = await core.call('getWipeTowerPreview', { plateIndex: 0 });
+    assert.equal(tower.enabled, true);
+    await core.call('duplicateInstance', { objectId: source.id, instanceId: source.instances[0].id });
+    const [x, y] = (await core.call('listObjects', {}))[0].instances[1].offset;
+    const reaches = tower.brim + 10;
+    assert.ok(x + reaches <= tower.x || x - reaches >= tower.x + tower.width || y + reaches <= tower.y || y - reaches >= tower.y + tower.depth,
+      `the copy at ${x}, ${y} is off the tower ${JSON.stringify(tower)}`);
+    await core.call('resetOptions');
+  });
+
+  test('the preview and slicing put the prime tower in one place', async () => {
+    // The second configured corner is for another plate, and the first is past the back of the bed.
+    await core.call('setOptions', { options: { enable_prime_tower: '1', wipe_tower_x: '145,200', wipe_tower_y: '295,162' } });
+    await core.call('addPlate');
+    const { origin } = (await core.call('addPlate')).at(-1);
+    for (const [i, { id, instances }] of (await core.call('listObjects', {})).entries())
+      for (const [k, instance] of instances.entries())
+        await core.call('setInstanceTransform', { objectId: id, instanceId: instance.id,
+          offset: [origin[0] + 60 + 40 * i, origin[1] + 100 + 40 * k, 10] });
+    const tower = await core.call('getWipeTowerPreview', { plateIndex: 2 });
+    await core.call('slice', { plateIndex: 2, outPath: '/out/tower.gcode' });
+    const gcode = new TextDecoder().decode(await core.readFile('/out/tower.gcode'));
+    // The settings block at the end lists every plate's corner.
+    const sliced = (key) => Number([...gcode.matchAll(new RegExp(`^; ${key} = (.*)$`, 'gm'))].at(-1)[1].split(',')[2]);
+    assert.ok(Math.abs(tower.x - sliced('wipe_tower_x')) < 0.01, `${tower.x} against ${sliced('wipe_tower_x')}`);
+    assert.ok(Math.abs(tower.y - sliced('wipe_tower_y')) < 0.01, `${tower.y} against ${sliced('wipe_tower_y')}`);
+    await core.call('resetOptions');
+  });
 });

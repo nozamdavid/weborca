@@ -5,7 +5,7 @@ import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
 import { handleSnapmakerCloudRequest } from '../../app/gateway/snapmakerCloud.ts';
-import { startGateway, listen, close } from './lib/gatewayHarness.mjs';
+import { startGateway, listen, close, scriptFetch as fetch } from './lib/gatewayHarness.mjs';
 
 const prefix = '/_printer/snapmaker-cloud';
 const account = 'fixture@example.invalid';
@@ -32,7 +32,7 @@ async function fixture(options = {}) {
     return new Promise((resolve, reject) => {
       const payload = body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body);
       const req = http.request({ hostname: '127.0.0.1', port: gateway.port, path: prefix + route, method,
-        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload ?? ''), cookie: 'ambient=secret', authorization: 'Bearer fixture-access', ...headers } }, res => {
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload ?? ''), cookie: 'ambient=secret', 'x-orca-gateway': '1', authorization: 'Bearer fixture-access', ...headers } }, res => {
         let text = '';
         res.on('data', chunk => { text += chunk; });
         res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text, json: () => JSON.parse(text) }));
@@ -213,7 +213,7 @@ test('15 second total deadline and downstream disconnect cancel pending upstream
     let cancelled;
     const aborted = new Promise(resolve => { cancelled = resolve; });
     f.respond((_req, res) => res.on('close', cancelled));
-    const req = http.request({ hostname: '127.0.0.1', port: f.gateway.port, path: prefix + '/devices', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer fixture-access' } });
+    const req = http.request({ hostname: '127.0.0.1', port: f.gateway.port, path: prefix + '/devices', method: 'POST', headers: { 'x-orca-gateway': '1', 'content-type': 'application/json', authorization: 'Bearer fixture-access' } });
     req.on('error', () => {});
     req.end('{}');
     const ready = Date.now();

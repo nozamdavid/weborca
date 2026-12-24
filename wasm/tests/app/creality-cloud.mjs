@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Exercises read-only cloud login/device persistence using browser-intercepted first-party response shapes. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 const port = Number(process.env.PORT || 5187);
 process.env.ORCA_PRINTER_CLOUD = 'creality-cloud';
@@ -47,8 +47,9 @@ async function suite(browserType) {
     await page.click('#device-add-printer');
     await page.fill('#pc-name', 'Cloud K2');
     await page.selectOption('#pc-host-type', 'creality-cloud');
+    await page.click('#pc-next');
     await page.evaluate(() => window.__prefsStore.getState().setGeneralPref('language', 'es'));
-    assert.match(await page.locator('#printer-connection-dialog').innerText(), /Iniciar sesión en Creality Cloud/);
+    await page.locator('#printer-connection-dialog').getByText(/Iniciar sesión en Creality Cloud/).first().waitFor();
     await page.evaluate(() => window.__prefsStore.getState().setGeneralPref('language', 'en'));
     await page.click('#cc-show-qr');
     await page.waitForSelector('#cc-qr svg, svg#cc-qr');
@@ -76,7 +77,7 @@ async function suite(browserType) {
     await page.waitForSelector('#device-connection-dot[data-status="online"]');
     assert.match(await page.locator('#device-state').innerText(), /printing/i);
     assert.equal(await page.locator('[role="progressbar"]').getAttribute('aria-valuenow'), '1');
-    assert.match(await page.locator('#device-temps').innerText(), /210.*215/);
+    assert.match((await page.locator('#device-extruders dd').allInnerTexts()).join(' '), /210.*215/);
     log('inventory and recovery');
     const state = await page.evaluate(() => window.__printerStore.getState().liveState);
     assert.equal(state.filaments.length, 1);
@@ -94,6 +95,7 @@ async function suite(browserType) {
     await page.click('#device-add-another');
     await page.fill('#pc-name', 'QR Cloud K2');
     await page.selectOption('#pc-host-type', 'creality-cloud');
+    await page.click('#pc-next');
     await page.selectOption('#cc-region', 'china');
     qrAuthorized = true;
     await page.click('#cc-show-qr');
@@ -114,4 +116,4 @@ async function suite(browserType) {
   } finally { await browser.close(); }
 }
 await startServer(port, 'creality-cloud');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

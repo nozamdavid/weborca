@@ -16,25 +16,30 @@ async function bundle(mode = 'main') {
     plugins: [{ name: 'inert-heavy-app', setup(b) {
       b.onResolve({ filter: /^(?:\.\/|\.\.\/)appEntry$/ }, () => ({ path: 'app', namespace: 'fixture' }));
       b.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `export async function start(){
+        if(window.startFails)throw new TypeError('Failed to fetch dynamically imported module');
         window.mounted=(window.mounted||0)+1;
         document.getElementById('root').innerHTML='<p>APP MOUNTED</p><div data-alpha-access-slot></div>';
         return async ()=>{window.cleanupAttempts=(window.cleanupAttempts||0)+1;
           if(window.cleanupFails)throw Error('backup failed');
           if(window.cleanupWait)await window.cleanupWait;
-          window.unmounted=(window.unmounted||0)+1};
+          window.unmounted=(window.unmounted||0)+1;
+          return window.cleanupNotice};
       }` }));
     } }] });
   const value = { js: result.outputFiles.find(f => f.path.endsWith('.js')).text,
     css: result.outputFiles.find(f => f.path.endsWith('.css'))?.text || '', inputs: Object.keys(result.metafile.inputs) };
   bundles.set(mode, value); return value;
 }
-async function fixture(t, { mode = 'main', token, path = '/', unavailableStorage = false, savedReturn, capturedCallback, handler } = {}) {
+async function fixture(t, { mode = 'main', token, path = '/', unavailableStorage = false, savedReturn, capturedCallback, config = { enabled: true }, handler, startFails = false } = {}) {
   const output = await bundle(mode);
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   t.after(() => browser.close());
   const page = await browser.newPage(); const requests = []; const errors = [];
   page.on('pageerror', e => errors.push(e.message));
-  await page.addInitScript(({ token, unavailableStorage, savedReturn, capturedCallback }) => {
+  await page.addInitScript(({ token, unavailableStorage, savedReturn, capturedCallback, startFails }) => {
+    // 'once' fails in the first page of the tab only, so that a reload gets the app.
+    window.startFails = startFails === 'once' ? window.name !== 'failed' : startFails;
+    if (startFails === 'once') window.name = 'failed';
     if (token) localStorage.setItem('orca-alpha-session', token);
     if (savedReturn) sessionStorage.setItem('orca-alpha-return', savedReturn);
     if (capturedCallback) { window.__orcaCloudCallback = capturedCallback; history.replaceState(null, '', '/orca-cloud/callback'); }
@@ -42,14 +47,15 @@ async function fixture(t, { mode = 'main', token, path = '/', unavailableStorage
       Object.defineProperty(window, 'localStorage', { get() { throw new Error('blocked'); } });
       Object.defineProperty(window, 'sessionStorage', { get() { throw new Error('blocked'); } });
     }
-  }, { token, unavailableStorage, savedReturn, capturedCallback });
+  }, { token, unavailableStorage, savedReturn, capturedCallback, startFails });
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
     if (url.pathname.startsWith('/_alpha/') && route.request().resourceType() !== 'document') {
       const request = route.request();
       const item = { path: url.pathname, method: request.method(), headers: request.headers(), body: request.postDataJSON() };
       requests.push(item);
-      const response = await handler?.(item, page) || { status: 401, body: { error: 'invalid' } };
+      const response = item.path === '/_alpha/config' ? { body: config }
+        : await handler?.(item, page) || { status: 401, body: { error: 'invalid' } };
       if (response.abort) return route.abort();
       return route.fulfill({ status: response.status || 200, contentType: 'application/json', body: JSON.stringify(response.body) });
     }
@@ -63,14 +69,71 @@ async function fixture(t, { mode = 'main', token, path = '/', unavailableStorage
 async function has(page, text) { await page.getByRole('heading', { name: text, exact: true }).waitFor(); }
 
 test('guest slicer starts without tester validation only when the server opts in', async t => {
-  const guest = await fixture(t, { path: '/slicer/preview', handler: () => ({ body: { enabled: true, guestSlicer: true } }) });
+  const guest = await fixture(t, { path: '/slicer/preview', config: { enabled: true, guestSlicer: true } });
   await guest.page.getByText('APP MOUNTED', { exact: true }).waitFor();
   assert.deepEqual(guest.requests.map(req => req.path), ['/_alpha/config']);
   assert.equal(await guest.page.evaluate(() => localStorage.getItem('orca-alpha-session')), null);
   await guest.close();
-  const closed = await fixture(t, { path: '/slicer', handler: () => ({ body: { enabled: true } }) });
+  const closed = await fixture(t, { path: '/slicer' });
   await has(closed.page, 'Alpha access');
   assert.equal(await closed.page.evaluate(() => window.mounted || 0), 0);
+});
+
+test('an app that does not load leaves a message and a way to reload, not an empty page or a request for an invite', async t => {
+  for (const options of [{ mode: 'off' }, { config: { enabled: false } }, { path: '/slicer', config: { enabled: true, guestSlicer: true } }]) {
+    const { page, close } = await fixture(t, { ...options, startFails: true });
+    await page.getByRole('alert').getByText('WebOrca could not be loaded').waitFor({ timeout: 5000 });
+    assert.equal(await page.getByRole('heading', { name: 'Alpha access' }).count(), 0, JSON.stringify(options));
+    const reloaded = page.waitForEvent('load');
+    await page.getByRole('button', { name: 'Reload' }).click();
+    await reloaded;
+    await close();
+  }
+});
+
+const signedIn = { valid: true, expiresAt: future() };
+const startFailure = page => page.getByRole('alert').getByText('WebOrca could not be loaded').waitFor({ timeout: 5000 });
+const storedSession = page => page.evaluate(key => localStorage.getItem(key), sessionKey);
+
+test('an app that does not load after a valid invite offers a reload, which opens it with the same session', async t => {
+  let accepted = false;
+  const { page } = await fixture(t, { startFails: 'once', handler: req => {
+    if (req.path.endsWith('/validate')) { accepted = true; return { body: { token: 'server-token', expiresAt: future() } }; }
+    return accepted ? { body: signedIn } : { status: 401, body: {} };
+  } });
+  await has(page, 'Alpha access');
+  await page.getByLabel('Invite code', { exact: true }).fill('invite-value');
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await startFailure(page);
+  assert.equal(await page.getByLabel('Invite code').count(), 0);
+  await page.getByRole('button', { name: 'Reload' }).click();
+  await page.getByText('APP MOUNTED', { exact: true }).waitFor();
+  assert.equal(await storedSession(page), 'server-token');
+});
+
+test('an app that does not load with a valid session at the start offers a reload, not an invite', async t => {
+  const { page } = await fixture(t, { token: 'tester-token', startFails: true, handler: () => ({ body: signedIn }) });
+  await startFailure(page);
+  assert.equal(await page.getByRole('heading', { name: 'Alpha access' }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Reload' }).count(), 1);
+  assert.equal(await storedSession(page), 'tester-token');
+});
+
+test('a failed check of the session or the invite stays in the form, and only a refused session ends it', async t => {
+  let answer = { abort: true };
+  const { page } = await fixture(t, { token: 'tester-token', startFails: true, handler: () => answer });
+  await has(page, 'Alpha access');
+  await page.getByText(/Alpha access is unavailable/).waitFor();
+  const code = page.getByLabel('Invite code', { exact: true });
+  await code.fill('invite-value'); await code.press('Enter');
+  await page.getByRole('alert').getByText(/Alpha access is unavailable/).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Reload' }).count(), 0);
+  assert.equal(await storedSession(page), 'tester-token');
+  answer = { status: 401, body: {} };
+  await page.getByRole('button', { name: 'Retry session' }).click();
+  await page.getByText(/invalid, expired or revoked/).waitFor();
+  assert.equal(await storedSession(page), null);
+  assert.equal(await page.getByRole('button', { name: 'Reload' }).count(), 0);
 });
 
 for (const staleStatus of [401, 200]) test(`late old-session ${staleStatus} cannot remove a new login or unmount it`, async t => {
@@ -172,7 +235,7 @@ test('invalid, spoofed and expired tester tokens never mount; invalid storage is
     await has(page, 'Alpha access');
     assert.equal(await page.evaluate(() => window.mounted || 0), 0);
     assert.equal(await page.evaluate(key => localStorage.getItem(key), sessionKey), null);
-    assert.equal(requests[0].headers.authorization, 'Bearer spoofed-browser-token');
+    assert.equal(requests.find(req => req.path === '/_alpha/session').headers.authorization, 'Bearer spoofed-browser-token');
     await close();
   }
 });
@@ -185,7 +248,7 @@ test('valid restore checks backend before heavy app and revocation unmounts; cod
   } });
   await page.getByText('APP MOUNTED', { exact: true }).waitFor();
   await page.locator('[data-alpha-access-slot] .alpha-nav').waitFor();
-  assert.equal(requests[0].path, '/_alpha/session');
+  assert.deepEqual(requests.map(req => req.path), ['/_alpha/config', '/_alpha/session']);
   revoked = true; await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await has(page, 'Alpha access');
   assert.equal(await page.evaluate(() => window.unmounted), 1);
@@ -345,6 +408,20 @@ test('tester logout revokes backend session and clears local token', async t => 
   assert.equal(await page.evaluate(key => localStorage.getItem(key), sessionKey), null);
   assert.equal(requests.at(-1).path, '/_alpha/logout');
   assert.equal(requests.at(-1).headers.authorization, 'Bearer tester-token');
+});
+
+test('the page after a sign-out says once what a stopped engine left behind', async t => {
+  const { page } = await fixture(t, { token: 'tester-token', handler: req => req.path.endsWith('/admin/invites')
+    ? { body: { invites: [] } } : { body: { valid: true, expiresAt: future(), ok: true } } });
+  await page.getByText('APP MOUNTED', { exact: true }).waitFor();
+  await page.evaluate(() => { window.cleanupNotice = 'The backup from 5:00 is kept.'; });
+  const notice = page.getByRole('status').filter({ hasText: 'The backup from 5:00 is kept.' });
+  await page.locator('summary').click();
+  await page.getByRole('button', { name: 'Alpha admin', exact: true }).click();
+  await has(page, 'Alpha administration');
+  assert.equal(await notice.count(), 1);
+  await page.getByRole('button', { name: 'Admin logout', exact: true }).click();
+  await notice.waitFor({ state: 'detached' });
 });
 
 test('session expiry closes the mounted app without waiting for focus', async t => {

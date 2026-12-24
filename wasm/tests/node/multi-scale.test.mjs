@@ -42,16 +42,17 @@ test('zero, negative and nonfinite factors reject before loading meshes', async 
 test('real store batches selected instances with one history commit and invalidation', async () => {
   const { build } = await import('../../app/node_modules/esbuild/lib/main.js');
   const calls = [], commits = [], invalidations = [];
-  const app = { invalidateSlicePreview: () => invalidations.push(1) };
-  globalThis.__multiScaleTest = { app, history: { commitTransaction: async label => commits.push(label) },
+  const app = { invalidateSlicePreview: () => invalidations.push(1), calibrationChanges: {} };
+  const edit = async (label, change) => { app.invalidateSlicePreview(); await change(); commits.push(label); };
+  globalThis.__multiScaleTest = { app, history: { edit },
     engine: { call: async (op, args) => calls.push({ op, args }) } };
   const result = await build({ entryPoints: [new URL('../../app/src/plate/plateStore.ts', import.meta.url).pathname],
     bundle: true, write: false, platform: 'node', format: 'esm', plugins: [{ name: 'engine-boundaries', setup(b) {
       b.onResolve({ filter: /(?:engine\/orcaEngine|store\/appStore|\/history|plates\/platesStore)$/ }, args => ({ path: args.path, namespace: 'boundary' }));
       b.onLoad({ filter: /.*/, namespace: 'boundary' }, ({ path }) => ({ contents: path.includes('orcaEngine')
-        ? 'export const getEngine=async()=>globalThis.__multiScaleTest.engine; export const addModel=()=>{};'
-        : path.includes('appStore') ? 'export const useAppStore={getState:()=>globalThis.__multiScaleTest.app,setState:()=>{}};'
-        : path.endsWith('/history') ? 'export const useHistoryStore={getState:()=>globalThis.__multiScaleTest.history};'
+        ? 'export const getEngine=async()=>globalThis.__multiScaleTest.engine; export const addModel=()=>{}; export const getConfig=async()=>({}); export const setOptions=async()=>{}; export const evaluateRules=async()=>({});'
+        : path.includes('appStore') ? 'export const useAppStore={getState:()=>globalThis.__multiScaleTest.app,setState:()=>{}}; export const recordEdits=()=>({}); export const dropUnchanged=()=>{}; export const isNumberList=()=>false; export const optionKind=()=>undefined;'
+        : path.endsWith('/history') ? 'export const useHistoryStore={getState:()=>globalThis.__multiScaleTest.history}; export const captureSettings=()=>({}); export const restoreSnapshot=async()=>{};'
         : 'export const usePlatesStore={getState:()=>({fetchPlates:async()=>{}})};' }));
     } }] });
   const { usePlateStore: store } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);

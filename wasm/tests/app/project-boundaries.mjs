@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -28,7 +28,7 @@ async function suite(browserType) {
     await page.evaluate(() => window.__platesStore.getState().addPlate());
     await page.click('#plate-tab-0');
     console.log(`${browserType.name()}: slice and switch plate`);
-    await page.locator('#slice-plate-btn:visible, #slice-btn:visible').first().click();
+    await page.locator('#slice-plate-btn').click();
     await page.waitForFunction(() => !!window.__appStore.getState().sliceResult && !window.__appStore.getState().isSlicing, null, { timeout: 180000 });
     assert.equal(await page.evaluate(() => window.__appStore.getState().sliceResult.plateIndex), 0);
     await page.click('#tab-prepare');
@@ -87,4 +87,4 @@ async function suite(browserType) {
 }
 
 await startServer(port, 'project-boundaries');
-try { await suite(chromium); await suite(firefox); } finally { await stopServer(port); }
+try { await suite(chromium); if (process.env.SKIP_FIREFOX !== '1') await suite(firefox); } finally { await stopServer(port); }

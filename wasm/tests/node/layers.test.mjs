@@ -390,4 +390,73 @@ describe('Orca WASM Variable Layer Height & Adaptive Slicing Test Suite', () => 
     assert.ok(layersData.layerCount > 0, 'getObjectLayers must return valid layerCount');
     assert.ok(Array.isArray(layersData.layers), 'getObjectLayers must return layers array');
   });
+
+  test('profiles slicing would ignore and unknown object ids are rejected', async () => {
+    const before = await core.call('getLayerHeightProfile', { objectId: benchyObjId });
+    for (const profile of [
+      [0, 0.2, 10, 0.12],                       // stops short of the object's top
+      [0, 0.12, 48, 0.12],                      // wrong first layer height
+      [19.9, 0.2, 48, 0.28],                    // does not start at Z 0
+      [-1, 0.2, 48, 0.2],                       // starts below the object
+      [0, 0.2, 30, 0.2, 20, 0.2, 48, 0.2]       // Z goes back down
+    ]) await assert.rejects(core.call('setLayerHeightProfile', { objectId: benchyObjId, profile }), /Invalid layer height profile/);
+    assert.deepEqual((await core.call('getLayerHeightProfile', { objectId: benchyObjId })).profile, before.profile);
+    // An absent id is not a position in the object list.
+    await assert.rejects(core.call('resetLayerHeights', { objectId: 0 }), /Object not found/);
+  });
+
+  test('with a raft, generated profiles keep the first layer height and are what slicing uses', async () => {
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    await core.call('setOptions', { options: { raft_layers: '2' } });
+    const [{ id: objectId }] = (await core.call('getObjectTree', {})).objects;
+    const { firstLayerHeight } = await core.call('getLayerHeightProfile', { objectId });
+    for (const [operation, args] of [
+      ['adaptiveLayerHeights', { quality: 0.5 }],
+      ['smoothLayerHeights', { radius: 5 }],
+      ['adjustLayerHeights', { z: 0.1, delta: 0.03 }]
+    ]) {
+      const made = await core.call(operation, { objectId, ...args });
+      assert.deepEqual(made.profile.slice(0, 2), [0, firstLayerHeight], operation);
+      assert.deepEqual((await core.call('getLayerHeightProfile', { objectId })).profile, made.profile, operation);
+      assert.equal((await core.call('setLayerHeightProfile', { objectId, profile: made.profile })).layerCount, made.layerCount, operation);
+    }
+    await core.call('setOptions', { options: { raft_layers: '0' } });
+  });
+
+  test('a sunk object takes its profile up to the height that prints', async () => {
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    const [{ id: objectId, volumes: [volume] }] = (await core.call('getObjectTree', {})).objects;
+    const [x, y, z] = (await core.call('getVolume', { objectId, volumeId: volume.id })).offset;
+    await core.call('setVolumeTransform', { objectId, volumeId: volume.id, offset: [x, y, z - 10] });
+    assert.equal((await core.call('getLayerHeightProfile', { objectId })).totalHeight, 10);
+    await assert.rejects(core.call('setLayerHeightProfile', { objectId, profile: [0, 0.2, 20, 0.1] }), /object height 10/);
+    const { layerCount } = await core.call('setLayerHeightProfile', { objectId, profile: [0, 0.2, 2, 0.2, 2, 0.1, 10, 0.1] });
+    assert.equal((await core.call('slice', { plateIndex: 0, outPath: '/out/sunk-profile.gcode' })).layers, layerCount);
+  });
+
+  test('on a belt printer a profile spans the height that is sliced', async () => {
+    await core.call('setOptions', { options: { belt_printer: '1', belt_slice_rotation: 'x', belt_slice_rotation_angle: '45', skirt_loops: '0', brim_type: 'no_brim' } });
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    const [{ id: objectId }] = (await core.call('getObjectTree', {})).objects;
+    const { totalHeight } = await core.call('getLayerHeightProfile', { objectId });
+    await core.call('setLayerHeightProfile', { objectId, profile: [0, 0.2, 2, 0.2, 2, 0.1, totalHeight, 0.1] });
+    await core.call('slice', { plateIndex: 0, outPath: '/out/belt-profile.gcode' });
+    // The slice takes the profile: every layer after the first is as thin as it asks. The empty layers under the
+    // object are not exported.
+    const [, ...heights] = new TextDecoder().decode(core.readFile('/out/belt-profile.gcode'))
+      .match(/^;HEIGHT:.*$/gm).map((line) => Number(line.slice(8)));
+    assert.ok(heights.length > 250 && heights.every((height) => Math.abs(height - 0.1) < 0.001),
+      `${heights.length} layers, of ${[...new Set(heights)]}`);
+    await core.call('resetOptions', {});
+  });
+
+  test('a profile of two points survives save and open', async () => {
+    await core.call('loadModel', { path: '/models/cube.obj' });
+    const [{ id: objectId }] = (await core.call('getObjectTree', {})).objects;
+    const set = await core.call('setLayerHeightProfile', { objectId, profile: [0, 0.2, 20, 0.1] });
+    await core.call('saveProject', { path: '/out/two-points.3mf' });
+    await core.call('openProject', { path: '/out/two-points.3mf' });
+    const [{ id: reopened }] = (await core.call('getObjectTree', {})).objects;
+    assert.equal((await core.call('getLayerHeightProfile', { objectId: reopened })).layerCount, set.layerCount);
+  });
 });

@@ -6,9 +6,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { selectAddedPrinter } from './lib/printer.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const { chromium } = await import('../node_modules/playwright/index.mjs');
-const base = process.env.APP_TEST_BASE_URL || 'http://127.0.0.1:5330';
-const out = process.env.APP_TEST_OUTPUT || path.join(repo, 'docs/superpowers/plate-context-actions-20261014');
+import { chromium } from './lib/browser.mjs';
+import { startServer, stopServer } from './lib/dist.mjs';
+const port = Number(process.env.PORT || 5330);
+const base = process.env.APP_TEST_BASE_URL || `http://127.0.0.1:${port}`;
+if (!process.env.APP_TEST_BASE_URL) await startServer(port, 'plate-context-actions');
+const out = process.env.APP_TEST_OUTPUT || path.join(repo, 'wasm/build/tests-app/plate-context-actions');
 const mode = process.env.PLATE_MENU_MODE || 'regression';
 fs.mkdirSync(out, { recursive: true });
 const browser = await chromium.launch({ headless: true });
@@ -74,7 +77,7 @@ try {
   await ready();
   const first = await page.evaluate(() => window.__plateStore.getState().objects[0].id);
   if (mode === 'preflight') {
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.locator('.slice-stats-panel:visible').waitFor({ timeout: 90000 });
     await page.waitForFunction(() => window.__previewStore?.getState().layersCount > 0 && document.querySelector('#canvas')?.dataset.previewReady === 'true', null, { timeout: 30000 });
     assert.equal(await page.locator('.slice-stats-panel:visible #stat-layers').innerText(), '100');
@@ -224,6 +227,7 @@ try {
     console.log('PASS confirmed context Delete Plate, surviving active plate and last-plate refusal');
   }
   assert.deepEqual(errors, []);
-  assert.deepEqual(blocked, []);
+  // The start asks the page's own server whether a cloud account is connected.
+  assert.deepEqual(blocked.filter(path => path !== '/_orca-cloud/status'), []);
   console.log(`PASS ${mode}: real engine, Spanish dark/light bounded menu, no page errors or printer/cloud requests`);
-} finally { await browser.close(); }
+} finally { await browser.close(); await stopServer(); }

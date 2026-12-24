@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const port = Number(process.env.PORT || 5163);
@@ -81,7 +81,7 @@ async function run(browserType, name) {
 await startServer(port, 'filament-presets');
 try {
   await run(chromium, 'chromium');
-  await run(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await run(firefox, 'firefox');
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Browser test of the measure tool: two clicks on the model give the distance and per-axis deltas. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -39,7 +39,8 @@ async function runSuite(browserType, name) {
     await page.waitForSelector('#measure-panel');
     assert.equal(await page.locator('#measure-result').count(), 0);
 
-    log('two clicks 8 mm apart on the top face measure 8 mm along X');
+    log('in point mode, two clicks 8 mm apart on the top face measure 8 mm along X');
+    await page.click('#measure-snap-point');
     for (const dx of [-4, 4]) {
       const p = await topPoint(dx);
       await page.mouse.click(p.x, p.y);
@@ -66,7 +67,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'measure');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All measure tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Measure tests FAILED:', err);

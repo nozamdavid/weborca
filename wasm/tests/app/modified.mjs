@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Browser test of the modified settings list: a changed option appears, can be reset, and the button goes away. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -30,7 +30,7 @@ async function runSuite(browserType, name) {
     log('a changed option is listed and can be reset');
     await page.click('#quick-support');
     await page.waitForSelector('#modified-open');
-    assert.match(await page.locator('#modified-open').innerText(), /1 modified/);
+    assert.match(await page.locator('#modified-open').innerText(), /Modified · 1/);
     await page.click('#modified-open');
     await page.waitForSelector('#modified-dialog');
     assert.equal(await page.locator('.modified-row').count(), 1);
@@ -47,7 +47,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'modified');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All modified settings tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Modified settings tests FAILED:', err);

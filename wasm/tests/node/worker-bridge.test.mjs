@@ -15,12 +15,13 @@ function fakeWorker() {
   };
 }
 
-function workerDispatcher(core, reply) {
+function workerDispatcher(core, reply, globals = {}) {
   const source = fs.readFileSync(new URL('../../web/engine-worker.js', import.meta.url), 'utf8')
     .replace("import { createEngineCore } from './engine-core.js';", '')
     .replace("import { prepareEngineAssets } from './engine-assets.js';", '')
     .replace('let core = null;', 'let core = injectedCore;');
-  const context = { injectedCore: core, prepareEngineAssets, self: {}, Uint8Array, AbortController, postMessage: reply };
+  const context = { injectedCore: core, prepareEngineAssets, self: {}, Uint8Array, AbortController, postMessage: reply, console, ...globals };
+  context.self.navigator ??= { locks: { request: async () => {} } };
   vm.runInNewContext(source, context);
   return context.self.onmessage;
 }
@@ -200,6 +201,167 @@ test('dispose is idempotent and subsequent calls reject without enqueueing', asy
   assert.equal(worker.terminated, 1);
   await assert.rejects(engine.call('getConfig', {}), /disposed/);
   assert.equal(worker.messages.length, 0);
+});
+
+for (const [event, die] of [
+  ['a crashed module', async worker => worker.onmessage({ data: { crashed: 'memory access out of bounds' } })],
+  ['a worker that does not start', async (worker, engine) => { engine._ready = false; worker.onerror({ message: 'Failed to fetch' }); }],
+  ['a worker that disappears without a word', async worker => {
+    let vanish;
+    const lifeLock = `test-${Math.random()}`;
+    const held = new Promise(resolve => {
+      void navigator.locks.request(lifeLock, () => { resolve(); return new Promise(end => { vanish = end; }); });
+    });
+    await held;
+    worker.onmessage({ data: { lifeLock } });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(worker.terminated, 0, 'a living worker keeps its lock');
+    vanish();
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }]
+]) {
+  test(`${event} rejects pending and later calls and is reported once`, async t => {
+    t.mock.method(console, 'error', () => {});
+    const worker = fakeWorker();
+    const engine = new OrcaEngine(worker, {});
+    engine._ready = true;
+    let reports = 0;
+    engine._onStopped = () => { reports++; };
+    const controller = new AbortController();
+    const pending = Promise.allSettled([engine.slice({ signal: controller.signal }), engine.call('getConfig', {})]);
+    await die(worker, engine);
+    for (const { reason } of await pending) assert.match(reason.message, /^The slicing engine stopped$/);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+    await assert.rejects(engine.call('getConfig', {}), /^Error: The slicing engine stopped$/);
+    assert.equal(worker.messages.length, 2);
+    worker.onmessage({ data: { crashed: 'again' } });
+    assert.equal(reports, 1);
+    assert.equal(worker.terminated, 1);
+  });
+}
+
+test('a worker that says nothing for 30 seconds has not started', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(console, 'error', () => {});
+  const start = () => {
+    const worker = fakeWorker();
+    return { worker, init: new OrcaEngine(worker, {}).call('init', {}) };
+  };
+  const silent = start(), slow = start();
+  t.mock.timers.tick(29_000);
+  slow.worker.onmessage({ data: { lifeLock: null } });
+  t.mock.timers.tick(60_000);
+  assert.deepEqual([silent.worker.terminated, slow.worker.terminated], [1, 0]);
+  await assert.rejects(silent.init, /^Error: The slicing engine stopped$/);
+  slow.worker.onmessage({ data: { id: 1, ok: true, result: 'ready' } });
+  assert.equal(await slow.init, 'ready');
+});
+
+test('a worker that never starts is not waited for a second time with the other runtime', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(console, 'error', () => {});
+  const workers = [];
+  const original = globalThis.Worker;
+  globalThis.Worker = class { constructor() { const worker = fakeWorker(); workers.push(worker); return worker; } };
+  t.after(() => { globalThis.Worker = original; });
+  const created = OrcaEngine.create().then(() => 'started', error => error.message);
+  t.mock.timers.tick(30_000);
+  assert.equal(await Promise.race([created, new Promise(resolve => setImmediate(resolve, 'still waiting'))]), 'The slicing engine stopped');
+  assert.equal(workers.length, 1);
+});
+
+test('a browser that refuses the lock of the worker still gets an engine', async t => {
+  const logged = t.mock.method(console, 'warn', () => {});
+  const refuse = async () => { throw new DOMException('denied', 'SecurityError'); };
+  const replies = [];
+  workerDispatcher({}, message => replies.push(message), { self: { navigator: { locks: { request: refuse } } } });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(replies.map(({ lifeLock }) => lifeLock), [null]);
+
+  t.mock.method(navigator.locks, 'request', refuse);
+  const worker = fakeWorker();
+  const engine = new OrcaEngine(worker, {});
+  worker.onmessage({ data: { lifeLock: 'refused here' } });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(worker.terminated, 0);
+  assert.equal(logged.mock.callCount(), 2);
+  engine.dispose();
+});
+
+test('an uncaught error in the worker does not stop a working engine', async t => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const worker = fakeWorker();
+  const engine = new OrcaEngine(worker, {});
+  engine._ready = true;
+  engine._onStopped = () => assert.fail('reported as stopped');
+  const pending = engine.call('getConfig', {});
+  worker.onerror({ message: 'Uncaught Error: harmless' });
+  worker.onmessage({ data: { id: 1, ok: true, result: { layer_height: '0.2' } } });
+  assert.deepEqual(await pending, { layer_height: '0.2' });
+  assert.equal(worker.terminated, 0);
+  assert.equal(logged.mock.callCount(), 1);
+  engine.dispose();
+});
+
+test('a reply that cannot be read fails the waiting calls, and the engine goes on', async () => {
+  const worker = fakeWorker();
+  const engine = new OrcaEngine(worker, {});
+  engine._ready = true;
+  const lost = engine.call('getConfig', {});
+  worker.onmessageerror();
+  await assert.rejects(lost, { name: 'LostReplyError', message: /could not be read/ });
+  const next = engine.call('getConfig', {});
+  worker.onmessage({ data: { id: 2, ok: true, result: {} } });
+  assert.deepEqual(await next, {});
+  assert.equal(worker.terminated, 0);
+  engine.dispose();
+});
+
+test('the worker reports a crash of the module, and no other error', async () => {
+  class ErrorEvent { constructor(message) { this.message = message; } }
+  const replies = [], listeners = {};
+  let failure;
+  const dispatch = workerDispatcher({ async call() { throw failure; } }, message => replies.push(message), {
+    self: { addEventListener: (type, listener) => { listeners[type] = listener; } }, ErrorEvent, WebAssembly
+  });
+  listeners.error({ message: 'Uncaught Error: harmless', error: new Error('harmless') });
+  listeners.error({ message: 'Script error.', error: null });
+  failure = new Error('No model loaded');
+  await dispatch({ data: { id: 1, method: 'getConfig' } });
+  assert.deepEqual(replies.map(({ ok, crashed }) => [ok, crashed]), [[false, undefined]]);
+
+  // The loader throws the event of a slicing thread's worker. A crash in the worker's own thread is a RuntimeError.
+  listeners.error({ message: 'Uncaught [object ErrorEvent]', error: new ErrorEvent('Uncaught RuntimeError: unreachable') });
+  listeners.error({ message: 'Uncaught RuntimeError: table index', error: new WebAssembly.RuntimeError('table index') });
+  failure = new WebAssembly.RuntimeError('memory access out of bounds');
+  await dispatch({ data: { id: 2, method: 'getConfig' } });
+  assert.deepEqual(replies.filter(({ crashed }) => crashed).map(({ crashed }) => crashed),
+    ['Uncaught RuntimeError: unreachable', 'table index', 'memory access out of bounds']);
+});
+
+test('disposing an engine is not reported as a stopped engine', async () => {
+  const worker = fakeWorker();
+  const engine = new OrcaEngine(worker, {});
+  engine._onStopped = () => assert.fail('reported');
+  engine.dispose();
+  worker.onmessage({ data: { lifeLock: `free-${Math.random()}` } });
+  worker.onerror({ message: 'late' });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await assert.rejects(engine.call('getConfig', {}), /disposed/);
+});
+
+test('a mesh that cannot be read is an error, an empty one is not', async () => {
+  let reply, file = new Uint8Array(0);
+  const dispatch = workerDispatcher({
+    call: async () => ({ path: '/out/mesh.bin' }),
+    readFile() { if (!file) throw new Error('No such file'); return file; }
+  }, message => { reply = message; });
+  await dispatch({ data: { id: 1, method: 'getMesh', args: { objectId: 3 } } });
+  assert.equal(reply.ok, true);
+  file = null;
+  await dispatch({ data: { id: 2, method: 'getMesh', args: { objectId: 3 } } });
+  assert.equal(reply.ok, false);
+  assert.match(reply.error, /No such file/);
 });
 
 test('already aborted slice rejects without posting abort or slice', async () => {

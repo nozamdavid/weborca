@@ -11,8 +11,7 @@ const result = await build({ stdin: { contents: `export * from './src/printers/g
   export { crealityCloudGatewayUrl } from './src/printers/crealityCloud';
   export { startPrusaConnectLogin } from './src/printers/prusaConnect';
   export { sendSnapmakerCode } from './src/printers/snapmakerCloud';
-  export { cloudScope } from './src/printers/cloudSessionReuse';
-  export { usePrinterConnectionStore, samePrusaScope } from './src/printers/connectionStore';`,
+  export { usePrinterConnectionStore, cloudScope } from './src/printers/connectionStore';`,
   resolveDir: new URL('../../app', import.meta.url).pathname }, bundle: true, write: false,
   platform: 'node', format: 'esm', plugins: [{ name: 'locale-stub', setup(build) {
     build.onResolve({ filter: /\/i18n$/ }, () => ({ path: 'i18n', namespace: 'fixture' }));
@@ -49,19 +48,12 @@ test('legacy gateway URLs cannot redirect HTTP, MQTT, FTP, cloud auth or status 
 test('legacy configuration hydration preserves settings and account tokens while discarding gateway addresses', async () => {
   for (const version of [0, 1, 2]) {
     const legacy = { ...printer, local_gateway: 'https://evil.example', use_gateway: false };
-    values.set('orca-printers', JSON.stringify({ version, state: { printers: [legacy], selectedPrinterId: legacy.id,
-      prusaSessions: [{ ...legacy, host_type: 'prusaconnect' }], snapmakerSessions: [{ ...legacy, host_type: 'snapmaker-cloud' }] } }));
+    values.set('orca-printers', JSON.stringify({ version, state: { printers: [legacy], selectedPrinterId: legacy.id } }));
     await client.usePrinterConnectionStore.persist.rehydrate();
     const state = client.usePrinterConnectionStore.getState();
-    for (const record of [...state.printers, ...state.prusaSessions, ...state.snapmakerSessions]) {
-      assert.equal(Object.hasOwn(record, 'local_gateway'), false);
-      assert.equal(record.printhost_apikey, printer.printhost_apikey);
-      assert.equal(record.cloud_refresh_token, printer.cloud_refresh_token);
-    }
-    assert.deepEqual(state.printers[0], printer);
+    assert.deepEqual(state.printers, [printer]);
     assert.equal(state.selectedPrinterId, printer.id);
     assert.equal(client.cloudScope(legacy), client.cloudScope(printer));
-    assert.equal(client.samePrusaScope(legacy, printer), true);
   }
 });
 

@@ -115,11 +115,11 @@ describe('Retained Print incremental reslicing', () => {
   before(async () => {
     fs.mkdirSync(scratchDir, { recursive: true });
 
-    const needed = ['resources.json', 'profiles/Voron.json', 'profiles/OrcaFilamentLibrary.json'];
+    const needed = ['resources.json', 'profiles/Voron.json', 'profiles/OrcaFilamentLibrary.json', 'profiles/BBL.json'];
     if (needed.some((f) => !fs.existsSync(path.join(bundleDir, f)))) {
       execFileSync(
         process.execPath,
-        [path.join(repoRoot, 'wasm', 'web', 'tools', 'pack_profiles.mjs'), repoRoot, bundleDir, 'Voron', 'OrcaFilamentLibrary'],
+        [path.join(repoRoot, 'wasm', 'web', 'tools', 'pack_profiles.mjs'), repoRoot, bundleDir, 'Voron', 'OrcaFilamentLibrary', 'BBL'],
         { stdio: 'inherit' }
       );
     }
@@ -631,5 +631,111 @@ describe('Retained Print incremental reslicing', () => {
       runCompareScript: true,
       tag: 'prime_tower_toggled'
     });
+  });
+
+  test('7. flush volume edits on a raft job match a fresh Print', async () => {
+    const mod = await import(modulePath);
+    const open = async () => {
+      const raft = await createEngineCore({ moduleFactory: mod.createOrcaEngine || mod.default, threads: THREADS });
+      for (const file of ['resources.json', 'profiles/OrcaFilamentLibrary.json', 'profiles/BBL.json'])
+        await raft.addVendorBundle(JSON.parse(fs.readFileSync(path.join(bundleDir, file), 'utf8')));
+      await raft.call('init', { resourcesDir: '/resources', dataDir: '/data' });
+      await raft.call('loadVendors', {});
+      await raft.call('selectPresets', {
+        printer: 'Bambu Lab X1 Carbon 0.4 nozzle', process: '0.20mm Standard @BBL X1C',
+        filaments: ['Generic PLA @System', 'Generic PETG @System', 'Generic ABS @System']
+      });
+      await raft.loadModel('20mm_cube.obj', cubeBytes);
+      await raft.addModel('second.obj', cubeBytes);
+      const { objects: [first, second] } = await raft.call('getObjectTree', {});
+      for (const [object, x] of [[first, 90], [second, 120]])
+        await raft.call('setInstanceTransform', { objectId: object.id, instanceId: object.instances[0].id, offset: [x, 100, 0], scale: 0.5 });
+      await raft.call('setVolumeExtruder', { objectId: second.id, volumeId: second.volumes[0].id, extruder: 2 });
+      await raft.call('addVolume', { objectId: first.id, type: 'part', shape: 'cube', size: [30, 20, 4], offset: [0, 0, 12] });
+      await raft.call('setOptions', { options: {
+        raft_layers: '2', enable_prime_tower: '1', prime_tower_width: '20', wipe_tower_x: '160', wipe_tower_y: '150',
+        enable_support: '1', support_type: 'tree(auto)', support_interface_filament: '3', flush_into_support: '0',
+        // A temperature inside the recommended range of all three, as the print check asks.
+        nozzle_temperature: '240,240,240', nozzle_temperature_initial_layer: '240,240,240', curr_bed_type: 'Textured PEI Plate'
+      } });
+      return raft;
+    };
+    const matrix = { flush_volumes_matrix: '0,50,80,50,0,50,80,50,0' };
+    const edited = await open();
+    const clean = await open();
+    try {
+      await edited.slice({ outPath: '/out/raft.gcode', threads: THREADS });
+      await edited.call('setOptions', { options: matrix });
+      const incremental = await edited.slice({ outPath: '/out/raft.gcode', threads: THREADS });
+      await clean.call('setOptions', { options: matrix });
+      const fresh = await clean.slice({ outPath: '/out/raft.gcode', threads: THREADS });
+      assertSliceEquivalent(incremental, fresh, 'flush_volumes_matrix on a raft job');
+    } finally {
+      edited.dispose();
+      clean.dispose();
+    }
+  });
+
+  test('8. a prime tower sliced earlier does not block the next one', async () => {
+    const mod = await import(modulePath);
+    const bbl = await createEngineCore({ moduleFactory: mod.createOrcaEngine || mod.default, threads: THREADS });
+    try {
+      for (const file of ['resources.json', 'profiles/OrcaFilamentLibrary.json', 'profiles/BBL.json'])
+        await bbl.addVendorBundle(JSON.parse(fs.readFileSync(path.join(bundleDir, file), 'utf8')));
+      await bbl.call('init', { resourcesDir: '/resources', dataDir: '/data' });
+      await bbl.call('loadVendors', {});
+      await bbl.call('selectPresets', {
+        printer: 'Bambu Lab X1 Carbon 0.4 nozzle', process: '0.20mm Standard @BBL X1C',
+        filaments: ['Generic PLA @System', 'Generic PLA @System']
+      });
+      await bbl.loadModel('20mm_cube.obj', cubeBytes);
+      await bbl.addModel('second.obj', cubeBytes);
+      const { objects: [first, second] } = await bbl.call('getObjectTree', {});
+      for (const [object, x] of [[first, 155], [second, 185]])
+        await bbl.call('setInstanceTransform', { objectId: object.id, instanceId: object.instances[0].id, offset: [x, 100, 0], scale: 0.5 });
+      await bbl.call('setVolumeExtruder', { objectId: second.id, volumeId: second.volumes[0].id, extruder: 2 });
+      // "No sparse layers" checks the objects against the tower's box before it is planned again.
+      const tower = (width, y) => bbl.call('setOptions', { options: {
+        enable_prime_tower: '1', prime_tower_width: String(width), wipe_tower_x: '35', wipe_tower_y: String(y),
+        wipe_tower_wall_type: 'rectangle', wipe_tower_no_sparse_layers: '1', enable_wrapping_detection: '0',
+        curr_bed_type: 'Textured PEI Plate', prime_tower_brim_width: '2'
+      } });
+      const slice = () => bbl.slice({ outPath: '/out/tower.gcode', threads: THREADS });
+
+      await tower(25, 100);
+      await bbl.call('saveProject', { path: '/MEMFS/narrow.3mf' });
+      const narrow = await slice();
+      assertSliceEquivalent(await slice(), narrow, 'the unchanged tower again');
+      await tower(100, 185);
+      await slice();
+      await tower(25, 100);
+      assertSliceEquivalent(await slice(), narrow, 'the first tower after a wider one');
+      await tower(100, 185);
+      await slice();
+      await bbl.call('openProject', { path: '/MEMFS/narrow.3mf' });
+      assert.equal((await slice()).layers, narrow.layers, 'the saved project after a wider tower');
+    } finally {
+      bbl.dispose();
+    }
+  });
+
+  test('9. a Lightning modifier prints its infill when the object itself has none', async () => {
+    await resetToCleanCube(core);
+    await core.call('setOptions', { options: { sparse_infill_density: '0%', sparse_infill_pattern: 'grid' } });
+    const { objects: [object] } = await core.call('getObjectTree', {});
+    const { volumeId } = await core.call('addVolume', {
+      objectId: object.id, type: 'modifier', shape: 'cube', size: [16, 24, 24], offset: [12, 10, 10]
+    });
+    await core.call('setObjectConfig', {
+      objectId: object.id, volumeId, options: { sparse_infill_density: '40%', sparse_infill_pattern: 'lightning' }
+    });
+    const { gcode } = await core.slice({ outPath: '/out/lightning.gcode', threads: THREADS });
+    let sparse = false;
+    let moves = 0;
+    for (const line of Buffer.from(gcode).toString().split('\n')) {
+      if (/^;\s*(TYPE|FEATURE):/.test(line)) sparse = /sparse infill/i.test(line);
+      else if (sparse && /^G[123]\s.* E/.test(line)) moves++;
+    }
+    assert.ok(moves > 100, `${moves} sparse infill moves`);
   });
 });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Browser test of the sidebar quick toggles (support, brim, prime tower, ironing): they read and write the process settings. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -57,7 +57,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'quicktoggles');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All quick toggle tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Quick toggle tests FAILED:', err);

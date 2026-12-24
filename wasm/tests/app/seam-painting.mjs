@@ -29,15 +29,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 // Import Playwright
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5073;
+const PORT = Number(process.env.PORT || 5073);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const ISOLATED_BUILD_DIR = process.env.APP_TEST_DIST
   ? path.resolve(repoRoot, process.env.APP_TEST_DIST)
@@ -131,7 +125,7 @@ async function main() {
 
     for (const [bType, bName] of [
       [chromium, 'chromium'],
-      [firefox, 'firefox']
+      ...(process.env.SKIP_FIREFOX === '1' ? [] : [[firefox, 'firefox']])
     ]) {
       const res = await runBrowserSeamPaintSuite(bType, bName);
       suiteResults.push(res);

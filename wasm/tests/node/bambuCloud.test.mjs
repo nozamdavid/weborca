@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { WebSocket } from 'ws';
-import { close, listen, startGateway } from './lib/gatewayHarness.mjs';
+import { close, getWithBody, listen, scriptFetch as fetch, sleep, startGateway } from './lib/gatewayHarness.mjs';
 import http from 'node:http';
 import net from 'node:net';
 
@@ -12,10 +12,12 @@ describe('Bambu Cloud integration', () => {
   let apiPort;
   let mqttPort;
   let mqttPublishes = 0;
+  let apiRequests = 0;
 
   before(async () => {
     // Mock API server
     apiServer = http.createServer((req, res) => {
+      apiRequests++;
       let body = '';
       req.on('data', chunk => body += chunk);
       req.on('end', () => {
@@ -124,6 +126,40 @@ describe('Bambu Cloud integration', () => {
     assert.equal((await response.json()).url, 'https://makerworld.bblmw.com/mock.3mf');
     assert.equal((await fetch(`${root}/design/123`)).status, 502);
     assert.equal((await fetch(`${root}/instance/456/f3mf?type=download&url=https://evil.test`)).status, 403);
+  });
+
+  test('HTTP: A GET with a body is refused before it can share a vendor connection', async () => {
+    apiRequests = 0;
+    assert.deepEqual(await getWithBody(`${gateway.url}/_printer/bambu-cloud/api/v1/iot-service/api/user/bind`), [400, 400]);
+    assert.equal(apiRequests, 0);
+  });
+
+  test('HTTP: A cut-off answer ends the request, and a login body arrives before the vendor is called', { timeout: 10_000 }, async t => {
+    let answer, received = '';
+    const vendor = net.createServer(socket => socket.on('error', () => {}).on('data', data => { received += data; answer(socket); }));
+    const cut = await startGateway({ cloud: 'bambu-cloud', bambuCloud: { apiHost: '127.0.0.1', apiPort: await listen(vendor), apiProtocol: 'http' } });
+    t.after(async () => { await cut.close(); await close(vendor); });
+    const api = `${cut.url}/_printer/bambu-cloud/api/v1`;
+    const login = `${api}/user-service/user/login`;
+    for (const start of ['Content-Length: 50\r\n\r\n', 'Content-Length: 50\r\n\r\n{"a"', 'Transfer-Encoding: chunked\r\n\r\n', 'Transfer-Encoding: chunked\r\n\r\n4\r\n{"a"\r\n']) {
+      answer = socket => socket.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n${start}`);
+      for (const [url, options] of [[login, { method: 'POST', body: '{}' }], [`${api}/design-service/instance/456/f3mf?type=download`]]) {
+        const status = await fetch(url, options).then(async res => { await res.text(); return res.status; }, () => 'cut').catch(() => 'cut');
+        assert.ok([502, 'cut'].includes(status), `${status} ${start}`);
+      }
+    }
+
+    answer = socket => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}');
+    received = '';
+    assert.equal((await fetch(login, { method: 'POST', body: 'x'.repeat(64 * 1024 + 1) })).status, 413);
+    const req = http.request(login, { method: 'POST', headers: { 'x-orca-gateway': '1' }, agent: false });
+    const done = new Promise((resolve, reject) => req.on('response', resolve).on('error', reject));
+    req.write('{"half":');
+    await sleep(50);
+    assert.equal(received, '');
+    req.end('1}');
+    assert.equal((await done).resume().statusCode, 200);
+    assert.match(received, /content-length: 10\r\n[^]*\r\n\r\n\{"half":1\}$/i);
   });
 
   test('HTTP: Authentication challenge', async () => {

@@ -4,15 +4,9 @@ import assert from 'node:assert/strict';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
-const { chromium, firefox } = playwright;
+import { chromium, firefox } from './lib/browser.mjs';
 
-const PORT = 5143;
+const PORT = Number(process.env.PORT || 5143);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
 async function runSuite(browserType, name) {
@@ -77,7 +71,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'settingdocs');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All setting docs tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Setting docs tests FAILED:', err);

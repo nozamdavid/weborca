@@ -25,7 +25,8 @@ import { createEngineCore } from '../../web/engine-core.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
-// Reference: the engine with OCCT linked in (the former STEP import path).
+// Reference: the engine with OCCT linked in (the former STEP import path), built by
+// wasm/scripts/build_step_engine.sh. The app does not ship it, so the comparison is skipped without it.
 const referenceEngineModulePath = process.env.ORCA_OCCT_ENGINE_MODULE
   ? path.resolve(process.env.ORCA_OCCT_ENGINE_MODULE)
   : path.join(repoRoot, 'wasm', 'build', 'orca-step-runtime', 'wasm', 'engine', 'orca_engine.mjs');
@@ -228,7 +229,8 @@ function compareMeshes(t, fixtureName, moduleSolids, engineNames, engineMesh, en
   );
 }
 
-describe('Orca STANDALONE STEP Tessellation Module', () => {
+const skip = !process.env.ORCA_OCCT_ENGINE_MODULE && !fs.existsSync(referenceEngineModulePath) && `no OCCT engine at ${referenceEngineModulePath}`;
+describe('Orca STANDALONE STEP Tessellation Module', { skip }, () => {
   let core;          // OCCT-free engine under test
   let referenceCore; // OCCT engine, the former import path
   let stepModule;

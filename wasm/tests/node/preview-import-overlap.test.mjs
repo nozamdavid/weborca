@@ -1,6 +1,7 @@
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
+import { englishOnly, tempFolder } from './lib/bundles.mjs';
 import { readFile } from 'node:fs/promises';
 
 // G-code import lifecycle across the real app store, preview store, viewer module
@@ -41,7 +42,7 @@ const nativeFixture = `
       loadError: null,
       reset() {
         this.created = 0; this.loads = []; this.unlinked = [];
-        this.files.clear(); this.loadError = null;
+        this.files.clear(); this.loadError = null; this.replaced = undefined;
       },
       stats(layers) { return { layers, moves: layers * 10, timeS: 100, filamentMm: 1.2, filamentG: 1.0, features: [] }; }
     };
@@ -64,7 +65,7 @@ const nativeFixture = `
           loadParsedGcode(path) {
             const bytes = native.files.get(path);
             native.loads.push({ path, bytes });
-            if (native.loadError) return JSON.stringify({ ...native.stats(1), error: native.loadError });
+            if (native.loadError) return JSON.stringify({ ...native.stats(1), error: native.loadError, replaced: native.replaced });
             return JSON.stringify(native.nextStats);
           }
           setToolColors(colors) { this.call('setToolColors', colors); }
@@ -90,6 +91,8 @@ const nativeFixture = `
 // path touches only these names, and the engine module must never load.
 const appStoreStubs = new Map([
   ['orcaEngine.ts', `
+    import { create } from 'zustand';
+    export const useEngineStatus = create(() => ({ stopped: false }));
     export const getEngine = () => { throw new Error('engine stub'); };
     export const disposeEngine = () => {};
     export const onEngineLoadProgress = () => () => {};
@@ -102,6 +105,7 @@ const appStoreStubs = new Map([
     export const evaluateRules = () => [];
     export const setOptions = async (get, defs, updates) => ({ ...updates });
     export const setOption = async (get, defs, update) => {};
+    export const getPresetConfig = async () => ({});
     export const getOption = () => null;
     export const resetOptions = () => {};
     export const addModel = () => {};
@@ -110,8 +114,9 @@ const appStoreStubs = new Map([
   ['slicingThreads.ts', `
     export const resolveSlicingThreads = () => 4;
     export const sanitizeSlicingThreads = (threads) => threads;`],
-  ['effectivePreset.ts', `export const effectivePreset = () => ({});`],
+  ['effectivePreset.ts', `export const effectivePreset = () => ({}); export const presetDescendsFrom = () => false;`],
   ['presetActions.ts', `
+    export const adoptDeletion = async () => {};
     export const saveCurrentUserPresetHelper = async () => {};
     export const duplicateUserPresetHelper = async () => {};
     export const deleteUserPresetHelper = async () => {};
@@ -119,7 +124,7 @@ const appStoreStubs = new Map([
     export const importUserPresetsHelper = async () => {};
     export const exportUserPresetsHelper = async () => {};
     export const exportDesktopArchiveHelper = async () => {};`],
-  ['presetStorage.ts', `export const loadUserPresets = async () => [];`],
+  ['presetStorage.ts', `export const loadUserPresets = async () => []; export const rebaseUserPreset = async () => [];`],
   ['printerCatalog.ts', `
     import { create } from 'zustand';
     export const usePrinterCatalog = create(() => ({ vendors: [] }));
@@ -132,9 +137,17 @@ const appStoreStubs = new Map([
   ['toastStore.ts', `export const showToast = (message, kind) => { globalThis.__toasts.push({ message, kind }); };`],
   ['recentFiles.ts', `export const storeRecentFile = async () => {};`],
   ['gcodeThumbnails.ts', `export const clearExportGcodeCache = () => {};`],
-  ['plateStore.ts', `export const usePlateStore = { getState: () => ({ refreshObjects: async () => {} }) };`],
+  ['plateStore.ts', `
+    export const usePlateStore = { getState: () => ({ refreshObjects: async () => {} }) };
+    export const parseMeshBuffer = () => ({});`],
   ['index.ts', `
     export const useHistoryStore = { getState: () => ({ isRestoring: false }) };
+    export const captureSettings = () => ({});
+    export const restoreSnapshot = async () => {};
+    export const returnToCurrentStep = async () => {};
+    export const assertInStep = () => {};
+    export const isInStep = () => true;
+    export const reloadProject = async () => [];
     export const capturePlateState = () => ({});
     export const restorePlatesOnEmptyCanvas = async () => {};`],
   ['prefsStore.ts', `
@@ -161,7 +174,7 @@ before(async () => {
   const result = await build({
     stdin: { contents: entry, resolveDir: appDir, loader: 'ts' },
     bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.css': 'empty' },
-    plugins: [{
+    plugins: [englishOnly, {
       name: 'preview-import-boundary',
       setup(b) {
         b.onLoad({ filter: /\/orcaPreviewModule\.ts$/ }, async args => ({
@@ -184,11 +197,10 @@ before(async () => {
       }
     }]
   });
-  const { writeFile, mkdtemp } = await import('node:fs/promises');
-  const { tmpdir } = await import('node:os');
+  const { writeFile } = await import('node:fs/promises');
   const { join } = await import('node:path');
   const { pathToFileURL } = await import('node:url');
-  const directory = await mkdtemp(join(tmpdir(), 'orca-preview-import-'));
+  const directory = tempFolder('preview-import');
   const file = join(directory, 'import-lifecycle.mjs');
   await writeFile(file, result.outputFiles[0].text);
   bundleUrl = pathToFileURL(file).href;
@@ -217,8 +229,10 @@ const loadWithReply = async (usePreviewStore, fixture, bytes, name, layers) => {
 
 const freshState = async () => {
   const { useAppStore, usePreviewStore, usePlatesStore, previewModule, fixture } = await stack();
-  await useAppStore.setState({ isEngineReady: true, isSlicing: false, sliceResult: null, gcodeUrl: null });
+  // A G-code file is open already, so an import does not close a project first.
+  await useAppStore.setState({ isEngineReady: true, isSlicing: false, sliceResult: null, gcodeUrl: null, modelFile: { name: 'open.gcode', size: 1 }, modelObjects: null });
   usePreviewStore.setState({ stats: null, isLoading: false, layersCount: 0 });
+  previewModule.clearGcode(); // stops the worker an earlier test left behind
   previewModule.disposePreview();
   fixture.native.reset();
   currentNative = fixture.native;
@@ -269,6 +283,153 @@ test('statistics arrive before mounting, then the viewer borrows the packet on m
   assert.equal(native.files.size, 0);
 });
 
+test('statistics and tool colours come from the filament settings at either end of the file', async () => {
+  const { usePreviewStore, previewModule, fixture } = await freshState();
+  const renderer = await initRenderer(previewModule);
+  const settings = '; filament_settings_id = "Generic PLA @A";"Silk; PETG"\n; filament_colour = #FF0000;#00FF00\n';
+  const moves = 'G1 X1\n'.repeat(40000);
+  // Bambu printers write their settings before the moves, other printers after them.
+  for (const [layers, text] of [[2, settings + moves], [3, moves + settings]]) {
+    const stats = await loadWithReply(usePreviewStore, fixture, encode(text), 'a.gcode', layers);
+    assert.deepEqual(stats.fileFilaments, { names: ['Generic PLA @A', 'Silk; PETG'], colors: ['#FF0000', '#00FF00'] });
+    assert.deepEqual(renderer.calls.findLast(call => call.name === 'setToolColors')?.arg, ['#FF0000', '#00FF00']);
+    renderer.calls.length = 0;
+  }
+});
+
+test('filament lists keep their empty slots, as the G-code reader splits them', async () => {
+  const { usePreviewStore, previewModule, fixture } = await freshState();
+  await initRenderer(previewModule);
+  const read = async (text) => (await loadWithReply(usePreviewStore, fixture, encode(text), 'a.gcode', 2)).fileFilaments;
+
+  assert.deepEqual(await read('; filament_settings_id = ;"PETG \\"HF\\"";ABS;\n; filament_colour = ;#00FF00;#0000FF\n'),
+    { names: ['', 'PETG "HF"', 'ABS', ''], colors: ['', '#00FF00', '#0000FF'] });
+  // A blank value does not take the next line.
+  assert.deepEqual(await read('; filament_settings_id = \nG28\n; filament_colour = \n#FF0000\n'), { names: [], colors: [] });
+  // The block at the end wins over a comment at the start, and an empty slot takes the extruder colour.
+  const both = '; filament_colour = #111111\nG1 X1\n; filament_colour = #FF0000;""\n; extruder_colour = #222222;#333333\n';
+  assert.deepEqual((await read(both)).colors, ['#FF0000', '#333333']);
+});
+
+test('the filaments the module read are used, and its orange for a missing colour gives way to the extruder colour', async () => {
+  const { usePreviewStore, previewModule, fixture } = await freshState();
+  await initRenderer(previewModule);
+  const { native, FakeWorker } = fixture;
+  const load = usePreviewStore.getState().loadGcodeBytes(encode('; extruder_colour = #123456\nG1 X1\n'), 'a.gcode');
+  await settle();
+  const fileFilaments = { names: ['Read PLA', ''], colors: ['#FF8000', '#00FF00'] };
+  respond(FakeWorker.instances.at(-1), { ...native.stats(2), fileFilaments }, Uint8Array.from([1]));
+  assert.deepEqual((await load).fileFilaments, { names: ['Read PLA', ''], colors: ['#123456', '#00FF00'] });
+});
+
+test('the filament totals are those of the footer, which has the purged filament the module leaves out', async () => {
+  const { usePreviewStore, previewModule, fixture } = await freshState();
+  await initRenderer(previewModule);
+  const totals = async (generator, mm, g) => {
+    const text = `; generated by ${generator}\nG1 X1\n; filament used [mm] = ${mm}\n; filament used [g] = ${g}\n`;
+    const stats = await loadWithReply(usePreviewStore, fixture, encode(text), 'a.gcode', 2);
+    return ['filamentMm', 'filamentG', 'flushedMm', 'flushedG'].map((key) => stats[key] && +stats[key].toFixed(2));
+  };
+
+  // The fake module counts 1.2 mm and 1 g.
+  assert.deepEqual(await totals('OrcaSlicer 2.5.0', '101.20, 50.00', '2.00, 1.50'), [151.2, 3.5, 150, 2.5]);
+  // Only rounding apart: nothing was purged.
+  assert.deepEqual(await totals('OrcaSlicer 2.5.0', '1.20, 0.00', '1.00, 0.00'), [1.2, 1, undefined, undefined]);
+  // Another slicer's totals count, but what differs there need not be purged filament.
+  assert.deepEqual(await totals('PrusaSlicer 2.9.0', '151.20', '3.50'), [151.2, 3.5, undefined, undefined]);
+  // A file without the totals keeps the module's.
+  assert.deepEqual((await loadWithReply(usePreviewStore, fixture, encode('G1 X1\n'), 'b.gcode', 2)).filamentG, 1);
+});
+
+test('the legend of an opened G-code shows the filaments of the file, not of the project', async () => {
+  const { writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { createRequire } = await import('node:module');
+  const fakes = `
+    export const state = {
+      app: { modelFile: null, selectedFilaments: ['Project PLA'], currentConfig: { filament_colour: '#26A69A' } },
+      preview: { viewType: 'ColorPrint', stats: { fileFilaments: { names: ['File PLA', 'File PETG'], colors: ['#FF0000', '#00FF00'] } },
+        legend: { title: '', type: 'tool', items: [{ id: 0, name: 'Tool 1', color: '#111111', visible: true }, { id: 1, name: 'Tool 2', color: '#222222', visible: true }] } },
+    };
+    export const useAppStore = select => select(state.app);
+    export const usePreviewStore = select => select(state.preview);
+    export const useTranslation = () => ({ t: key => key });
+    export const Icon = () => null;`;
+  const result = await build({
+    stdin: { contents: `import React from 'react'; import { renderToStaticMarkup } from 'react-dom/server';
+      import { ViewTypeLegend } from './src/preview/ViewTypeLegend'; import { state } from 'fakes';
+      export const render = name => { state.app.modelFile = { name }; return renderToStaticMarkup(<ViewTypeLegend />); };`, resolveDir: appDir, loader: 'tsx' },
+    bundle: true, write: false, format: 'cjs', platform: 'node', loader: { '.css': 'empty' },
+    plugins: [{ name: 'fake-stores', setup(b) {
+      b.onResolve({ filter: /^fakes$|\/(appStore|previewStore|i18n|Icon)$/ }, () => ({ path: 'fakes', namespace: 'fakes' }));
+      b.onLoad({ filter: /.*/, namespace: 'fakes' }, () => ({ contents: fakes, resolveDir: appDir }));
+    } }]
+  });
+  const file = join(tempFolder('preview-legend'), 'legend.cjs');
+  await writeFile(file, result.outputFiles[0].text);
+  const { render } = createRequire(import.meta.url)(file);
+
+  const opened = render('other.gcode');
+  assert.match(opened, /Filament 1 \(File PLA\)/);
+  assert.match(opened, /Filament 2 \(File PETG\)/);
+  assert.match(opened, /background-color:#FF0000/);
+  assert.doesNotMatch(opened, /Project PLA|#26A69A/);
+  const sliced = render('model.stl');
+  assert.match(sliced, /Filament 1 \(Project PLA\)/);
+  assert.match(sliced, /background-color:#26A69A/);
+});
+
+test('slicing statistics of an opened G-code list each slot with the filament of the file', async () => {
+  const { writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { createRequire } = await import('node:module');
+  const fakes = `
+    const footer = '; filament used [mm] = 111.00, 222.00\\n; filament used [g] = 1.00, 2.00\\n';
+    export const state = {
+      app: { modelFile: null, selectedFilaments: ['Project PLA'], currentConfig: { filament_colour: '#26A69A' },
+        sliceResult: { gcode: new TextEncoder().encode(footer), warnings: [] } },
+      preview: { showStatsPanel: true, stats: { layers: 1, timeS: 1, filamentMm: 333, filamentG: 3, flushedMm: 44, flushedG: 0.4, features: [],
+        fileFilaments: { names: ['File PLA', 'File PETG'], colors: ['#FF0000', '#00FF00'] } } },
+    };
+    export const useAppStore = select => select(state.app);
+    export const usePreviewStore = select => select(state.preview);
+    export const usePlatesStore = select => select({ activePlateIndex: 0 });
+    export const usePrinterConnectionStore = select => select({});
+    export const SendToPrinterDialog = () => null;
+    export const exportGcode = () => {};
+    export const useTranslation = () => ({ t: key => key });`;
+  const result = await build({
+    stdin: { contents: `import React from 'react'; import { renderToStaticMarkup } from 'react-dom/server';
+      import { SliceStatsPanel } from './src/preview/SliceStatsPanel'; import { MobileStats } from './src/mobile/MobileStats';
+      import { state } from 'fakes';
+      export const render = name => { state.app.modelFile = { name };
+        return [<SliceStatsPanel />, <MobileStats />].map(view => renderToStaticMarkup(view)); };`, resolveDir: appDir, loader: 'tsx' },
+    bundle: true, write: false, format: 'cjs', platform: 'node', loader: { '.css': 'empty' },
+    plugins: [{ name: 'fake-stores', setup(b) {
+      b.onResolve({ filter: /^fakes$|\/(appStore|previewStore|platesStore|connectionStore|SendToPrinterDialog|exportGcode|i18n)$/ },
+        () => ({ path: 'fakes', namespace: 'fakes' }));
+      b.onLoad({ filter: /.*/, namespace: 'fakes' }, () => ({ contents: fakes, resolveDir: appDir }));
+    } }]
+  });
+  const file = join(tempFolder('preview-stats'), 'stats.cjs');
+  await writeFile(file, result.outputFiles[0].text);
+  const { render } = createRequire(import.meta.url)(file);
+
+  for (const opened of render('other.gcode')) {
+    for (const expected of ['File PLA', 'File PETG', '#1', '#2', '111 mm', '222 mm', '#FF0000', '#00FF00'])
+      assert.ok(opened.includes(expected), `opened file shows ${expected}`);
+    assert.doesNotMatch(opened, /Project PLA|#26A69A/);
+  }
+  // The desktop statistics say how much of each total was purged.
+  const [panel] = render('other.gcode');
+  assert.match(panel, />Flushed 44 mm</);
+  assert.match(panel, />Flushed 0\.40 g</);
+  for (const sliced of render('model.stl')) {
+    assert.match(sliced, /Project PLA/);
+    assert.doesNotMatch(sliced, /File PLA|222 mm/);
+  }
+});
+
 test('overlapping imports: B starts while A parses and B reads slowly; A cannot commit to renderer or stores', async () => {
   const { useAppStore, usePreviewStore, previewModule, fixture } = await freshState();
   const { native, FakeWorker } = fixture;
@@ -317,6 +478,35 @@ test('overlapping imports: B starts while A parses and B reads slowly; A cannot 
   assert.equal(FakeWorker.created - startCreated, 2, "B gets a fresh worker after cancellation");
 });
 
+test('a package that cannot be opened leaves the open file on screen, whatever is still being read', async () => {
+  const layers = count => [currentNative.stats(count), Uint8Array.of(count)];
+  // Being read when the package is opened: a file that was to replace the open one, or the open one itself.
+  for (const replacing of [true, false]) {
+    const { useAppStore, usePreviewStore, previewModule, fixture: { FakeWorker } } = await freshState();
+    await initRenderer(previewModule);
+    const gcode = encode('G1 X100\n');
+    useAppStore.setState({ sliceResult: { gcode, layers: 10, warnings: [] } });
+    let reading = usePreviewStore.getState().loadGcodeBytes(gcode, 'open.gcode');
+    await settle();
+    if (replacing) {
+      respond(FakeWorker.instances.at(-1), ...layers(10));
+      await reading;
+      reading = useAppStore.getState().openGcodeFile({ name: 'next.gcode', size: 1, arrayBuffer: async () => encode('G1 X200\n').buffer });
+      await settle();
+    }
+    const parsing = FakeWorker.instances.at(-1);
+    await useAppStore.getState().requestImportFile({ name: 'bad.gcode.3mf', size: 1, arrayBuffer: async () => encode('damaged').buffer });
+    assert.match(globalThis.__toasts.at(-1).message, /bad\.gcode\.3mf.*damaged/);
+    respond(parsing, ...layers(replacing ? 20 : 10));
+    await reading;
+    await settle();
+    assert.equal(useAppStore.getState().modelFile.name, 'open.gcode');
+    assert.equal(useAppStore.getState().sliceResult.gcode, gcode);
+    assert.equal(usePreviewStore.getState().stats.layers, 10);
+    assert.ok(previewModule.isGcodeLoaded(gcode));
+  }
+});
+
 test('a failing import keeps the previous valid output; no zero-statistics success is published', async () => {
   const { useAppStore, usePreviewStore, previewModule, fixture } = await freshState();
   const { native, FakeWorker } = fixture;
@@ -351,6 +541,67 @@ test('a failing import keeps the previous valid output; no zero-statistics succe
   assert.equal(usePreviewStore.getState().stats.layers, baseStats.layers, 'zero statistics were never published');
   assert.ok(previewModule.isGcodeLoaded(bytesBase), 'previous loaded G-code preserved through the failed renderer load');
   native.loadError = null;
+});
+
+test('a parse that a newer file supersedes is stopped', async () => {
+  const { usePreviewStore, previewModule, fixture } = await freshState();
+  const { native, FakeWorker } = fixture;
+  await initRenderer(previewModule);
+  const first = usePreviewStore.getState().loadGcodeBytes(encode('; first\n'), 'first.gcode');
+  first.catch(() => {});
+  await settle();
+  const parsing = FakeWorker.instances.at(-1);
+  const second = usePreviewStore.getState().loadGcodeBytes(encode('; second\n'), 'second.gcode');
+  await settle();
+  assert.equal(parsing.terminated, 1, 'the next parse does not wait behind it');
+  await assert.rejects(first, error => error.name === 'AbortError');
+  respond(FakeWorker.instances.at(-1), native.stats(3), Uint8Array.from([3]));
+  assert.equal((await second).layers, 3);
+});
+
+test('an import being parsed survives the viewer being replaced', async () => {
+  const { useAppStore, usePreviewStore, previewModule, fixture } = await freshState();
+  const { native, FakeWorker } = fixture;
+  await initRenderer(previewModule);
+  const importing = useAppStore.getState().openGcodeFile({ name: 'b.gcode', size: 2, arrayBuffer: async () => encode('; b\n').buffer });
+  await settle();
+  usePreviewStore.getState().releaseViewerAction(); // a restored WebGL context, or a new layout
+  await initRenderer(previewModule);
+  respond(FakeWorker.instances.at(-1), native.stats(5), Uint8Array.from([8]));
+  await importing;
+  assert.equal(useAppStore.getState().sliceResult?.gcodePath, 'b.gcode');
+  assert.equal(native.loads.length, 1, 'the new viewer got the toolpaths');
+  assert.equal(usePreviewStore.getState().stats.layers, 5);
+});
+
+test('running out of memory is not reported as a bad file', async () => {
+  const { useAppStore, usePreviewStore, previewModule, fixture } = await freshState();
+  const { native, FakeWorker } = fixture;
+  await initRenderer(previewModule);
+  const base = encode('; base\nG1 X0\n');
+  await loadWithReply(usePreviewStore, fixture, base, 'base.gcode', 7);
+  const outOfMemory = /The preview ran out of memory\. The G-code file may be fine/;
+  const open = async reply => {
+    const done = useAppStore.getState().openGcodeFile({ name: 'big.gcode', size: 2, arrayBuffer: async () => encode('; big\n').buffer });
+    await settle();
+    reply(FakeWorker.instances.at(-1));
+    await done;
+    assert.match(globalThis.__toasts.at(-1).message, outOfMemory);
+  };
+  // Parsing or packet creation, natively and in the browser's own buffers.
+  for (const error of ['Preview ran out of memory', 'Array buffer allocation failed']) {
+    await open(worker => worker.fail(worker.sent.at(-1).message.id, error));
+    assert.ok(previewModule.isGcodeLoaded(base), 'the previous preview survives');
+    assert.equal(usePreviewStore.getState().stats.layers, 7);
+  }
+  // Loading into the viewer, before and after it dropped what it showed.
+  native.loadError = 'Preview ran out of memory';
+  const loaded = worker => respond(worker, native.stats(9), Uint8Array.from([1]));
+  await open(loaded);
+  assert.ok(previewModule.isGcodeLoaded(base), 'the previous preview survives');
+  native.replaced = true;
+  await open(loaded);
+  assert.equal(previewModule.isGcodeLoaded(base), false, 'an emptied viewer is not reported as still loaded');
 });
 
 test('concurrent loadGcode for the same bytes shares one parse and skips redundant setViewType', async () => {

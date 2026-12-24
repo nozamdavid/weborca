@@ -4,17 +4,12 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startServer, stopServer } from './lib/dist.mjs';
-let playwright;
-try {
-  playwright = await import('playwright');
-} catch {
-  playwright = await import('../node_modules/playwright/index.mjs');
-}
+import { chromium, firefox } from './lib/browser.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const port = 5227;
+const port = Number(process.env.PORT || 5227);
 try {
   await startServer(port, 'history-file-cleanup', { frozenDist: process.env.HISTORY_FROZEN_DIST === '1' });
-  for (const type of [playwright.chromium, playwright.firefox]) {
+  for (const type of process.env.SKIP_FIREFOX === '1' ? [chromium] : [chromium, firefox]) {
     const browser = await type.launch({ headless: true, args: ['--enable-features=SharedArrayBuffer'] });
     try {
       const page = await browser.newPage();

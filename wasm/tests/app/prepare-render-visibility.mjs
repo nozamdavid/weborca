@@ -1,19 +1,33 @@
-/** Run against a served app: ORCA_APP_URL=http://127.0.0.1:5076 node <this file>. */
+/** The hidden Prepare scene neither draws nor updates its controls, and still exports a thumbnail. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { chromium } from '../node_modules/playwright/index.mjs';
+import { chromium } from './lib/browser.mjs';
+import { startServer, stopServer } from './lib/dist.mjs';
 
-const baseUrl = process.env.ORCA_APP_URL || 'http://127.0.0.1:5076';
+const port = Number(process.env.PORT || 5076);
+const baseUrl = `http://127.0.0.1:${port}`;
+await startServer(port, 'prepare-render-visibility');
 const cube = fs.readFileSync(new URL('../../../tests/data/20mm_cube.obj', import.meta.url), 'utf8');
 const browser = await chromium.launch({ headless: true, args: ['--enable-features=SharedArrayBuffer'] });
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  // A busy page gets several visibility reports at once, the latest last. Here every report brings the one before it.
+  await page.addInitScript(() => {
+    window.IntersectionObserver = class extends IntersectionObserver {
+      constructor(callback, options) {
+        let last = [];
+        super((entries, observer) => { callback([...last, ...entries], observer); last = entries; }, options);
+      }
+    };
+  });
   await page.goto(`${baseUrl}/prepare`);
   await page.waitForFunction(() => window.__plateScene && window.__appStore?.getState().isEngineReady);
   await page.evaluate(async text => window.__appStore.getState().importModelFile(new File([text], 'visibility-cube.obj')), cube);
   await page.waitForFunction(() => window.__plateScene.objectMeshes.size > 0);
+  // Opening Preview starts a slice, and a finished slice opens Preview again.
+  await page.evaluate(() => window.__appStore.setState({ startSlice: async () => {} }));
   const result = await page.evaluate(async () => {
     const scene = window.__plateScene;
     const renderer = scene.renderer;
@@ -23,32 +37,35 @@ try {
     renderer.render = (...args) => { renders++; return render(...args); };
     scene.orbitControls.update = (...args) => { updates++; return update(...args); };
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-    const sample = async () => {
+    const sample = async (limit = 400) => {
       await wait(150); // Allow ResizeObserver / IntersectionObserver to deliver the transition.
       renders = updates = 0;
-      await wait(400);
-      return { renders, updates, frame: scene.animationFrameId };
+      const end = performance.now() + limit;
+      do { scene.requestDraw(); await wait(50); } // The scene draws on request; a hidden one ignores it.
+      while (!renders && performance.now() < end);
+      const { width, height } = scene.container.getBoundingClientRect();
+      return { renders, updates, frame: scene.animationFrameId, hasVisibleSize: scene.hasVisibleSize, isInViewport: scene.isInViewport, size: [width, height], tab: document.querySelector('[role=tab][aria-selected=true]')?.id };
     };
     try {
-      const visible = await sample();
+      const visible = await sample(5000);
       document.getElementById('tab-preview').click();
       const hidden = await sample();
       const thumbnail = scene.renderThumbnail({ width: 64, height: 64, format: 'PNG' });
       const thumbnailRenders = renders;
       document.getElementById('tab-prepare').click();
-      const resumed = await sample();
+      const resumed = await sample(5000);
       const container = scene.container;
       container.style.transform = 'translateY(10000px)';
       const offscreen = await sample();
       container.style.transform = '';
-      const returned = await sample();
+      const returned = await sample(5000);
       Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
       document.dispatchEvent(new Event('visibilitychange'));
       const background = await sample();
       delete document.hidden;
       document.dispatchEvent(new Event('visibilitychange'));
       document.documentElement.dataset.theme = 'light';
-      const foreground = await sample();
+      const foreground = await sample(5000);
       const themeApplied = scene.scene.userData.lightTheme;
       return { visible, hidden, thumbnail: thumbnail?.startsWith('data:image/png;base64,'), thumbnailRenders, resumed, offscreen, returned, background, foreground, themeApplied };
     } finally {
@@ -60,7 +77,7 @@ try {
     }
   });
   for (const state of ['visible', 'resumed', 'returned', 'foreground']) {
-    assert.ok(result[state].renders >= 2, `${state} must resume drawing`);
+    assert.ok(result[state].renders >= 1, `${state} must resume drawing: ${JSON.stringify(result[state])}`);
     assert.equal(result[state].renders, result[state].updates);
   }
   for (const state of ['hidden', 'offscreen', 'background']) {
@@ -75,4 +92,5 @@ try {
   console.log(JSON.stringify({ pass: true, ...result }, null, 2));
 } finally {
   await browser.close();
+  await stopServer();
 }

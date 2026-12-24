@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { loadDrivers, restoreGlobals, useGateway } from './lib/driverHarness.mjs';
-import { sleep, startGateway } from './lib/gatewayHarness.mjs';
+import { scriptFetch as fetch, sleep, startGateway } from './lib/gatewayHarness.mjs';
 
 const host = process.env.ORCA_LIVE_PRINTER;
 

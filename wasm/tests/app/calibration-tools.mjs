@@ -8,7 +8,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
+import { chooseMenu } from './lib/ui.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -44,26 +45,25 @@ async function runSuite(browserType, name) {
   }
 
   async function openDialog(item) {
-    const tiles = { 'Temp Tower': 'cal-temp', 'VFA': 'cal-vfa', 'PA Line': 'cal-pa-line' };
-    await page.click('#tab-calibration');
-    await page.click(`#${tiles[item]}`);
-    await page.waitForSelector('.modal-content .btn-primary');
+    const entries = { 'Temp Tower': 'Temperature...', 'VFA': 'VFA...', 'PA Line': 'Pressure advance (line)...' };
+    await chooseMenu(page, 'Calibration', entries[item]);
+    await page.waitForSelector('.modal-content .ds-btn--primary');
   }
 
   // Runs the open dialog and waits for it to close (success) or show an error.
   async function confirm() {
-    await page.click('.modal-content .btn-primary');
+    await page.click('.modal-content .ds-btn--primary');
     await page.waitForFunction(
-      () => !document.querySelector('.modal-content .btn-primary') || document.querySelector('.modal-content .error-message'),
+      () => !document.querySelector('.modal-content .ds-btn--primary') || document.querySelector('.modal-content .error-message'),
       null,
       { timeout: 120000 }
     );
   }
 
   async function slice() {
-    await page.waitForFunction(() => !document.getElementById('slice-btn')?.disabled);
+    await page.waitForFunction(() => !document.getElementById('slice-plate-btn')?.disabled);
     await page.click('#tab-prepare');
-    await page.click('#slice-btn');
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => {
       const s = window.__appStore.getState();
       return !s.isSlicing && s.sliceResult;
@@ -85,7 +85,7 @@ async function runSuite(browserType, name) {
     await openDialog('Temp Tower');
     assert.equal(await field('Start Temperature'), '230');
     assert.equal(await field('End Temperature'), '190');
-    await page.click('.modal-content .btn-secondary');
+    await page.click('.modal-footer .ds-btn:not(.ds-btn--primary)');
     assert.deepEqual(await objectNames(), original.names);
     assert.deepEqual(await config(), original.config);
 
@@ -101,7 +101,7 @@ async function runSuite(browserType, name) {
     await openDialog('VFA');
     await confirm();
     assert.ok(await page.locator('.modal-content .error-message').isVisible(), 'failure must be reported');
-    await page.click('.modal-content .btn-secondary');
+    await page.click('.modal-footer .ds-btn:not(.ds-btn--primary)');
     assert.deepEqual(await objectNames(), original.names);
     assert.equal((await config()).layer_height, original.config.layer_height);
 
@@ -146,7 +146,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'calibration-tools');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All calibration tool tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Calibration tool tests FAILED:', err);

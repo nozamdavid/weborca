@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Browser test of the explode view: slider moves scene meshes radially apart without affecting store/engine transforms. */
 import assert from 'node:assert/strict';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
 
@@ -122,7 +122,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'explode');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All explode tests passed on Chromium and Firefox.');
 } catch (err) {
   console.error('Explode tests FAILED:', err);

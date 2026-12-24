@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import http from 'node:http';
 import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
-import { createHash } from 'node:crypto';
-import { close, listen } from './lib/gatewayHarness.mjs';
+import { Worker } from 'node:worker_threads';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { close, listen, sleep } from './lib/gatewayHarness.mjs';
 import {
   newPKCE,
   buildAuthorizeUrl,
@@ -178,54 +181,259 @@ test('materials bounds upstream errors, redirects, oversized and malformed or wr
   }
 });
 
-test('materials refresh once and rerun membership; preserve rotation on downstream failure', async t => {
-  for (const downstream of ['ok', 'membership', 'unauthorized']) {
+test('materials pass on a 401 from any of their reads', async t => {
+  for (const path of ['/app/printers', '/app/users/teams/7', '/fixed/graphql?configured=1']) {
     const g = await materialsGateway(t, (call, res) => {
-      if (call.path.startsWith('/fixed/') && (call.headers.authorization === 'Bearer original' || downstream === 'unauthorized')) {
-        res.statusCode = 401; res.end('private'); return true;
-      }
-      if (downstream === 'membership' && call.path === '/app/printers' && call.headers.authorization === 'Bearer rotated') {
-        res.end('{"printers":[]}'); return true;
-      }
-      return false;
+      if (call.path !== path) return false;
+      res.statusCode = 401; res.end('private'); return true;
     });
     const response = await g.read({ 'x-prusa-refresh-token': 'refresh' });
-    assert.equal(response.statusCode, downstream === 'ok' ? 200 : downstream === 'unauthorized' ? 401 : 502);
-    assert.equal(response.headers['x-prusa-access-token'], 'rotated');
-    assert.equal(response.headers['x-prusa-refresh-token'], 'next');
-    assert.equal(g.calls.filter(c => c.path === '/o/token/').length, 1);
-    assert.equal(g.calls.filter(c => c.path === '/app/printers').length, 2);
-    const afterRefresh = g.calls.slice(4);
-    assert.equal(afterRefresh[0].path, '/app/printers');
-    assert.ok(afterRefresh.every(c => c.headers.authorization === 'Bearer rotated'));
+    assert.equal(response.statusCode, 401);
+    assert.doesNotMatch(response.text, /private/);
+    assert.equal(g.calls.at(-1).path, path);
   }
 });
 
-test('materials stops upstream reads when the client disconnects during refresh', async t => {
-  let releaseRefresh, refreshStarted;
-  const refreshing = new Promise(resolve => { refreshStarted = resolve; });
+test('materials stops upstream reads when the client disconnects', { timeout: 10_000 }, async t => {
+  let release, started;
+  const reading = new Promise(resolve => { started = resolve; });
   const g = await materialsGateway(t, (call, res) => {
-    if (call.path === '/app/printers' && call.headers.authorization === 'Bearer original') {
-      res.statusCode = 401; res.end('{}'); return true;
-    }
-    if (call.path === '/o/token/') {
-      releaseRefresh = () => res.end(JSON.stringify({ access_token: 'rotated', refresh_token: 'next' }));
-      refreshStarted(); return true;
-    }
-    return false;
+    if (call.path !== '/app/printers') return false;
+    release = () => res.end(JSON.stringify({ printers: [{ uuid: materialPrinterId, team_id: 7 }] }));
+    started(); return true;
   });
-  const client = http.get({ hostname: '127.0.0.1', port: g.port, path: materialPath,
-    headers: { authorization: 'Bearer original', 'x-prusa-refresh-token': 'refresh' } });
+  const client = http.get({ hostname: '127.0.0.1', port: g.port, path: materialPath, headers: { authorization: 'Bearer original' } });
   client.on('error', () => {});
   t.after(() => client.destroy());
-  await refreshing;
-  const closed = new Promise(resolve => client.once('close', resolve));
+  await reading;
   client.destroy();
-  await closed;
   await g.disconnected;
-  releaseRefresh();
+  release();
   await g.handled;
-  assert.deepEqual(g.calls.map(call => call.path), ['/app/printers', '/o/token/']);
+  assert.deepEqual(g.calls.map(call => call.path), ['/app/printers']);
+});
+
+const uploadPath = '/_printer/prusa-connect/app/teams/42/files/raw?upload_id=1';
+const token = { authorization: 'Bearer original' };
+const half = { ...token, 'content-length': 10_000_000 };
+const tokenExpiringIn = seconds => `Bearer e30.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + seconds })).toString('base64url')}.x`;
+
+/** A gateway in front of `vendor`, which gets every request unread. `renew` answers token renewals. */
+async function uploadGateway(t, vendor, { renew = res => res.end(JSON.stringify({ access_token: 'rotated', refresh_token: 'next' })), ...options } = {}) {
+  const calls = [];
+  const upstream = http.createServer((req, res) => {
+    calls.push(`${req.method} ${req.headers.authorization ?? req.url}`);
+    if (req.url === '/o/token/') req.resume().on('end', () => renew(res));
+    else vendor(req, res);
+  });
+  const base = `http://127.0.0.1:${await listen(upstream)}`;
+  const gateway = http.createServer((req, res) => handlePrusaConnectRequest(req, res, req.url, {
+    cloud: 'prusa-connect', prusaConnect: { accountUrl: base, connectUrl: base }, ...options }));
+  const port = await listen(gateway);
+  t.after(async () => { for (const server of [gateway, upstream]) { server.closeAllConnections(); await close(server); } });
+  /** Waits until the gateway holds no connection to the vendor. */
+  const released = async () => {
+    while (await new Promise(resolve => upstream.getConnections((_err, count) => resolve(count)))) await sleep(5);
+  };
+  return { calls, port, released };
+}
+
+/** Starts an upload and keeps sending slowly, like a browser, until there is an answer. */
+function startUpload(port, headers) {
+  const req = http.request({ host: '127.0.0.1', port, path: uploadPath, method: 'PUT', agent: false, headers });
+  const sending = setInterval(() => req.write('x'), 5);
+  const answer = new Promise(resolve => {
+    req.on('response', res => { res.resume(); res.on('end', () => { req.destroy(); resolve({ status: res.statusCode, headers: res.headers }); }); });
+    req.on('error', () => resolve({ status: 'closed' }));
+  });
+  req.on('close', () => clearInterval(sending));
+  return { req, answer };
+}
+
+test('an upload is refused before its body is read, and nothing reaches Prusa', async t => {
+  const g = await uploadGateway(t, (_req, res) => res.end('{}'), { uploadMaxBytes: 1000 });
+  for (const [expected, headers] of [[401, { 'content-length': 900 }], [411, { ...token, 'transfer-encoding': 'chunked' }],
+    [413, { ...token, 'content-length': 1001 }], [400, { ...token, 'content-length': 900, 'upload-size': 1000 }]]) {
+    assert.equal((await startUpload(g.port, headers).answer).status, expected);
+  }
+  assert.deepEqual(g.calls, []);
+});
+
+test('an answer that comes before the whole file ends the upload', { timeout: 10_000 }, async t => {
+  let answer;
+  const g = await uploadGateway(t, (req, res) => answer(req, res));
+  for (const [expected, vendor] of [
+    [401, (_req, res) => { res.statusCode = 401; res.end('{}'); }],
+    [502, (_req, res) => res.end('{}')], // success for half a file
+    [502, (_req, res) => { res.writeHead(302, { location: '/elsewhere' }); res.end(); }],
+    [502, req => req.once('data', () => req.socket.resetAndDestroy())]]) {
+    answer = vendor;
+    assert.equal((await startUpload(g.port, half).answer).status, expected);
+    await g.released();
+  }
+});
+
+test('a visitor who leaves ends the upload', { timeout: 10_000 }, async t => {
+  let arrived;
+  const reached = new Promise(resolve => { arrived = resolve; });
+  const g = await uploadGateway(t, req => req.once('data', arrived));
+  const { req } = startUpload(g.port, half);
+  await reached;
+  req.destroy();
+  await g.released();
+  assert.deepEqual(g.calls, ['PUT Bearer original']);
+});
+
+test('a visitor who stops sending halfway gets an answer', async t => {
+  const originalTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => originalTimeout(callback, delay === 60_000 ? 30 : delay, ...args));
+  const g = await uploadGateway(t, req => req.resume());
+  const res = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: g.port, path: uploadPath, method: 'PUT', agent: false, headers: half }, resolve);
+    req.on('error', reject);
+    req.write('x');
+  });
+  assert.equal(res.statusCode, 502);
+  res.destroy();
+  await g.released();
+});
+
+test('every request goes to Prusa once with the token it came with, and its answer is passed on', async t => {
+  let answer;
+  const g = await uploadGateway(t, (req, res) => answer(req, res));
+  const file = Buffer.from(Uint8Array.from({ length: 3 * 1024 * 1024 }, (_, i) => i % 251));
+  const queue = `/_printer/prusa-connect/app/printers/${materialPrinterId}/queue`;
+  // An expired token is the browser's to renew: it does that once for all its tabs.
+  const authorization = tokenExpiringIn(-10);
+  for (const [method, path, body] of [['GET', '/_printer/prusa-connect/app/login'], ['GET', materialPath], ['POST', queue, '{"hash":"h","set_ready":true}'], ['PUT', uploadPath, file]]) {
+    for (const [expected, vendor] of [
+      [401, (req, res) => req.resume().on('end', () => { res.statusCode = 401; res.end('{}'); })],
+      // Prusa may have carried out a request whose answer is lost. 502 leaves that open; 401 would invite a repeat.
+      [502, req => req.resume().on('end', () => req.socket.resetAndDestroy())]]) {
+      answer = vendor;
+      g.calls.length = 0;
+      const res = await request(g.port, method, path, { authorization, 'x-prusa-refresh-token': 'old',
+        ...(body ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } : {}) }, body);
+      assert.equal(res.statusCode, expected, `${method} ${path}`);
+      assert.deepEqual(g.calls, [`${method} ${authorization}`]);
+      assert.deepEqual(Object.keys(res.headers).filter(name => name.startsWith('x-prusa')), []);
+    }
+  }
+  const received = createHash('sha256');
+  answer = (req, res) => req.on('data', chunk => received.update(chunk)).on('end', () => res.end('{}'));
+  assert.equal((await request(g.port, 'PUT', uploadPath, { ...token, 'content-length': file.length }, file)).statusCode, 200);
+  assert.equal(received.digest('hex'), createHash('sha256').update(file).digest('hex'));
+});
+
+test('only a refused refresh token answers 401; an outage at Prusa stays an outage', async t => {
+  let renew;
+  const g = await uploadGateway(t, () => assert.fail('only the renewal is expected'), { renew: res => renew(res) });
+  const status = code => res => { res.statusCode = code; res.end('{}'); };
+  for (const [expected, answer] of [[401, status(400)], [401, status(401)], [429, status(429)], [500, status(500)], [503, status(503)],
+    [502, status(403)], [502, res => res.end('<html>maintenance</html>')], [502, res => res.socket.resetAndDestroy()]]) {
+    renew = answer;
+    const res = await request(g.port, 'POST', '/_printer/prusa-connect/auth/refresh', { 'content-type': 'application/json' }, '{"refresh_token":"old"}');
+    assert.equal(res.statusCode, expected);
+  }
+});
+
+test('an upload moves at the pace of Prusa instead of piling up on the server', async t => {
+  let vendorRequest;
+  const g = await uploadGateway(t, (req, res) => { vendorRequest = req; req.on('end', () => res.end('{}')); });
+  const piece = Buffer.alloc(1024 * 1024), pieces = 100;
+  let sent = 0;
+  const res = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: g.port, path: uploadPath, method: 'PUT', agent: false,
+      headers: { ...token, 'content-length': pieces * piece.length } }, resolve).on('error', reject);
+    const send = () => {
+      if (sent === pieces) return req.end();
+      sent++;
+      req.write(piece, send);
+    };
+    send();
+    // Prusa reads nothing yet: only the buffers of the operating system may fill up.
+    setTimeout(() => {
+      if (sent > 50) reject(new Error(`the server took ${sent} MB`));
+      vendorRequest?.resume();
+    }, 500);
+  });
+  assert.equal(res.statusCode, 200);
+});
+
+test('a complete upload counts, however fast Prusa answers its last bytes', async t => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const cert = execFileSync('sh', ['-c', 'cat | openssl req -x509 -key /dev/stdin -days 1 -subj /CN=synthetic.invalid'], { input: key, stdio: ['pipe', 'pipe', 'ignore'] });
+  // In its own thread, so that its answers do not wait for the gateway.
+  const vendor = new Worker(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    const server = require('node:https').createServer(workerData, (req, res) => {
+      let missing = Number(req.headers['content-length']);
+      req.on('data', chunk => { missing -= chunk.length; if (missing === 0) res.end('{}'); });
+    }).listen(0, '127.0.0.1', () => parentPort.postMessage(server.address().port));`, { eval: true, workerData: { key, cert } });
+  t.after(() => vendor.terminate());
+  const [vendorPort] = await once(vendor, 'message');
+  const base = `https://127.0.0.1:${vendorPort}`;
+  const g = await uploadGateway(t, undefined, { prusaConnect: { accountUrl: base, connectUrl: base, rejectUnauthorized: false } });
+  const body = Buffer.alloc(1_000_000);
+  const statuses = [];
+  // One after another in eight rows, which reuses the connections to Prusa.
+  await Promise.all(Array.from({ length: 8 }, async () => {
+    for (let i = 0; i < 20; i++) statuses.push((await request(g.port, 'PUT', uploadPath, { ...token, 'content-length': body.length }, body)).statusCode);
+  }));
+  assert.deepEqual(statuses, Array(160).fill(200));
+});
+
+test('nothing more goes to Prusa once the visitor has left', { timeout: 10_000 }, async t => {
+  let arrived, answer;
+  const g = await uploadGateway(t, async (_req, res) => { arrived(); await sleep(50); answer(res); });
+  const send = (method, path, body) => {
+    const req = http.request({ host: '127.0.0.1', port: g.port, path: `/_printer/prusa-connect${path}`, method, agent: false, headers: token });
+    req.on('error', () => {});
+    req.end(body);
+    return req;
+  };
+  const { state } = (await request(g.port, 'POST', '/_printer/prusa-connect/auth/start')).json();
+  // Each first answer would lead to a second request: the other picture, or the password.
+  for (const [method, path, body, first] of [
+    ['GET', '/camera/snapshot?uuid=p&cam_id=c', undefined, res => { res.statusCode = 404; res.end(); }],
+    ['POST', '/auth/password', JSON.stringify({ state, email: 'maker@example.invalid', password: 'synthetic' }),
+      res => res.setHeader('content-type', 'text/html').end('<form method="post" action="/login/"><input name="email"><input type="password" name="password"></form>')]]) {
+    answer = first;
+    const reached = new Promise(resolve => { arrived = resolve; });
+    const visitor = send(method, path, body);
+    await reached;
+    visitor.destroy();
+    await sleep(150);
+  }
+  assert.equal(g.calls.length, 2, g.calls.join());
+  await g.released();
+});
+
+test('a camera picture ends with its viewer, at 8 MiB and after 30 seconds', { timeout: 10_000 }, async t => {
+  const originalTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => originalTimeout(callback, delay === 30_000 ? 1000 : delay, ...args));
+  let size, arrived;
+  const g = await uploadGateway(t, (_req, res) => {
+    let pieces = size === 1 ? 600 : 20; // three seconds, or 20 MiB
+    const sending = setInterval(() => { if (pieces-- > 0) res.write(Buffer.alloc(size)); else res.end(); arrived?.(); }, 5);
+    res.on('close', () => clearInterval(sending));
+  });
+  for (const path of ['camera/snapshot?uuid=p&cam_id=c', 'thumbnail/camera/c?printer_uuid=p', 'app/cameras/c/snapshots/last?printer_uuid=p']) {
+    const url = `/_printer/prusa-connect/${path}`;
+    for (const [bytes, reason] of [[1024 * 1024, /size limit/], [1, /timed out/]]) {
+      size = bytes;
+      const res = await request(g.port, 'GET', url, token);
+      assert.equal(res.statusCode, 502);
+      assert.match(res.text, reason);
+    }
+    const showing = new Promise(resolve => { arrived = resolve; });
+    const viewer = http.get({ host: '127.0.0.1', port: g.port, path: url, agent: false, headers: token }).on('error', () => {});
+    await showing;
+    viewer.destroy();
+    await g.released();
+  }
+  assert.equal(g.calls.length, 9, 'one attempt each');
 });
 
 test('materials deadline bounds a stalled response; malformed tool arrays cannot become complete inventory', async t => {
@@ -336,7 +544,7 @@ describe('Prusa Connect Gateway Bridge & PKCE Security', () => {
 
         if (grantType === 'refresh_token') {
           const refreshToken = params.get('refresh_token');
-          if (refreshToken === 'refresh_tok_initial' || refreshToken === 'refresh_tok_for_401') {
+          if (refreshToken === 'refresh_tok_initial') {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({
               access_token: makeFakeJwt('user_123', 600),
@@ -414,10 +622,6 @@ describe('Prusa Connect Gateway Bridge & PKCE Security', () => {
 
       // GET /app/printers/prusa-mk4-uuid-001
       if (req.method === 'GET' && urlPath === '/app/printers/prusa-mk4-uuid-001') {
-        if (auth === 'Bearer expired_token') {
-          res.writeHead(401, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ code: 'TOKEN_EXPIRED' }));
-        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({
           uuid: 'prusa-mk4-uuid-001',
@@ -490,16 +694,6 @@ describe('Prusa Connect Gateway Bridge & PKCE Security', () => {
       if (req.method === 'POST' && urlPath === '/app/printers/prusa-mk4-uuid-001/commands/sync') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ command_id: 'cmd_123', state: 'SUCCESS' }));
-      }
-
-      // Route that simulates 401 on first token, 200 on refreshed token
-      if (urlPath === '/app/printers/prusa-mk4-uuid-001/test-retry') {
-        if (auth === 'Bearer expired_token') {
-          res.writeHead(401, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ code: 'TOKEN_EXPIRED' }));
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ ok: true, note: 'retried_successfully' }));
       }
 
       res.writeHead(404);
@@ -854,25 +1048,6 @@ describe('Prusa Connect Gateway Bridge & PKCE Security', () => {
     assert.match(res.text, /Payload Too Large/i);
   });
 
-  test('401 -> refresh -> retry: Transparent retry when token expired', async () => {
-    const res = await request(
-      gatewayPort,
-      'GET',
-      '/_printer/prusa-connect/app/printers/prusa-mk4-uuid-001',
-      {
-        'authorization': 'Bearer expired_token',
-        'x-prusa-refresh-token': 'refresh_tok_for_401'
-      }
-    );
-
-    assert.equal(res.statusCode, 200);
-    assert.equal(res.json().name, 'Original Prusa MK4');
-
-    // Verify response carried rotated tokens
-    assert.ok(res.headers['x-prusa-access-token']);
-    assert.equal(res.headers['x-prusa-refresh-token'], 'refresh_tok_rotated');
-  });
-
   test('Proxying Connect calls: login, printer state, storages, upload flow, camera snapshot', async () => {
     // 1. GET /app/login
     const whoami = await request(
@@ -932,6 +1107,7 @@ describe('Prusa Connect Gateway Bridge & PKCE Security', () => {
       {
         'authorization': 'Bearer valid_tok',
         'content-type': 'text/x.gcode',
+        'content-length': '10',
         'upload-size': '10'
       },
       Buffer.from('M104 S210\n')
@@ -939,12 +1115,10 @@ describe('Prusa Connect Gateway Bridge & PKCE Security', () => {
     assert.equal(uploadRaw.statusCode, 200);
     assert.equal(uploadRaw.json().hash, 'file_hash_sha256_mock');
 
-    // 6. Camera snapshot: GET /_printer/prusa-connect/camera/snapshot
-    const snap = await request(
-      gatewayPort,
-      'GET',
-      '/_printer/prusa-connect/camera/snapshot?uuid=prusa-mk4-uuid-001&cam_id=cam-01&token=valid_tok'
-    );
+    // 6. Camera snapshot: the token is taken from the header only, never from the address.
+    const snapPath = '/_printer/prusa-connect/camera/snapshot?uuid=prusa-mk4-uuid-001&cam_id=cam-01';
+    assert.equal((await request(gatewayPort, 'GET', `${snapPath}&token=valid_tok`)).statusCode, 401);
+    const snap = await request(gatewayPort, 'GET', snapPath, { authorization: 'Bearer valid_tok' });
     assert.equal(snap.statusCode, 200);
     assert.equal(snap.headers['content-type'], 'image/jpeg');
     assert.ok(snap.body.length > 0);

@@ -94,12 +94,12 @@ async function startServer() {
 }
 
 async function stopServer() {
+  // A server that was running before this script stays.
+  if (!serverProcess?.pid) return;
   console.log('[Server] Stopping static server...');
-  if (serverProcess && serverProcess.pid) {
-    try {
-      process.kill(-serverProcess.pid, 'SIGTERM');
-    } catch (_) {}
-  }
+  try {
+    process.kill(-serverProcess.pid, 'SIGTERM');
+  } catch (_) {}
 
   for (let i = 0; i < 20; i++) {
     if (!(await isServerRunning())) break;
@@ -107,13 +107,8 @@ async function stopServer() {
   }
 
   if (await isServerRunning()) {
-    if (serverProcess && serverProcess.pid) {
-      try {
-        process.kill(-serverProcess.pid, 'SIGKILL');
-      } catch (_) {}
-    }
     try {
-      execSync(`fuser -k -TERM ${PORT}/tcp 2>/dev/null || true`);
+      process.kill(-serverProcess.pid, 'SIGKILL');
     } catch (_) {}
   }
   console.log('[Server] Server stopped.');

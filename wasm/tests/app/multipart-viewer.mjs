@@ -2,18 +2,19 @@
 // Real-engine regression: sidebar part selection must leave the parent instance unchanged.
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { chromium } from '../node_modules/playwright/index.mjs';
+import { chromium } from './lib/browser.mjs';
 import { selectAddedPrinter } from './lib/printer.mjs';
-import { startServer, stopServer } from './lib/dist.mjs';
+import { repoRoot, startServer, stopServer } from './lib/dist.mjs';
 
-const base = process.env.APP_TEST_BASE_URL || 'http://127.0.0.1:5331';
+const port = Number(process.env.PORT || 5331);
+const base = process.env.APP_TEST_BASE_URL || `http://127.0.0.1:${port}`;
 const output = process.env.APP_TEST_OUTPUT;
 const failures = [];
 const check = (name, actual, expected) => {
   try { assert.deepEqual(actual, expected, name); console.log(`PASS ${name}`); }
   catch (error) { failures.push(name); console.log(`FAIL ${name}: ${error.message}`); }
 };
-if (!process.env.APP_TEST_BASE_URL) await startServer(5331, 'multipart-viewer');
+if (!process.env.APP_TEST_BASE_URL) await startServer(port, 'multipart-viewer');
 const browser = await chromium.launch({ headless: true });
 try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: true, serviceWorkers: 'block' });
@@ -27,7 +28,7 @@ try {
   page.on('console', message => { if (message.type() === 'error') console.log('BROWSER ERROR', message.text()); });
   await page.goto(base);
   await selectAddedPrinter(page, 'Voron');
-  await page.setInputFiles('#model-file', path.resolve('tests/data/20mm_cube.obj'));
+  await page.setInputFiles('#model-file', path.resolve(repoRoot, 'tests/data/20mm_cube.obj'));
   await page.waitForFunction(() => window.__plateStore.getState().objects.length === 1);
   await page.evaluate(async () => {
     const engine = window.__orcaEngine;
@@ -255,7 +256,7 @@ try {
   check('native volume transform mutation available', api.setVolumeTransform, 'supported');
   check('negative included in viewer mesh', api.negative.partitions.some(p => p.volumeId === api.negative.id), true);
   await page.evaluate(async ({ objectId, instance }) => {
-    await window.__orcaEngine.setInstanceTransform({ objectId, instanceId: instance.id, rotation: [0, 0, 0.6], scale: [1.3, 0.8, 1.2], mirror: [-1, 1, 1] });
+    await window.__orcaEngine.setInstanceTransform({ objectId, instanceId: instance.id, rotation: [0, 0, 3.7], scale: [1.3, 0.8, 1.2], mirror: [-1, 1, 1] });
     await window.__plateStore.getState().refreshObjects();
   }, fixture);
   await selectPart();
@@ -397,7 +398,7 @@ try {
   const autosave = await page.evaluate(async () => {
     await window.__autosave.writeAutosave();
     const record = await window.__autosave.readAutosave();
-    return record?.bytes ? Array.from(record.bytes) : null;
+    return record?.bytes ? Array.from(new Uint8Array(await record.bytes.arrayBuffer())) : null;
   });
   check('autosave stores native project bytes after volume edits', autosave?.length > 0, true);
   await page.evaluate(async () => {
@@ -520,5 +521,5 @@ try {
   }
 } finally {
   await browser.close();
-  if (!process.env.APP_TEST_BASE_URL) await stopServer(5331);
+  if (!process.env.APP_TEST_BASE_URL) await stopServer(port);
 }

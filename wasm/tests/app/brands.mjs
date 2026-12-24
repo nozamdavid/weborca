@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -62,8 +62,8 @@ async function runSuite(browserType, name) {
     await ready();
     await page.setInputFiles('#model-file', path.resolve(repoRoot, 'tests/data/20mm_cube.obj'));
     await page.waitForFunction(() => window.__plateStore.getState().objects.length === 1);
-    await page.waitForFunction(() => !document.querySelector('#slice-btn').disabled);
-    await page.click('#slice-btn');
+    await page.waitForFunction(() => !document.querySelector('#slice-plate-btn').disabled);
+    await page.click('#slice-plate-btn');
     await page.waitForFunction(() => window.__appStore.getState().sliceResult?.gcode?.length > 1000, null, { timeout: 180000 });
     if (await page.locator('#slicing-warnings-close').isVisible()) await page.click('#slicing-warnings-close');
     await page.click('#tab-prepare');
@@ -94,7 +94,7 @@ async function runSuite(browserType, name) {
 await startServer(PORT, 'brands', { frozenDist: true });
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
 } finally {
   await stopServer(PORT);
 }

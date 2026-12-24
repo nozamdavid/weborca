@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const shots = path.join(root, 'wasm/build/tests-app/mobile-prepare-framing');
-const port = Number(process.env.APP_TEST_PORT || 5297);
+const port = Number(process.env.PORT || 5297);
 fs.mkdirSync(shots, { recursive: true });
 
 // Check actual rendered bed vertices, including the public U1 model footprint.
@@ -45,7 +45,7 @@ try {
     await page.waitForTimeout(250);
     await page.screenshot({ path: path.join(shots, `prepare-bed-${width}.png`) });
     await fits(page, `${width} initial bed`);
-    await page.setInputFiles(width < 900 ? '#mobile-import' : '#model-file', path.join(root, 'tests/data/20mm_cube.obj'));
+    await page.setInputFiles(width < 900 ? '.wm-prepare-actions input[type="file"]' : '#model-file', path.join(root, 'tests/data/20mm_cube.obj'));
     await page.waitForFunction(() => window.__plateScene.objectMeshes.size === 1 && !window.__appStore.getState().isModelLoading);
     await fits(page, `${width} imported cube`, true);
     await page.screenshot({ path: path.join(shots, `prepare-${width}.png`) });

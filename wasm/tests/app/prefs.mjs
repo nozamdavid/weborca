@@ -12,11 +12,11 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, firefox } from 'playwright';
+import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = 5124;
+const PORT = Number(process.env.PORT || 5124);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
 async function runSuite(browserType, name) {
@@ -201,13 +201,13 @@ async function runSuite(browserType, name) {
     log('Step 10: Verifying Help menu and About dialog info...');
     await page.click('button.menu-label:has-text("Help")');
     await page.waitForSelector('.menu-popup', { state: 'visible' });
-    await page.click('.menu-item:has-text("About OrcaSlicer Web")');
+    await page.click('.menu-item:has-text("About WebOrca")');
     await page.waitForSelector('.modal-content', { state: 'visible' });
 
     const aboutText = await page.locator('.modal-content').innerText();
     assert.match(aboutText, /App Version:\s*0\.1\.0/);
     assert.match(aboutText, /Engine:\s*OrcaSlicer 02\.08\.01\.55/);
-    await page.click('.modal-content .btn-primary:has-text("Close")');
+    await page.click('.modal-content .ds-btn--primary:has-text("Close")');
 
     log(`All checks passed on ${name}!`);
   } finally {
@@ -219,7 +219,7 @@ console.log(`Starting server on port ${PORT}...`);
 await startServer(PORT, 'prefs');
 try {
   await runSuite(chromium, 'chromium');
-  await runSuite(firefox, 'firefox');
+  if (process.env.SKIP_FIREFOX !== '1') await runSuite(firefox, 'firefox');
   console.log('All preferences tests PASSED on Chromium and Firefox!');
 } catch (err) {
   console.error('Preferences tests FAILED:', err);

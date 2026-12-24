@@ -11,8 +11,9 @@ function fixture({ total = '8', encoding = 'br', storageFails = false } = {}) {
     return { match: async key => entries.get(key)?.clone(), put: async (key, response) => {
       // CacheStorage consumes the body before committing it.
       const bytes = await response.arrayBuffer();
+      f.duringPut?.();
       entries.set(key, new Response(bytes, { headers: response.headers }));
-    } };
+    }, keys: async () => [...entries.keys()].map(url => new Request(url)), delete: async ({ url }) => entries.delete(url) };
   } };
   const fetch = async (input, options) => {
     requests.push({ url: String(input), method: options?.method || 'GET' });
@@ -34,7 +35,8 @@ function fixture({ total = '8', encoding = 'br', storageFails = false } = {}) {
     await assets.finish();
     return { progress, assets };
   };
-  return { load, requests, entries, setVersion: v => { version = v; }, deny: () => { authorized = false; } };
+  const f = { load, requests, entries, setVersion: v => { version = v; }, deny: () => { authorized = false; } };
+  return f;
 }
 
 test('warm startup reuses binary after a fresh authorization/version check; changed pair downloads again', async () => {
@@ -52,6 +54,30 @@ test('warm startup reuses binary after a fresh authorization/version check; chan
   f.deny();
   await assert.rejects(f.load(), /Engine access failed: 401/);
   assert.equal(f.requests.filter(r => r.method === 'GET').length, 2);
+});
+
+test('a new release replaces the stored one and leaves the other engine variants', async () => {
+  const f = fixture();
+  const other = 'https://app.example/engine/wasm32/orca_engine.wasm?v=' + 'a'.repeat(64);
+  f.entries.set(other, new Response(''));
+  await f.load();
+  f.setVersion('b'.repeat(64));
+  await f.load();
+  assert.deepEqual([...f.entries.keys()], [other, 'https://app.example/engine/orca_engine.wasm?v=' + 'b'.repeat(64)]);
+});
+
+test('only releases stored before the download are replaced, and only once the new one is stored', async () => {
+  const f = fixture();
+  const url = version => 'https://app.example/engine/orca_engine.wasm?v=' + version.repeat(64);
+  await f.load();
+  f.setVersion('b'.repeat(64));
+  f.duringPut = () => { throw new Error('full'); };
+  await f.load();
+  assert.deepEqual([...f.entries.keys()], [url('a')]);
+  // Another tab, already on the next release, stores its engine while this one is still writing.
+  f.duringPut = () => f.entries.set(url('c'), new Response(''));
+  await f.load();
+  assert.deepEqual([...f.entries.keys()].sort(), [url('b'), url('c')]);
 });
 
 test('compressed length never becomes a decoded total; unavailable storage still downloads', async () => {

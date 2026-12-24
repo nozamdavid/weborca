@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
 import { before, after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { build } from '../../app/node_modules/esbuild/lib/main.js';
 import { chromium } from 'playwright';
+const screenshots = fileURLToPath(new URL('../../build/tests-node/octoeverywhere-ui/', import.meta.url));
 
 const jpegBytes = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AKpAB//Z', 'base64');
 
@@ -26,12 +28,15 @@ before(async () => {
   const stubs = {
     session: `import {usePrinterConnectionStore as store} from '${resolveDir}/src/printers/connectionStore'; export const getCurrentPrinterApi=()=>store.getState().activeApi; export const reconnectPrinterSession=()=>{};`,
     gatewayUrl: `export const localGatewayBase=()=>undefined;export const createUiSession=()=>Promise.reject(Error('unexpected'));export const parseHost=value=>({scheme:'http',hostPort:value,basePath:''});`,
-    i18n: `export const useTranslation=()=>({t:(s)=>s});`,
-    appStore: `export const useAppStore=select=>select({selectedPrinter:''});`,
+    history: "export const isInStep=()=>true; export const OUT_OF_STEP='';",
+    i18n: `export const translate=s=>s;export const useTranslation=()=>({t:translate});`,
+    appStore: `const app=()=>({selectedPrinter:'',isEngineReady:true,isSelectingPreset:false,userPresets:[],modelFile:null,sliceResult:window.sliceResult??null});
+      export const useAppStore=select=>select(app());useAppStore.getState=app;`,
     useMobile: `export const useMobile=()=>false;`,
     MobileInput: `import React from 'react';export const MobileInput=React.forwardRef((props,ref)=><input {...props} ref={ref}/>);`,
     MobileSelect: `import React from 'react';export const MobileSelect=({onValueChange,...props})=><select {...props} onChange={e=>onValueChange(e.target.value)}/>;`,
     exportGcode: `export const getExportGcodePayload=async()=>({gcode:new Uint8Array([71,50,56])});`,
+    orcaEngine: `export const useEngineStatus=select=>select({stopped:false});useEngineStatus.getState=()=>({stopped:false});`,
     api: `import {OctoEverywhereApi} from '${resolveDir}/src/printers/octoEverywhere';export const createPrinterApi=p=>new OctoEverywhereApi(p);`,
   };
   const bundle = await build({ stdin: { contents: `
@@ -66,8 +71,8 @@ before(async () => {
 });
 after(async () => { await browser?.close(); });
 
-async function fixture(t, { host = 'moonraker', view = 'device', mode = 'remote', config = { enabled: true, appId: 'synthetic-app', portalAvailable: true }, initialStatus = status, uploadResponse } = {}) {
-  const calls = []; let currentStatus = structuredClone(initialStatus); let streamError = false;
+async function fixture(t, { host = 'moonraker', view = 'device', mode = 'remote', config = { enabled: true, appId: 'synthetic-app', portalAvailable: true }, initialStatus = status, uploadResponse, cancelResponse, file = {}, secure = true, sliceResult = null } = {}) {
+  const calls = []; let currentStatus = structuredClone(initialStatus); let streamError = false; let startStatus = 200;
   const openStreams = new Set();
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -90,6 +95,7 @@ async function fixture(t, { host = 'moonraker', view = 'device', mode = 'remote'
       res.write(Buffer.concat([Buffer.from(`--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpegBytes.length}\r\n\r\n`), jpegBytes, Buffer.from('\r\n')]));
       return;
     }
+    if (startStatus !== 200 && url.pathname.endsWith('/plugin/start')) { res.writeHead(startStatus, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'start failed', code: startStatus })); return; }
     let result = {};
     if (url.pathname === '/_octoeverywhere/config') result = config;
     else if (url.pathname === '/_octoeverywhere/info') result = { IsOnline: true, PrinterLimits: { MaxUploadFileSizeBytes: 1048576, MaxDownloadFileSizeBytes: 2097152, MaxSingleWebcamStreamLengthSeconds: 1 } };
@@ -100,8 +106,9 @@ async function fixture(t, { host = 'moonraker', view = 'device', mode = 'remote'
       await uploadResponse;
       result = envelope({ VirtualPath: 'gcode/returned/upload.gcode', PlatformPath: '/disk/upload.gcode' });
     }
-    else if (url.pathname === '/_octoeverywhere/plugin/files/details') result = envelope({ VirtualPath: 'gcode/exact/cube.gcode', PlatformPath: '/disk/cube.gcode', FileName: 'cube.gcode' });
+    else if (url.pathname === '/_octoeverywhere/plugin/files/details') result = envelope({ VirtualPath: 'gcode/exact/cube.gcode', PlatformPath: '/disk/cube.gcode', FileName: 'cube.gcode', ...await file });
     else if (url.pathname === '/_octoeverywhere/live-link') result = { LiveId: 'synthetic-live', Url: 'https://octoeverywhere.com/live/synthetic', ShortUrl: 'https://oe.link/synthetic' };
+    else if (url.pathname === '/_octoeverywhere/plugin/cancel') result = await cancelResponse;
     else if (url.pathname.startsWith('/_octoeverywhere/plugin/')) result = envelope({});
     else if (url.pathname.startsWith('/_octoeverywhere/')) result = {};
     else { res.writeHead(404); res.end(); return; }
@@ -118,11 +125,13 @@ async function fixture(t, { host = 'moonraker', view = 'device', mode = 'remote'
     await new Promise(resolve => server.close(resolve));
   });
   await context.route('https://**/*', route => route.abort());
+  // Browsers have no locks on a plain http address.
+  if (!secure) await context.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }));
   await page.goto(origin + '/');
   await page.evaluate(() => { window.open = () => ({ opener: null, close() {}, location: { replace(url) { window.syntheticPortal = url; } } }); navigator.clipboard.writeText = async value => { window.copied = value; }; });
-  await page.evaluate(async ({ p, view }) => window.fixture.seed(p, view), { p: printer(host, mode), view });
+  await page.evaluate(async ({ p, view, sliceResult }) => { window.sliceResult = sliceResult; await window.fixture.seed(p, view); }, { p: printer(host, mode), view, sliceResult });
   await page.waitForSelector(view === 'send' ? '#send-to-printer-dialog' : '.oe-panel');
-  return { page, calls, setStreamError: value => { streamError = value; }, setStatus: async value => { currentStatus = value; await page.evaluate(() => window.fixture.refresh()); } };
+  return { page, calls, origin, setFile: value => { file = value; }, setStartStatus: value => { startStatus = value; }, setStreamError: value => { streamError = value; }, setStatus: async (value, read = true) => { currentStatus = value; if (read) await page.evaluate(() => window.fixture.refresh()); } };
 }
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const disclose = async (page, name) => {
@@ -210,6 +219,61 @@ test('runtime controls omit native operations and enforce remote temperature lim
   assert.equal(calls.some(c => /\/(sessions|ticket|portal\/start)/.test(c.path)), false);
 });
 
+const printing = id => ({ ...status, OctoEverywhereStatus: { MostRecentPrintIdStr: `print-${id}` },
+  JobStatus: { ...status.JobStatus, State: 'printing', CurrentPrint: { ...status.JobStatus.CurrentPrint, FileName: 'cube.gcode' } } });
+const stopPrint = async page => { await button(page, 'Cancel print').click(); await page.getByTestId('confirm-dialog').waitFor({ timeout: 5000 }); };
+
+test('a stop is for the job it was asked about, also when the next one prints the same file', async t => {
+  const { page, calls, setStatus } = await fixture(t, { initialStatus: printing(41) });
+  await page.evaluate(() => {
+    const { store } = window.fixture;
+    store.getState().activeApi.connect(liveState => store.setState({ liveState }), () => {}, { pollIntervalMs: 1e9 });
+  });
+  const changed = page.locator('#device-control-error').getByText('The printer state changed. Nothing was sent.');
+  // The next job shows in a reading while the question is open.
+  await stopPrint(page);
+  await setStatus(printing(42));
+  await page.getByTestId('confirm-dialog').waitFor({ state: 'detached', timeout: 5000 });
+  await changed.waitFor();
+  // The one after that started since the last reading.
+  await stopPrint(page);
+  await setStatus(printing(43), false);
+  await confirm(page);
+  await changed.waitFor();
+  assert.equal(calls.some(call => call.path.endsWith('/plugin/cancel')), false);
+  // Now it is on the screen.
+  await stopPrint(page);
+  await confirm(page);
+  await page.waitForFunction(() => !window.fixture.store.getState().waitingCommand);
+  assert.equal(calls.filter(call => call.path.endsWith('/plugin/cancel')).length, 1);
+  assert.equal(await changed.count(), 0);
+});
+
+test('a command stays on its way when the view changes', async t => {
+  const answer = Promise.withResolvers();
+  t.after(answer.resolve);
+  const { page, calls } = await fixture(t, { initialStatus: printing(41), cancelResponse: answer.promise });
+  const waiting = page.locator('#device-controls').getByText('Waiting for the printer...');
+  const webUi = async () => { await page.locator('#device-oe-tab-webui').click(); await page.locator('#device-controls').waitFor({ state: 'detached' }); };
+  await stopPrint(page);
+  await confirm(page);
+  await waiting.waitFor();
+  await webUi();
+  await page.locator('#device-oe-tab-remote').click();
+  await waiting.waitFor({ timeout: 5000 });
+  await button(page, 'Cancel print').click();
+  await button(page, 'Pause').click();
+  assert.equal(await page.getByTestId('confirm-dialog').count(), 0);
+  // A failure that arrives in the other view shows on return.
+  await webUi();
+  answer.resolve({ Status: 785 });
+  await page.waitForFunction(() => !window.fixture.store.getState().waitingCommand);
+  await page.locator('#device-oe-tab-remote').click();
+  await page.locator('#device-control-error').getByText('OctoEverywhere plugin is not connected to the printer.').waitFor();
+  assert.equal(await waiting.count(), 0);
+  assert.equal(calls.filter(call => /\/(cancel|pause)$/.test(call.path)).length, 1);
+});
+
 test('files preserve returned VirtualPath, separate upload/start, confirm delete; extras require explicit calls', async t => {
   const upload = Promise.withResolvers();
   t.after(upload.resolve);
@@ -254,6 +318,153 @@ test('files preserve returned VirtualPath, separate upload/start, confirm delete
   assert.equal(notifCall?.headers['x-octoeverywhere-app-token'], connection.appApiToken);
   assert.equal(calls.some(c => /\/(sessions|ticket|portal\/start)/.test(c.path)), false);
   assert.doesNotMatch(await page.locator('body').innerText(), /synthetic-(app|auth|native|cloud)-secret/);
+});
+
+test('a remote start fits the latest status, waits for a running transfer, and an unclear answer says so', async t => {
+  const upload = Promise.withResolvers();
+  t.after(upload.resolve);
+  const { page, origin, calls, setStatus, setStartStatus } = await fixture(t, { view: 'panel', uploadResponse: upload.promise });
+  const now = State => setStatus({ ...status, JobStatus: { ...status.JobStatus, State } });
+  const question = page.getByTestId('confirm-dialog');
+  const starts = () => calls.filter(call => call.path.endsWith('/plugin/start')).length;
+  const ask = async (view = page) => {
+    await disclose(view, 'Printer files');
+    await view.locator('input[placeholder="gcode/filename.gcode"]').fill('gcode/saved.gcode');
+    await button(view, 'Start print…').click();
+    await view.getByTestId('confirm-dialog').waitFor();
+  };
+  for (const [state, reason] of [['offline', 'The printer is not connected. Nothing was sent.'], ['printing', 'The printer state changed. Nothing was sent.']]) {
+    await ask();
+    await now(state);
+    await question.waitFor({ state: 'detached' });
+    await page.getByText(reason, { exact: true }).waitFor();
+    if (state === 'printing') assert.equal(await button(page, 'Start print…').isDisabled(), true);
+    await now('idle');
+  }
+  assert.equal(starts(), 0);
+
+  const unclear = page.getByText('The print may already have started.', { exact: false });
+  setStartStatus(504);
+  await ask(); await confirm(page);
+  await unclear.waitFor();
+  setStartStatus(403);
+  await ask(); await confirm(page);
+  await page.getByText('OctoEverywhere could not complete this action.', { exact: false }).waitFor();
+  assert.equal(await unclear.count(), 0);
+  assert.equal(starts(), 2, 'no start is repeated');
+
+  // An upload is on its way in this tab; another one wants to start a file on the same printer.
+  setStartStatus(200);
+  await page.locator('input[type=file]').setInputFiles({ name: 'upload.gcode', mimeType: 'application/octet-stream', buffer: Buffer.from('G28') });
+  await page.getByText('Waiting for the printer...', { exact: true }).waitFor();
+  const other = await page.context().newPage();
+  await other.goto(origin + '/');
+  await other.evaluate(p => window.fixture.seed(p, 'panel'), printer());
+  await other.waitForSelector('.oe-panel');
+  await disclose(other, 'Printer files');
+  await other.locator('input[placeholder="gcode/filename.gcode"]').fill('gcode/saved.gcode');
+  await button(other, 'Start print…').click();
+  await other.getByText('A file is already being sent to this printer, here or in another tab. Nothing was sent.', { exact: true }).waitFor();
+  assert.equal(starts(), 2);
+});
+
+/** Another tab of the same browser, with the same saved printer. */
+const secondTab = async ({ page, origin }) => {
+  const tab = await page.context().newPage();
+  await tab.goto(origin + '/');
+  await tab.evaluate(p => window.fixture.seed(p, 'panel'), printer());
+  await tab.waitForSelector('.oe-panel');
+  await disclose(tab, 'Printer files');
+  return tab;
+};
+const sendFile = tab => tab.locator('input[type=file]').setInputFiles({ name: 'upload.gcode', mimeType: 'application/octet-stream', buffer: Buffer.from('G28') });
+const choose = async (tab, path) => {
+  await disclose(tab, 'Printer files');
+  await tab.locator('input[placeholder="gcode/filename.gcode"]').fill(path);
+  await button(tab, 'Start print…').click();
+  await tab.getByTestId('confirm-dialog').waitFor();
+};
+const REPLACED = 'The file was replaced on the printer. Refresh the files and choose it again.';
+
+test('no file is sent to a printer while the question about a start is open', async t => {
+  const f = await fixture(t, { view: 'panel' });
+  const sent = path => f.calls.filter(call => call.path.endsWith(path)).length;
+  const other = await secondTab(f);
+  await choose(f.page, 'gcode/returned/upload.gcode');
+  await sendFile(other);
+  await other.getByText('A file is already being sent to this printer, here or in another tab. Nothing was sent.', { exact: true }).waitFor();
+  assert.equal(sent('/files/upload'), 0);
+  await f.page.getByTestId('confirm-cancel').click();
+  await f.page.getByTestId('confirm-dialog').waitFor({ state: 'detached' });
+
+  // Now it goes, and the choice made here was about the file before.
+  await sendFile(other);
+  await other.getByText('Uploaded. Review print options before starting.').waitFor();
+  await f.page.getByText(REPLACED, { exact: true }).waitFor();
+  assert.equal(await f.page.locator('input[placeholder="gcode/filename.gcode"]').inputValue(), '');
+  assert.equal(await other.locator('input[placeholder="gcode/filename.gcode"]').inputValue(), 'gcode/returned/upload.gcode', 'the tab that sent it goes on with the new one');
+  assert.equal(sent('/start'), 0);
+});
+
+test('without locks across tabs, a file sent by another tab ends the question', async t => {
+  const f = await fixture(t, { view: 'panel', secure: false });
+  const other = await secondTab(f);
+  await choose(f.page, 'gcode/returned/upload.gcode');
+  await sendFile(other);
+  await f.page.getByTestId('confirm-dialog').waitFor({ state: 'detached', timeout: 5000 });
+  await f.page.getByText(REPLACED, { exact: true }).waitFor();
+  assert.equal(f.calls.some(call => call.path.endsWith('/start')), false);
+});
+
+for (const [what, next] of [['size', { SizeBytes: 13, ModifiedTimeSec: 1000 }], ['date', { SizeBytes: 12, ModifiedTimeSec: 2000 }]])
+  test(`a file with another ${what} than before the question is not started`, async t => {
+    const { page, calls, setFile } = await fixture(t, { view: 'panel', file: { SizeBytes: 12, ModifiedTimeSec: 1000 } });
+    const started = () => calls.filter(call => call.path.endsWith('/start')).length;
+    await choose(page, 'gcode/exact/cube.gcode');
+    setFile(next);
+    await confirm(page);
+    await page.getByText(REPLACED, { exact: true }).waitFor();
+    assert.equal(started(), 0);
+    // What was read before it was replaced is gone, and the new one can be started.
+    assert.equal(await page.locator('input[placeholder="gcode/filename.gcode"]').inputValue(), '');
+    await choose(page, 'gcode/exact/cube.gcode');
+    await confirm(page);
+    await page.getByText('Print start requested.').waitFor();
+    assert.equal(started(), 1);
+  });
+
+test('a file that is not the listed one any more is not asked about', async t => {
+  const { page, calls, setFile } = await fixture(t, { view: 'panel', file: { SizeBytes: 12, ModifiedTimeSec: 1000 } });
+  await disclose(page, 'Printer files');
+  // First by what the list says about it, then by its details.
+  for (const next of [{ SizeBytes: 13, ModifiedTimeSec: 1000 }, { SizeBytes: 12, ModifiedTimeSec: 2000 }]) {
+    await button(page, 'Refresh files').click();
+    if (next.SizeBytes === 12) { setFile({ SizeBytes: 12, ModifiedTimeSec: 1000 }); await button(page, 'Details').first().click(); await page.getByLabel('File details').waitFor(); }
+    await button(page, 'Select for print').first().click();
+    setFile(next);
+    await button(page, 'Start print…').click();
+    await page.getByText(REPLACED, { exact: true }).waitFor();
+    assert.equal(await page.getByLabel('File details').count(), 0);
+  }
+  assert.equal(calls.some(call => call.path.endsWith('/start')), false);
+});
+
+test('leaving the panel before the question is there frees the printer', async t => {
+  const answer = Promise.withResolvers();
+  const { page, calls } = await fixture(t, { file: answer.promise });
+  await disclose(page, 'Printer files');
+  await page.locator('input[placeholder="gcode/filename.gcode"]').fill('gcode/exact/cube.gcode');
+  const asked = page.waitForRequest(/files\/details/);
+  await button(page, 'Start print…').click();
+  await asked;
+  await page.locator('#device-oe-tab-webui').click();
+  await page.locator('.oe-remote').waitFor({ state: 'detached' });
+  const held = () => page.evaluate(async () => (await navigator.locks.query()).held.map(lock => lock.name));
+  assert.notEqual((await held()).length, 0);
+  answer.resolve({});
+  for (let i = 0; i < 30 && (await held()).length; i++) await page.waitForTimeout(100);
+  assert.deepEqual(await held(), []);
+  assert.equal(calls.some(call => call.path.endsWith('/start')), false);
 });
 
 test('Bambu exposes compatible 3MF plate/AMS options and PrusaLink allows existing-path start without file browser', async t => {
@@ -337,10 +548,10 @@ test('camera transforms, bounded cleanup, explicit reconnect and unmount; deskto
     if (width <= 800) {
       assert.ok(await fit.page.locator('.oe-panel summary, .oe-options label:has(input[type=checkbox])').evaluateAll(nodes=>nodes.every(node=>node.getBoundingClientRect().height>=44)),`touch disclosure and option targets at ${width}`);
     }
-    await fit.page.screenshot({ path: `wasm/build/tests-octoeverywhere-20261105/ui-${width}.png`, fullPage: true });
+    await fit.page.screenshot({ path: `${screenshots}ui-${width}.png`, fullPage: true });
     await fit.page.locator('.oe-remote').scrollIntoViewIfNeeded();
     assert.ok(await fit.page.locator('.oe-remote').evaluate(element => element.scrollWidth <= element.clientWidth), `remote tools fit at ${width}`);
-    await fit.page.screenshot({ path: `wasm/build/tests-octoeverywhere-20261105/ui-remote-${width}.png`, fullPage: true });
+    await fit.page.screenshot({ path: `${screenshots}ui-remote-${width}.png`, fullPage: true });
   }
 });
 
@@ -366,6 +577,16 @@ test('remote cloud send permits upload by actual capabilities, offers separate s
   assert.ok(calls.every(call => !JSON.stringify(call).includes('synthetic-native-secret') && !JSON.stringify(call).includes('synthetic-cloud-secret')));
   const unsupported = await fixture(t, { host: 'snapmaker-cloud', view: 'send' });
   assert.equal(await unsupported.page.locator('#send-upload').isDisabled(), true);
+});
+
+test('a print is not started for G-code that leaves the plate; uploading stays possible', async t => {
+  const off = await fixture(t, { view: 'send', mode: 'local', sliceResult: { toolpathOutside: true } });
+  assert.equal(await off.page.locator('#send-print').isDisabled(), true);
+  assert.equal(await off.page.locator('#send-upload').isDisabled(), false);
+  await off.page.getByText('A G-code path goes beyond plate boundaries.', { exact: true }).waitFor();
+  const inside = await fixture(t, { view: 'send', mode: 'local', sliceResult: {} });
+  assert.equal(await inside.page.locator('#send-print').isDisabled(), false);
+  assert.equal(await inside.page.getByText('A G-code path goes beyond plate boundaries.').count(), 0);
 });
 
 test('default snapshot waits for live online state and skips explicitly disabled cameras', async t => {
