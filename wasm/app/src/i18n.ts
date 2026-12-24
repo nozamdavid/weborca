@@ -107,18 +107,15 @@ export async function loadCatalog(lang: string): Promise<Record<string, string>>
   return promise;
 }
 
-// Prefetch initial stored language
+// Prefetch the stored language, and keep the page language in step for screen readers and translators
+function applyLanguage(lang = 'en') {
+  if (typeof document !== 'undefined') document.documentElement.lang = lang.replace('_', '-');
+  if (!loadedDictionaries[lang]) void loadCatalog(lang);
+}
 try {
-  const initialLang = usePrefsStore.getState()?.general?.language;
-  if (initialLang && initialLang !== 'en') {
-    void loadCatalog(initialLang);
-  }
-
-  usePrefsStore.subscribe((state) => {
-    const lang = state.general?.language;
-    if (lang && lang !== 'en' && !loadedDictionaries[lang]) {
-      void loadCatalog(lang);
-    }
+  applyLanguage(usePrefsStore.getState()?.general?.language);
+  usePrefsStore.subscribe((state, previous) => {
+    if (state.general?.language !== previous.general?.language) applyLanguage(state.general?.language);
   });
 } catch {
   // Ignore in environments where usePrefsStore isn't initialized yet

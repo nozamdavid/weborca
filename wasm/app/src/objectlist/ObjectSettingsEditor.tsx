@@ -4,6 +4,7 @@ import { useAppStore } from '../store/appStore';
 import { useObjectListStore } from './objectListStore';
 import { ObjectSettingRow } from './ObjectSettingRow';
 import type { ObjectTreeNode, VolumeTreeNode } from './types';
+import { showToast } from '../shell/toastStore';
 import { useTranslation } from "../i18n";
 import './ObjectSettingsEditor.css';
 
@@ -144,13 +145,13 @@ export const ObjectSettingsEditor: React.FC = () => {
 
   const isVolume = !isRange && selectedVolume !== undefined;
 
-  React.useEffect(() => {
-    if (selectedRange) {
-      setLocalMinZ(selectedRange.minZ.toFixed(2));
-      setLocalMaxZ(selectedRange.maxZ.toFixed(2));
-      setRangeError(null);
-    }
-  }, [selectedRange?.minZ, selectedRange?.maxZ, selectedRangeIndex]);
+  const showStoredBounds = () => {
+    if (!selectedRange) return;
+    setLocalMinZ(selectedRange.minZ.toFixed(2));
+    setLocalMaxZ(selectedRange.maxZ.toFixed(2));
+    setRangeError(null);
+  };
+  React.useEffect(showStoredBounds, [selectedRange?.minZ, selectedRange?.maxZ, selectedRangeIndex]);
 
   if (selectedObjectId === null) {
     return (
@@ -197,7 +198,9 @@ export const ObjectSettingsEditor: React.FC = () => {
   }
 
   const handleCommitBounds = async () => {
-    if (!isRange || selectedRangeIndex === null) return;
+    if (!selectedRange || selectedRangeIndex === null) return;
+    // Leaving a field that was not changed, or was reset with Escape, saves nothing.
+    if (localMinZ === selectedRange.minZ.toFixed(2) && localMaxZ === selectedRange.maxZ.toFixed(2)) return;
     const min = parseFloat(localMinZ);
     const max = parseFloat(localMaxZ);
     if (!Number.isFinite(min) || !Number.isFinite(max)) {
@@ -212,23 +215,26 @@ export const ObjectSettingsEditor: React.FC = () => {
     }
   };
 
-  const handleAddOption = async (key: string) => {
-    setIsAddMenuOpen(false);
-    const def = configDefs[key];
-    const initialVal = currentConfig[key] || def?.default || '0';
-    if (isRange && selectedRangeIndex !== null) {
-      await setLayerRangeConfig(selectedObjectId, selectedRangeIndex, { [key]: initialVal });
-    } else {
-      await setObjectConfig(selectedObjectId, isVolume ? selectedVolume.id : null, { [key]: initialVal });
+  const handleBoundsKey = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter') void handleCommitBounds();
+    if (e.key === 'Escape') showStoredBounds();
+  };
+
+  /** A value the engine refuses is reported; the field shows the stored one again. */
+  const handleChangeOption = async (key: string, value: string) => {
+    try {
+      const { errors } = isRange && selectedRangeIndex !== null
+        ? await setLayerRangeConfig(selectedObjectId, selectedRangeIndex, { [key]: value })
+        : await setObjectConfig(selectedObjectId, isVolume ? selectedVolume.id : null, { [key]: value });
+      if (errors.length) throw new Error(errors.map((e) => e.error).join(', '));
+    } catch (err) {
+      showToast(`${configDefs[key]?.label || key}: ${err instanceof Error ? err.message : String(err)}`, 'error');
     }
   };
 
-  const handleChangeOption = async (key: string, value: string) => {
-    if (isRange && selectedRangeIndex !== null) {
-      await setLayerRangeConfig(selectedObjectId, selectedRangeIndex, { [key]: value });
-    } else {
-      await setObjectConfig(selectedObjectId, isVolume ? selectedVolume.id : null, { [key]: value });
-    }
+  const handleAddOption = async (key: string) => {
+    setIsAddMenuOpen(false);
+    await handleChangeOption(key, currentConfig[key] || configDefs[key]?.default || '0');
   };
 
   const handleRemoveOption = async (key: string) => {
@@ -377,7 +383,7 @@ export const ObjectSettingsEditor: React.FC = () => {
               value={localMinZ}
               onChange={(e) => setLocalMinZ(e.target.value)}
               onBlur={handleCommitBounds}
-              onKeyDown={(e) => e.key === 'Enter' && handleCommitBounds()}
+              onKeyDown={handleBoundsKey}
               className="object-range-z-input"
             />
           </label>
@@ -393,7 +399,7 @@ export const ObjectSettingsEditor: React.FC = () => {
               value={localMaxZ}
               onChange={(e) => setLocalMaxZ(e.target.value)}
               onBlur={handleCommitBounds}
-              onKeyDown={(e) => e.key === 'Enter' && handleCommitBounds()}
+              onKeyDown={handleBoundsKey}
               className="object-range-z-input"
             />
           </label>
@@ -430,7 +436,7 @@ export const ObjectSettingsEditor: React.FC = () => {
         ) : (
           overrideKeys.map((key) => (
             <ObjectSettingRow
-              key={key}
+              key={`${selectedObjectId}/${selectedVolumeId}/${selectedRangeIndex}/${key}`}
               optionKey={key}
               value={currentOverrides[key]}
               onChange={(newVal) => handleChangeOption(key, newVal)}

@@ -1,8 +1,76 @@
 import { finiteNumber } from './numberValue';
 import { bambuFtpUrl, bambuMqttUrl, sendWithProgress } from './gatewayUrl';
 import type { PrinterFilament, Heater, PhysicalPrinter, PrinterApi, PrinterRunState, PrinterState, UploadOptions } from './types';
+import { translate } from '../i18n';
 
 const CONNECT_TIMEOUT_MS = 12_000;
+// An idle printer may push nothing for a while, so it is asked before it is declared silent.
+const QUIET_MS = 15_000;
+// A full status is heavy work for the smaller models. One that only speaks when asked is asked ever less often.
+const LONGEST_QUIET_MS = 300_000;
+const ANSWER_MS = 10_000;
+/** A timer this much too late means that the computer slept. */
+const SLEPT_MS = 5_000;
+
+/** The status part of a report. Version answers, command replies and empty reports say nothing about the printer's current state. */
+export function bambuStatus(payload: any): Record<string, any> | undefined {
+  const print = payload?.print;
+  if (!print || typeof print !== 'object' || Array.isArray(print)) return;
+  if (print.command === undefined ? 'result' in print : print.command !== 'push_status') return;
+  return Object.keys(print).some(key => !['command', 'msg', 'sequence_id'].includes(key)) ? print : undefined;
+}
+
+/** Call `heard` for every status report. After a quiet spell `probe` asks once, and once more after sleep; `silent` means none came. */
+export function watchSilence(probe: () => void, silent: () => void) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let quiet = QUIET_MS;
+  let asked = false;
+  let heardAt = 0;
+  let waiting: Array<(error?: Error) => void> = [];
+  const settle = (error?: Error) => { const settling = waiting; waiting = []; settling.forEach(done => done(error)); };
+  const stop = () => { clearTimeout(timer); settle(new Error(translate('The printer is not connected. Nothing was sent.'))); };
+  const ask = (again = false) => {
+    const due = Date.now() + ANSWER_MS;
+    asked = true;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!again && Date.now() > due + SLEPT_MS) return ask(true);
+      stop();
+      silent();
+    }, ANSWER_MS);
+    probe();
+  };
+  return {
+    stop,
+    heard() {
+      clearTimeout(timer);
+      quiet = asked ? Math.min(2 * quiet, LONGEST_QUIET_MS) : QUIET_MS;
+      asked = false;
+      heardAt = Date.now();
+      timer = setTimeout(() => ask(), quiet);
+      settle();
+    },
+    /** Resolves once the last report is as recent as those of a printer that speaks on its own, asking for one if it is older. */
+    fresh: () => new Promise<void>((resolve, reject) => {
+      if (Date.now() - heardAt < QUIET_MS + ANSWER_MS) return resolve();
+      waiting.push(error => error ? reject(error) : resolve());
+      if (!asked) ask();
+    })
+  };
+}
+
+interface Bridge {
+  socket: WebSocket;
+  send: (payload: object) => void;
+  /** Publishes a command and settles with the printer's own reply to it. */
+  request: (payload: Record<string, any>) => Promise<void>;
+}
+
+/** An error the gateway reported. It has `refused` set when nothing was sent to the printer. */
+const gatewayError = (message: any) => Object.assign(new Error(message.message ?? message.orca_gateway_error), { refused: message.refused });
+
+// Other apps talking to the printer number their commands too; start somewhere else.
+let sequence = Math.floor(Math.random() * 1e8);
 
 // Bambu's speed levels (spd_lvl): silent, standard, sport, ludicrous.
 const SPEED_PERCENT = [0, 50, 100, 124, 166];
@@ -94,22 +162,49 @@ export function deriveBambuState(print: Record<string, any>): PrinterState {
  * carries the serial number and access code (see printerGateway.ts).
  */
 export class BambuApi implements PrinterApi {
-  private activeBridge?: { socket: WebSocket; send: (payload: object) => void };
+  private activeBridge?: Bridge;
+  private silence?: ReturnType<typeof watchSilence>;
   constructor(private printer: PhysicalPrinter) {}
 
-  private open(onMessage: (message: any) => void, onClose: (reason?: string) => void): { socket: WebSocket; send: (payload: object) => void } {
+  private open(onMessage: (message: any) => void, onClose: (reason?: string) => void): Bridge {
     if (!this.printer.use_gateway) throw new Error('Bambu Lab printers need the app server gateway: they speak MQTT and FTPS, which browsers cannot.');
     const socket = new WebSocket(bambuMqttUrl(this.printer));
+    const waiting = new Map<string, { command: string; settle: (error?: Error) => void }>();
+    const failAll = (error: Error) => waiting.forEach((w) => w.settle(error));
     socket.onopen = () => socket.send(JSON.stringify({ type: 'connect', serial: this.printer.serial, accessCode: this.printer.printhost_apikey }));
     socket.onmessage = (event) => {
       try {
-        onMessage(JSON.parse(event.data));
+        const message = JSON.parse(event.data);
+        if (message.type === 'report') {
+          for (const reply of Object.values<any>(message.payload ?? {})) {
+            const w = waiting.get(String(reply?.sequence_id));
+            if (!w || reply.command !== w.command || reply.result === undefined) continue;
+            w.settle(/^success$/i.test(reply.result) ? undefined
+              : Object.assign(new Error(translate('The printer refused the command: {{reason}}', { reason: String(reply.reason || reply.result) })), { refused: true }));
+          }
+        } else if (message.type === 'error' || message.orca_gateway_error) {
+          failAll(gatewayError(message));
+        }
+        onMessage(message);
       } catch {
         /* ignore */
       }
     };
-    socket.onclose = () => onClose();
-    return { socket, send: (payload) => socket.send(JSON.stringify({ type: 'publish', payload })) };
+    socket.onclose = () => { failAll(new Error('Connection closed')); onClose(); };
+    const send = (payload: object) => socket.send(JSON.stringify({ type: 'publish', payload }));
+    const request = (payload: Record<string, any>) => new Promise<void>((resolve, reject) => {
+      const [[section, body]] = Object.entries(payload);
+      const id = String(++sequence);
+      const settle = (error?: Error) => {
+        clearTimeout(timeout);
+        waiting.delete(id);
+        error ? reject(error) : resolve();
+      };
+      const timeout = setTimeout(() => settle(new Error(translate('The printer did not confirm the command. Check the printer before trying again.'))), CONNECT_TIMEOUT_MS);
+      waiting.set(id, { command: body.command, settle });
+      send({ [section]: { ...body, sequence_id: id } });
+    });
+    return { socket, send, request };
   }
 
   test(): Promise<string> {
@@ -133,60 +228,85 @@ export class BambuApi implements PrinterApi {
 
   connect(onState: (state: PrinterState) => void, onError: (error: Error) => void): () => void {
     let stopped = false;
-    let bridge: { socket: WebSocket; send: (payload: object) => void } | undefined;
+    let bridge: Bridge | undefined;
     let print: Record<string, any> = {};
+    let live = false;
+    const silence = watchSilence(
+      () => bridge?.send({ pushing: { sequence_id: '0', command: 'pushall' } }),
+      () => {
+        onError(new Error(translate('The printer is not responding. Controls are off until it answers.')));
+        bridge?.socket.close();
+      }
+    );
     try {
       bridge = this.open(
         (m) => {
-          if (m.type === 'report' && m.payload?.print) {
-            print = mergeBambuReport(print, m.payload.print);
-            onState(deriveBambuState(print));
-          } else if (m.type === 'error' || m.orca_gateway_error) {
+          if (m.type === 'report') {
+            const update = bambuStatus(m.payload);
+            if (!update || stopped) return;
+            print = mergeBambuReport(print, update);
+            const state = deriveBambuState(print);
+            // The first reading needs a run state or a temperature.
+            if (!live && typeof print.gcode_state !== 'string' && state.heaters.length === 0) return;
+            live = true;
+            // A command that waited for this report checks the state it brought.
+            onState(state);
+            if (!stopped) silence.heard();
+          } else if ((m.type === 'error' || m.orca_gateway_error) && !m.refused) {
+            // A refused command says nothing about the connection.
             onError(new Error(m.message ?? m.orca_gateway_error));
           }
         },
         () => {
+          silence.stop();
           if (this.activeBridge === bridge) this.activeBridge = undefined;
           if (!stopped) onError(new Error('Connection to the printer was lost.'));
         }
       );
       this.activeBridge = bridge;
+      this.silence = silence;
     } catch (error) {
       onError(error instanceof Error ? error : new Error(String(error)));
     }
     return () => {
       stopped = true;
+      silence.stop();
       if (this.activeBridge === bridge) this.activeBridge = undefined;
       bridge?.socket.close();
     };
   }
 
   /** Sends one command over a short-lived bridge connection. */
-  private command(payload: object): Promise<void> {
+  private command(payload: Record<string, any>, beforeStart?: () => void): Promise<void> {
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => finish(new Error('The printer did not accept the command in time.')), CONNECT_TIMEOUT_MS);
+      let sent = false;
+      // Only for the connection: the command has its own time limit.
+      const timeout = setTimeout(() => finish(new Error('The printer did not answer. Check the IP address, access code and that LAN mode is on.')), CONNECT_TIMEOUT_MS);
       const bridge = this.open((m) => {
         if (m.type === 'connected') {
-          bridge.send(payload);
-          setTimeout(() => finish(), 500); // let the broker take it before closing
-        } else if (m.type === 'error') finish(new Error(m.message));
+          clearTimeout(timeout);
+          Promise.resolve().then(beforeStart).then(() => { sent = true; return bridge.request(payload); }).then(() => finish(), finish);
+        } else if (m.type === 'error') finish(gatewayError(m));
       }, () => finish(new Error('Connection closed')));
       function finish(error?: Error) {
         clearTimeout(timeout);
         bridge.socket.onclose = null;
         bridge.socket.close();
-        error ? reject(error) : resolve();
+        // Before the command was sent, nothing can have started.
+        error ? reject(sent ? error : Object.assign(error, { refused: true })) : resolve();
       }
     });
   }
 
-  private async sendCommand(payload: object): Promise<void> {
-    if (this.activeBridge && this.activeBridge.socket.readyState === WebSocket.OPEN) {
-      this.activeBridge.send(payload);
-      return;
-    }
-    return this.command(payload);
+  /** Controls go over the monitoring connection only. Without it the printer counts as disconnected. */
+  private get bridge(): Bridge {
+    if (this.activeBridge?.socket.readyState !== WebSocket.OPEN) throw new Error(translate('The printer is not connected. Nothing was sent.'));
+    return this.activeBridge;
   }
+
+  private async sendCommand(payload: Record<string, any>): Promise<void> { return this.bridge.request(payload); }
+
+  async refreshState(): Promise<void> { if (this.bridge) return this.silence?.fresh(); }
 
   async home(axes?: Array<'x' | 'y' | 'z'>): Promise<void> {
     let script = 'G28';
@@ -258,7 +378,7 @@ export class BambuApi implements PrinterApi {
     await this.sendCommand({ print: { sequence_id: '0', command: 'stop' } });
   }
 
-  async upload({ filename, gcode, print, onProgress }: UploadOptions): Promise<void> {
+  async upload({ filename, gcode, print, onProgress, beforeStart }: UploadOptions): Promise<void> {
     await sendWithProgress(
       'POST',
       bambuFtpUrl(this.printer),
@@ -267,6 +387,8 @@ export class BambuApi implements PrinterApi {
       onProgress
     );
     // Plain G-code is started from the SD card; .gcode.3mf projects use the project_file command instead.
-    if (print) await this.command({ print: { sequence_id: '0', command: 'gcode_file', param: `/sdcard/${filename}` } });
+    if (print) await this.command({ print: { sequence_id: '0', command: 'gcode_file', param: `/sdcard/${filename}` } }, beforeStart).catch((error: Error & { refused?: boolean }) => {
+      throw Object.assign(new Error(translate('The file was uploaded. {{error}}', { error: error.message })), { refused: error.refused });
+    });
   }
 }

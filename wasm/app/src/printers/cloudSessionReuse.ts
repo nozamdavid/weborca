@@ -1,34 +1,18 @@
 import type { PhysicalPrinter } from './types';
 import { fetchBambuCloudSession } from './bambuCloud';
+import { gatewayFetch } from './gatewayFetch';
 import { fetchCrealityCloudDevices, type CrealityCloudDevice } from './crealityCloud';
-import type { PrusaConnectPrinter, PrusaConnectTokens, PrusaConnectUser } from './prusaConnect';
-import { samePrusaScope, usePrinterConnectionStore } from './connectionStore';
+import { refreshPrusaConnectToken, type PrusaConnectPrinter, type PrusaConnectTokens, type PrusaConnectUser } from './prusaConnect';
+import { cloudScope, rejectSignIn, withSignIn } from './connectionStore';
 import { readSnapmakerSession, type SnapmakerSession } from './snapmakerCloud';
 
-export function cloudScope(p: PhysicalPrinter): string {
-  return JSON.stringify([p.host_type, p.print_host, p.cloud_region ?? 'global']);
-}
-
+/** The sign-in a form can start with: its own, else the one of another printer of the account. */
 export function savedCloudSession(draft: PhysicalPrinter, saved: PhysicalPrinter[]): PhysicalPrinter | undefined {
   const matches = (p: PhysicalPrinter) => cloudScope(p) === cloudScope(draft) && !!p.printhost_apikey &&
     (p.host_type !== 'creality-cloud' || !!p.printhost_user) &&
     (!draft.cloud_account || p.cloud_account === draft.cloud_account);
-  const candidates = saved.filter(matches);
-  if (draft.host_type === 'snapmaker-cloud') {
-    const cached = usePrinterConnectionStore.getState().snapmakerSessions.find(p => samePrusaScope(p, draft) &&
-      (!draft.cloud_account || p.cloud_account === draft.cloud_account));
-    if (cached) return { ...(candidates.find(p => p.id === draft.id) ?? candidates[0] ?? draft), ...cached, id: 'snapmaker-account-session' };
-  }
-  if (draft.host_type === 'prusaconnect') {
-    const account = draft.cloud_account ?? candidates.find(p => p.id === draft.id)?.cloud_account;
-    const cached = usePrinterConnectionStore.getState().prusaSessions.find(p => samePrusaScope(p, draft) &&
-      (!account || p.cloud_account === account));
-    if (cached) {
-      const selection = candidates.find(p => p.id === draft.id) ?? draft;
-      return { ...selection, ...cached, id: 'prusa-account-session' };
-    }
-  }
   if (matches(draft)) return draft;
+  const candidates = saved.filter(matches);
   return candidates.find(p => p.id === draft.id) ?? candidates.sort((a, b) => a.id.localeCompare(b.id))[0];
 }
 
@@ -38,22 +22,25 @@ export type CloudSession = { provider: 'prusaconnect'; data: PrusaSession; crede
   { provider: 'bambu-cloud'; data: Awaited<ReturnType<typeof fetchBambuCloudSession>>; credentials: PhysicalPrinter } |
   { provider: 'creality-cloud'; data: CrealityCloudDevice[]; credentials: PhysicalPrinter };
 
+/** Whether the cloud refused the sign-in itself. A 403 says that the account lacks a permission. */
 export function rejectedCloudSession(error: unknown): boolean {
-  const status = (error as { status?: number })?.status;
-  return status === 401 || status === 403;
+  return (error as { status?: number })?.status === 401;
 }
 
 /** Only fixed account/device endpoints; callers discard results after scope changes. */
-export async function validateCloudSession(source: PhysicalPrinter, signal: AbortSignal,
-  onRefresh?: (tokens: PrusaConnectTokens) => void): Promise<CloudSession> {
-  const callerSignal = signal;
+export async function validateCloudSession(source: PhysicalPrinter, signal: AbortSignal): Promise<CloudSession> {
   signal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
-  if (source.host_type === 'snapmaker-cloud') return { provider: 'snapmaker-cloud', ...await readSnapmakerSession(source, signal, onRefresh) };
+  // The sign-in to check may be new. Without an id it is not exchanged for the one saved for this printer.
+  const credentials = { ...source, id: '' };
+  if (source.host_type === 'snapmaker-cloud') {
+    const data = await readSnapmakerSession(credentials, signal);
+    return { provider: 'snapmaker-cloud', data, credentials: { ...credentials, id: source.id } };
+  }
   if (source.host_type === 'bambu-cloud') {
     // This gateway's account API has no region selector. Never send China tokens to its global route.
     if (source.print_host !== 'us.mqtt.bambulab.com' && source.print_host !== 'mqtt.bambu-lab.com')
       throw Object.assign(new Error('Saved session validation is unavailable for this Bambu region.'), { code: 'unsupported-region' });
-    const data = await fetchBambuCloudSession(source, signal);
+    const data = await fetchBambuCloudSession(credentials, signal);
     signal.throwIfAborted();
     return { provider: 'bambu-cloud', data, credentials: { ...source, printhost_user: data.username,
       printhost_apikey: data.token, cloud_refresh_token: data.refreshToken } };
@@ -62,7 +49,8 @@ export async function validateCloudSession(source: PhysicalPrinter, signal: Abor
     const devices: CrealityCloudDevice[] = [];
     let total = 0;
     for (let page = 1; page <= 20; page++) {
-      const { list, totalCount } = await fetchCrealityCloudDevices({ ...source, use_gateway: true }, page, 50, signal);
+      const { list, totalCount } = await fetchCrealityCloudDevices({ ...source, use_gateway: true }, page, 50, signal)
+        .catch(error => { if (error.status === 401) rejectSignIn(source); throw error; });
       signal.throwIfAborted();
       if (!Number.isSafeInteger(totalCount) || totalCount < 0 || totalCount > 1000)
         throw new Error('Cloud device list exceeds the validation limit.');
@@ -73,67 +61,29 @@ export async function validateCloudSession(source: PhysicalPrinter, signal: Abor
     throw new Error('Cloud device list is incomplete; try again.');
   }
   if (source.host_type !== 'prusaconnect') throw new Error('Unsupported cloud provider.');
-  const prefix = '/_printer/prusa-connect';
-  const tokens = { access_token: source.printhost_apikey!, refresh_token: source.cloud_refresh_token ?? '' };
-  let expected = { ...source };
-  const retainTokens = () => {
-    callerSignal.throwIfAborted();
-    if (!usePrinterConnectionStore.getState().updateCloudTokens(expected, tokens.access_token, tokens.refresh_token))
-      throw new DOMException('Session superseded', 'AbortError');
-    const changed = tokens.access_token !== expected.printhost_apikey || tokens.refresh_token !== (expected.cloud_refresh_token ?? '');
-    expected = { ...expected, printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token };
-    if (changed) onRefresh?.({ ...tokens });
-  };
-  const request = async (path: string, refresh = true): Promise<any> => {
-    const response = await fetch(`${prefix}${path}`, { signal, headers: {
-      Authorization: `Bearer ${tokens.access_token}`,
-      ...(tokens.refresh_token ? { 'x-prusa-refresh-token': tokens.refresh_token } : {})
-    } });
-    callerSignal.throwIfAborted();
-    const access = response.headers.get('x-prusa-access-token');
-    const replacement = response.headers.get('x-prusa-refresh-token');
-    if (access) tokens.access_token = access;
-    if (replacement) tokens.refresh_token = replacement;
-    // Persist received rotation before waiting for a body or another request.
-    retainTokens();
-    signal.throwIfAborted();
-    if (response.status === 401 && refresh && tokens.refresh_token) {
-      const renewed = await fetch(`${prefix}/auth/refresh`, { method: 'POST', signal,
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: tokens.refresh_token }) });
-      signal.throwIfAborted();
-      if (!renewed.ok) throw Object.assign(new Error('Session refresh failed.'), { status: renewed.status === 400 ? 401 : renewed.status });
-      Object.assign(tokens, await renewed.json());
-      retainTokens();
-      return request(path, false);
-    }
+  const read = (path: string): Promise<any> => withSignIn(credentials, async () => {
+    const response = await gatewayFetch(`/_printer/prusa-connect${path}`, { signal, headers: { Authorization: `Bearer ${credentials.printhost_apikey}` } });
     if (!response.ok) throw Object.assign(new Error('Session validation failed.'), { status: response.status });
     return response.json();
-  };
+  }, refreshPrusaConnectToken);
   try {
-    const profile = await request('/app/login');
-    const devices = await request('/app/printers');
+    const { user } = await read('/app/login');
+    const { printers } = await read('/app/printers');
     signal.throwIfAborted();
-    retainTokens();
-    if (!profile.user || !Array.isArray(devices.printers)) throw new Error('Invalid cloud response.');
-    const user = profile.user;
-    return { provider: 'prusaconnect', data: { tokens, user: { ...user,
-      name: `${user.first_name ?? ''} ${user.last_name ?? ''}`.trim() || user.public_name || 'Prusa User' }, printers: devices.printers },
-      credentials: { ...source, printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token } };
+    if (!user || !Array.isArray(printers)) throw new Error('Invalid cloud response.');
+    return { provider: 'prusaconnect', data: {
+      tokens: { access_token: credentials.printhost_apikey!, refresh_token: credentials.cloud_refresh_token ?? '' },
+      user: { ...user, name: `${user.first_name ?? ''} ${user.last_name ?? ''}`.trim() || user.public_name || 'Prusa User' }, printers },
+      credentials: { ...credentials, id: source.id } };
   } catch (error) {
-    if (!callerSignal.aborted && rejectedCloudSession(error)) {
-      if (!usePrinterConnectionStore.getState().updateCloudTokens(expected, expected.printhost_apikey!, expected.cloud_refresh_token))
-        throw new DOMException('Session superseded', 'AbortError');
-      // A rotated token may itself have been rejected by the next read-only endpoint.
-      usePrinterConnectionStore.getState().rejectPrusaSession(expected);
-    }
+    if (rejectedCloudSession(error)) rejectSignIn(credentials);
     throw error;
   }
 }
 
 export function applyCloudSession(draft: PhysicalPrinter, session: CloudSession): PhysicalPrinter {
   const source = session.credentials;
-  const sameConnection = source.id === draft.id || ((source.id === 'prusa-account-session' || source.id === 'snapmaker-account-session') &&
-    samePrusaScope(source, draft) && (!draft.cloud_account || source.cloud_account === draft.cloud_account));
+  const sameConnection = source.id === draft.id;
   const serial = draft.serial ?? (sameConnection ? source.serial : undefined);
   const deviceId = draft.cloud_device_id ?? (sameConnection ? source.cloud_device_id : undefined);
   const prusaPrinter = session.provider === 'prusaconnect' ? session.data.printers.find(p => p.uuid === deviceId) : undefined;

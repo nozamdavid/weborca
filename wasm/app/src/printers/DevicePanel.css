@@ -363,6 +363,17 @@
   flex-direction: column;
   gap: 10px;
 }
+/* Beside the heading, so that the buttons stay where they are under the pointer. */
+.device-control-waiting {
+  margin-left: 6px;
+  letter-spacing: normal;
+  text-transform: none;
+}
+#device-controls[data-waiting="true"] .btn-secondary:not(#control-cancel),
+#device-controls[data-waiting="stop"] .btn-secondary {
+  opacity: 0.6;
+  cursor: progress;
+}
 .device-control-error {
   background: color-mix(in srgb, var(--danger-fg) 8%, var(--surface-2));
   border: 1px solid var(--danger-border);

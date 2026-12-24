@@ -31,7 +31,7 @@ export const StepImportModal: React.FC = () => {
   const handleImport = async () => {
     setStepImportState(null);
     try {
-      await importModelFile(file, { linearDeflection, angleDeflection });
+      await importModelFile(file, { linearDeflection, angleDeflection }, false, { target: stepImportState.target });
     } finally {
       stepImportState.onComplete?.();
     }
@@ -42,12 +42,13 @@ export const StepImportModal: React.FC = () => {
       <div className="modal-content ds-dialog">
         <h3>{t("STEP Import Options")}</h3>
         <p>
-          {t("Smaller linear and angular deflections result in higher-quality transformations but increase the\n          processing time for")}<strong>{file.name}</strong>.
+          {t("Smaller linear and angular deflections result in higher-quality transformations but increase the\n          processing time for")}{' '}<strong>{file.name}</strong>.
         </p>
 
         <div className="form-group" style={{ marginBottom: '12px' }}>
-          <label>{t("Linear Deflection (mm)")}</label>
+          <label htmlFor="step-linear-deflection">{t("Linear Deflection (mm)")}</label>
           <input
+            id="step-linear-deflection"
             type="number"
             step="0.001"
             min={LINEAR.min}
@@ -60,8 +61,9 @@ export const StepImportModal: React.FC = () => {
         </div>
 
         <div className="form-group" style={{ marginBottom: '24px' }}>
-          <label>{t("Angle Deflection")}</label>
+          <label htmlFor="step-angle-deflection">{t("Angle Deflection")}</label>
           <input
+            id="step-angle-deflection"
             type="number"
             step="0.01"
             min={ANGLE.min}

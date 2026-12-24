@@ -35,12 +35,13 @@ interface SlotFilamentStat {
 export function parseFilamentStats(
   gcodeBytes: Uint8Array | undefined,
   selectedFilaments: string[],
-  currentConfig: Record<string, string>
+  currentConfig: Record<string, string>,
+  // An opened G-code file's own filaments, which replace the project's.
+  fileFilaments?: { names: string[]; colors: string[] }
 ): SlotFilamentStat[] {
-  if (!selectedFilaments?.length) return [];
+  if (!fileFilaments && !selectedFilaments?.length) return [];
 
-  const rawColors = (currentConfig['filament_colour'] || '')
-    .split(';')
+  const rawColors = (fileFilaments?.colors ?? (currentConfig['filament_colour'] || '').split(';'))
     .map((c) => c.trim())
     .map((c) => {
       if (!c) return '';
@@ -66,7 +67,12 @@ export function parseFilamentStats(
     }
   }
 
-  return selectedFilaments.map((name, idx) => {
+  // The footer writes one column per physical slot, with zeros for the unused ones.
+  const names = fileFilaments
+    ? Array.from({ length: Math.max(mmValues.length, gValues.length) }, (_, idx) => fileFilaments.names[idx] ?? '')
+    : selectedFilaments;
+
+  return names.map((name, idx) => {
     return {
       slot: idx + 1,
       name,
@@ -101,12 +107,14 @@ export const SliceStatsPanel: React.FC = () => {
   const sliceResult = useAppStore((s) => s.sliceResult);
   const selectedFilaments = useAppStore((s) => s.selectedFilaments);
   const currentConfig = useAppStore((s) => s.currentConfig);
+  const imported = /\.(gcode|gco|bgcode)$/i.test(modelFile?.name ?? '');
+  const fileFilaments = imported ? stats?.fileFilaments : undefined;
 
   const [isBreakdownOpen, setIsBreakdownOpen] = useState(false);
 
   const filamentStats = useMemo(() => {
-    return parseFilamentStats(sliceResult?.gcode, selectedFilaments, currentConfig);
-  }, [sliceResult?.gcode, selectedFilaments, currentConfig]);
+    return parseFilamentStats(sliceResult?.gcode, selectedFilaments, currentConfig, fileFilaments);
+  }, [sliceResult?.gcode, selectedFilaments, currentConfig, fileFilaments]);
 
   const filamentCost = useMemo(() => parseFilamentCost(sliceResult?.gcode), [sliceResult?.gcode]);
 
@@ -177,6 +185,9 @@ export const SliceStatsPanel: React.FC = () => {
               <div className="ds-stat__value slicestats-panel__div-21" id="stat-filament-mm">
                 {filamentM}
               </div>
+              {stats.flushedMm !== undefined && (
+                <div className="slicestats-panel__flushed" id="stat-flushed-mm">{`${t('Flushed')} ${formatFilamentLength(stats.flushedMm)}`}</div>
+              )}
             </div>
 
             <div
@@ -186,6 +197,9 @@ export const SliceStatsPanel: React.FC = () => {
               <div className="ds-stat__value slicestats-panel__div-21" id="stat-filament-g">
                 {filamentG}
               </div>
+              {stats.flushedG !== undefined && (
+                <div className="slicestats-panel__flushed" id="stat-flushed-g">{`${t('Flushed')} ${stats.flushedG.toFixed(2)} g`}</div>
+              )}
             </div>
           </div>
 
@@ -286,17 +300,18 @@ export const SliceStatsPanel: React.FC = () => {
                 {t("Send to Printer")}</button>
             </div>
           )}
-          <SendToPrinterDialog 
-             getGcode={() => {
-               const result = useAppStore.getState().sliceResult;
-               const activeIdx = usePlatesStore.getState().activePlateIndex;
-               if (!result || result.plateIndex !== activeIdx) return null;
-               return result.gcode;
-             }}
-             defaultFilename={downloadFileName}
-          />
         </>
       )}
+      {/* Outside the block above: minimizing the statistics keeps a running transfer on screen. */}
+      <SendToPrinterDialog
+        getGcode={() => {
+          const result = useAppStore.getState().sliceResult;
+          const activeIdx = usePlatesStore.getState().activePlateIndex;
+          if (!result || result.plateIndex !== activeIdx) return null;
+          return result.gcode;
+        }}
+        defaultFilename={downloadFileName}
+      />
     </div>
   );
 };

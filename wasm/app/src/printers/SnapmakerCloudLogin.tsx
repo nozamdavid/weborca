@@ -4,6 +4,7 @@ import { MobileSelect } from '../mobile/MobileSelect';
 import { useTranslation } from '../i18n';
 import type { PhysicalPrinter } from './types';
 import { loginSnapmaker, readSnapmakerSession, sendSnapmakerCode, type SnapmakerDevice, type SnapmakerSession } from './snapmakerCloud';
+import { onRenewal } from './connectionStore';
 import './SnapmakerCloudLogin.css';
 
 interface Props {
@@ -24,9 +25,11 @@ export function SnapmakerCloudLogin({ target, initialSession, selectedDeviceId, 
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [notice, setNotice] = useState('');
-  const credentials = useRef<PhysicalPrinter | undefined>(initialSession ? target : undefined);
+  // Not saved yet, so it has no id: the one saved for this printer must not take its place.
+  const credentials = useRef<PhysicalPrinter | undefined>(initialSession ? { ...target, id: '' } : undefined);
   const active = useRef<AbortController>();
   useEffect(() => () => active.current?.abort(), []);
+  useEffect(() => onRenewal(renew => { credentials.current &&= renew(credentials.current); }), []);
   const run = async (action: 'login' | 'code' | 'retry') => {
     active.current?.abort();
     const controller = new AbortController();
@@ -44,16 +47,12 @@ export function SnapmakerCloudLogin({ target, initialSession, selectedDeviceId, 
         credentials.current = source;
         setSecret('');
         onCredentials(source);
-        const validated = await readSnapmakerSession(source, controller.signal, tokens => {
-          const rotated = { ...source, printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token };
-          credentials.current = rotated;
-          onCredentials(rotated);
-        });
+        const validated = await readSnapmakerSession(source, controller.signal);
         controller.signal.throwIfAborted();
-        credentials.current = validated.credentials;
-        setSession(validated.data);
-        onCredentials(validated.credentials);
-        onValidatedDevices(validated.data.devices);
+        credentials.current = source;
+        setSession(validated);
+        onCredentials(source);
+        onValidatedDevices(validated.devices);
       }
     } catch (error) {
       if (controller.signal.aborted) return;

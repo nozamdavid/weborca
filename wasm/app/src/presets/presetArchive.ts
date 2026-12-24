@@ -8,9 +8,14 @@
  * - Conflict resolution and system preset immutability preservation
  */
 
-import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
-import type { UserPreset, PresetKind } from './types';
+import { zipSync, strToU8, strFromU8 } from 'fflate';
+import type { UserPreset, PresetKind, PresetBundle } from './types';
 import { parsePreset } from '../engine/orcaEngine';
+import { correctLists, isList, listItems, listText, unescapeText } from '../orcaCloud/codec';
+import { unzipFiles } from '../shell/archiveModels';
+import { useAppStore } from '../store/appStore';
+import { normalizePersistedOptions } from './compatiblePresets';
+import { standalonePreset } from './effectivePreset';
 import { validatePresetBundle, BUNDLE_FORMAT, BUNDLE_BOUNDARY_NOTE } from './presetBundle';
 
 export const SENSITIVE_PRINTER_KEYS = new Set([
@@ -23,7 +28,8 @@ export const SENSITIVE_PRINTER_KEYS = new Set([
   'printhost_port'
 ]);
 
-
+/** Everyone's own export has to come back in, so this is far above the number of presets people have. */
+const MAX_PRESETS = 2000;
 
 export const METADATA_KEYS = new Set([
   'name', 'type', 'from', 'version', 'setting_id', 'filament_id',
@@ -41,70 +47,161 @@ async function loadPresetValues(format: 'json' | 'ini', text: string): Promise<R
 const toIni = (values: Record<string, string>) =>
   Object.entries(values).map(([k, v]) => `${k} = ${v}`).join('\n');
 
+/** Desktop's JSON loader takes the value of a one-text option as it is, and that of any other option as option text. */
+function plainTexts<T extends Record<string, unknown>>(values: T): T {
+  const { configDefs } = useAppStore.getState();
+  const plain = (key: string, value: unknown) => typeof value === 'string' && configDefs[key]?.type === 'string' &&
+    key !== 'bed_custom_texture' && key !== 'bed_custom_model' ? unescapeText(value) : value;
+  return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, plain(key, value)])) as T;
+}
+
+/** The app's exports had no settings id at first, and held every value as option text. */
+const isEarlierExport = (obj: any) => obj?.from === 'User' && obj.version === '1.0.0.0' && ['machine', 'process', 'filament'].includes(obj.type) &&
+  !obj.printer_settings_id && !obj.print_settings_id && !obj.filament_settings_id;
 
 /**
- * Parses a single desktop preset JSON string into a UserPreset.
+ * Desktop names a preset inside a bundle `_local/<bundle>/<name>` or `_subscribed/<bundle>/<name>`. A preset that has such
+ * a name itself, as in the app's earlier exports, is the parent that is meant.
  */
-export async function parseSingleDesktopPresetJson(content: string, filenameHint = ''): Promise<UserPreset> {
+function desktopPresets(presets: UserPreset[]) {
+  const known = new Set([...presets, ...useAppStore.getState().userPresets].map((p) => `${p.kind}/${p.name}`));
+  return {
+    kind: 'parsed-presets' as const,
+    presets: presets.map((p) => known.has(`${p.kind}/${p.inherits}`) ? p
+      : { ...p, inherits: p.inherits.replace(/^_(local|subscribed)\/[^/]+\//, '') })
+  };
+}
+
+const presetTypes: Record<string, PresetKind> = { machine: 'printer', printer: 'printer', filament: 'filament', process: 'process', print: 'process' };
+
+/** The kind of a preset, which only its type or settings id says for certain. */
+function presetKind(obj: Record<string, unknown>): { kind: PresetKind; certain: boolean } {
+  if (typeof obj.type === 'string') {
+    const kind = presetTypes[obj.type.toLowerCase()];
+    if (!kind) throw new Error(`"${obj.type}" is not a type of preset`);
+    return { kind, certain: true };
+  }
+  if (obj.printer_settings_id) return { kind: 'printer', certain: true };
+  if (obj.filament_settings_id) return { kind: 'filament', certain: true };
+  if (obj.print_settings_id) return { kind: 'process', certain: true };
+  if (obj.nozzle_diameter || obj.printable_height || obj.printer_model) return { kind: 'printer', certain: false };
+  if (obj.filament_flow_ratio || obj.filament_type || obj.nozzle_temperature) return { kind: 'filament', certain: false };
+  return { kind: 'process', certain: false };
+}
+
+/** A preset as its file has it. */
+interface Draft {
+  file: string;
+  name: string;
+  kind: PresetKind;
+  /** Whether the file says that this is a preset. */
+  certain: boolean;
+  inherits: string;
+  fields: Record<string, unknown>;
+  /** What the engine's loader gets. */
+  format: 'json' | 'ini';
+  text: string;
+}
+const invalidPreset = ({ file, name }: Pick<Draft, 'file' | 'name'>, err: any) =>
+  new Error(`${file && `${file}: `}"${name}" is not a valid preset: ${err.message || String(err)}`);
+
+function checkFields(obj: Record<string, unknown>) {
+  const { configDefs } = useAppStore.getState();
+  for (const [key, value] of Object.entries(obj)) {
+    const text = typeof value === 'string';
+    if (['name', 'type', 'inherits', 'from', 'version'].includes(key) ? !text
+      : key in configDefs && !text && !(Array.isArray(value) && value.every((item) => typeof item === 'string')))
+      throw new Error(`"${key}" is not a text or a list of texts`);
+  }
+}
+
+/** The loader takes what it can read of a value, and the import would then overwrite a preset with something else. */
+async function checkSettings(fields: Record<string, unknown>) {
+  const { configDefs } = useAppStore.getState();
+  const settings = Object.entries(fields).filter(([key]) => !METADATA_KEYS.has(key));
+  const options: Record<string, string> = {};
+  let known = !settings.length;
+  for (const [key, value] of settings) {
+    const type = configDefs[key]?.type;
+    if (type && !type.endsWith('s') && Array.isArray(value) && value.length !== 1) throw new Error(`"${key}" has ${value.length} values instead of one`);
+    const text = isList(value) ? listText(value, type) : value;
+    if (type === 'string' || (type && Array.isArray(value) && !value.length)) known = true;
+    // Vendors write temperatures like 59.8 for a whole number. The loader cuts them.
+    else if (typeof text === 'string') options[key] = type?.startsWith('int') ? text.replace(/(\d)\.\d+/g, '$1') : text;
+  }
+  if (Object.keys(await normalizePersistedOptions(options)).length) known = true;
+  if (!known) throw new Error(`it has no settings that are known here, only ${settings.slice(0, 5).map(([key]) => key).join(', ')}`);
+}
+
+async function loadDraft(draft: Draft): Promise<UserPreset> {
+  const { name, kind, certain, inherits, fields, format, text } = draft;
+  try {
+    await checkSettings(fields);
+    const values = await loadPresetValues(format, text);
+    if (!certain && !inherits && !Object.keys(values).length) throw new Error('it has no settings');
+    return { name, kind, inherits, values };
+  } catch (err: any) {
+    throw invalidPreset(draft, err);
+  }
+}
+
+/** Does `work` for a few items at a time. */
+async function mapInParts<T, R>(items: T[], work: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += 8) results.push(...await Promise.all(items.slice(i, i + 8).map(work)));
+  return results;
+}
+
+function loadDrafts(drafts: Draft[]): Promise<UserPreset[]> {
+  if (drafts.length > MAX_PRESETS) throw new Error(`An import can have up to ${MAX_PRESETS} presets, and this one has ${drafts.length}`);
+  return mapInParts(drafts, loadDraft);
+}
+
+/**
+ * Reads a single desktop preset JSON string.
+ */
+function readPresetJson(content: string, file = ''): Draft {
   let obj: any;
   try {
     obj = JSON.parse(content);
   } catch (err: any) {
-    throw new Error(`Malformed preset JSON: ${err.message || String(err)}`);
+    throw new Error(`Malformed preset JSON${file && ` in ${file}`}: ${err.message || String(err)}`);
   }
 
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-    throw new Error('Malformed preset JSON: root must be an object');
+    throw new Error(`Malformed preset JSON${file && ` in ${file}`}: root must be an object`);
   }
 
   const nameCandidate = obj.name || obj.printer_settings_id || obj.filament_settings_id || obj.print_settings_id;
   const name = typeof nameCandidate === 'string' && nameCandidate.trim()
     ? nameCandidate.trim()
-    : filenameHint.replace(/\.[^/.]+$/, '').trim();
+    : file.replace(/\.[^/.]+$/, '').trim();
 
   if (!name) {
     throw new Error('Preset JSON is missing required "name"');
   }
 
-  // Determine kind
-  let kind: PresetKind = 'process';
-  const rawType = typeof obj.type === 'string' ? obj.type.toLowerCase() : '';
-
-  if (rawType === 'machine' || rawType === 'printer' || obj.printer_settings_id) {
-    kind = 'printer';
-  } else if (rawType === 'filament' || obj.filament_settings_id) {
-    kind = 'filament';
-  } else if (rawType === 'process' || rawType === 'print' || obj.print_settings_id) {
-    kind = 'process';
-  } else if (obj.nozzle_diameter || obj.printable_height || obj.printer_model) {
-    kind = 'printer';
-  } else if (obj.filament_flow_ratio || obj.filament_type || obj.nozzle_temperature) {
-    kind = 'filament';
+  try {
+    checkFields(obj);
+    return { file, name, ...presetKind(obj), inherits: (obj.inherits ?? '').trim(), fields: obj, format: 'json',
+      text: isEarlierExport(obj) ? JSON.stringify(plainTexts(obj)) : content };
+  } catch (err: any) {
+    throw invalidPreset({ file, name }, err);
   }
-
-  const inherits = typeof obj.inherits === 'string' ? obj.inherits.trim() : '';
-
-  return {
-    name,
-    kind,
-    inherits,
-    values: await loadPresetValues('json', content)
-  };
 }
 
 /**
- * Parses a desktop preset INI string into UserPreset array.
+ * Reads the presets of a desktop INI string.
  */
-export async function parseDesktopPresetIni(content: string, filenameHint = ''): Promise<UserPreset[]> {
+function readPresetIni(content: string, file = ''): Draft[] {
   const lines = content.split(/\r?\n/);
-  const defaultBaseName = filenameHint.replace(/\.[^/.]+$/, '').trim();
+  const defaultBaseName = file.replace(/\.[^/.]+$/, '').trim();
 
-  interface Section {
-    name: string;
-    kind: PresetKind;
-    inherits: string;
-    rawValues: Record<string, string>;
-  }
+  type Section = Pick<Draft, 'name' | 'kind' | 'certain' | 'inherits'> & { fields: Record<string, string> };
+  const draft = (section: Section): Draft => {
+    if (!section.name) throw new Error(`${file && `${file}: `}A preset has no name`);
+    return { ...section, file, format: 'ini', text: toIni(section.fields) };
+  };
 
   const sections: Section[] = [];
   let currentSection: Section | null = null;
@@ -119,27 +216,18 @@ export async function parseDesktopPresetIni(content: string, filenameHint = ''):
     const sectionMatch = trimmed.match(/^\[([^\]]+)\]$/);
     if (sectionMatch) {
       const header = sectionMatch[1].trim();
-      let kind: PresetKind = 'process';
-      let secName = defaultBaseName || header;
-
-      if (header.startsWith('print:')) {
-        kind = 'process';
-        secName = header.substring('print:'.length).trim();
-      } else if (header.startsWith('filament:')) {
-        kind = 'filament';
-        secName = header.substring('filament:'.length).trim();
-      } else if (header.startsWith('printer:')) {
-        kind = 'printer';
-        secName = header.substring('printer:'.length).trim();
-      } else if (header === 'presets') {
+      if (header === 'presets') {
+        // The names that were selected.
+        currentSection = null;
         continue;
       }
-
+      const [, type, ownName] = header.match(/^(print|filament|printer):(.*)$/) ?? [];
       currentSection = {
-        name: secName,
-        kind,
+        name: type ? ownName.trim() : defaultBaseName || header,
+        kind: type ? presetTypes[type] : 'process',
+        certain: !!type,
         inherits: '',
-        rawValues: {}
+        fields: {}
       };
       sections.push(currentSection);
       continue;
@@ -155,194 +243,142 @@ export async function parseDesktopPresetIni(content: string, filenameHint = ''):
       if (key === 'inherits') {
         currentSection.inherits = val;
       } else {
-        currentSection.rawValues[key] = val;
+        currentSection.fields[key] = val;
       }
     } else {
       flatValues[key] = val;
     }
   }
 
-  if (sections.length > 0) {
-    return await Promise.all(sections.map(async (sec) => ({
-      name: sec.name,
-      kind: sec.kind,
-      inherits: sec.inherits,
-      values: await loadPresetValues('ini', toIni(sec.rawValues))
-    })));
-  }
+  if (sections.length > 0) return sections.map(draft);
 
   // Handle flat INI (single preset)
-  let kind: PresetKind = 'process';
-  let name = defaultBaseName;
-
-  if (flatValues['printer_settings_id']) {
-    kind = 'printer';
-    name = flatValues['printer_settings_id'];
-  } else if (flatValues['filament_settings_id']) {
-    kind = 'filament';
-    name = flatValues['filament_settings_id'];
-  } else if (flatValues['print_settings_id']) {
-    kind = 'process';
-    name = flatValues['print_settings_id'];
-  }
-
-  if (!name) {
-    name = 'Imported Preset';
-  }
-
-  return [
-    {
-      name,
-      kind,
-      inherits: flatValues['inherits'] || '',
-      values: await loadPresetValues('ini', toIni(flatValues))
-    }
-  ];
+  return [draft({
+    ...presetKind(flatValues),
+    name: flatValues.printer_settings_id || flatValues.filament_settings_id || flatValues.print_settings_id || defaultBaseName || 'Imported Preset',
+    inherits: flatValues.inherits || '',
+    fields: flatValues
+  })];
 }
 
 /**
  * Extracts and parses presets from a native OrcaSlicer preset zip archive (.orca_printer, .orca_filament, .zip).
  */
-export async function parseDesktopArchive(data: Uint8Array): Promise<{ presets: UserPreset[]; bundleStructure?: any }> {
-  let unzipped: Record<string, Uint8Array>;
+async function parseDesktopArchive(data: Uint8Array): Promise<UserPreset[]> {
+  let files: [path: string, bytes: Uint8Array][];
   try {
-    unzipped = unzipSync(data);
+    files = await unzipFiles(data, (path) => /\.(json|ini)$/i.test(path) && !path.includes('__MACOSX/'), MAX_PRESETS, 'preset');
   } catch (err: any) {
-    throw new Error(`Malformed preset archive: invalid zip format (${err.message || String(err)})`);
+    throw new Error(`Malformed preset archive: ${err.message || String(err)}`);
   }
 
-  const fileKeys = Object.keys(unzipped);
-  if (fileKeys.length === 0) {
-    throw new Error('Malformed preset archive: archive is empty');
-  }
-
-  let bundleStructure: any = null;
-  const structureFile = fileKeys.find((k) => k.endsWith('bundle_structure.json'));
-  if (structureFile) {
-    try {
-      const text = strFromU8(unzipped[structureFile]);
-      bundleStructure = JSON.parse(text);
-    } catch (_) {
-      // Ignored if bundle structure json has issues, proceed to extract presets
+  const drafts: Draft[] = [];
+  for (const [path, bytes] of files) {
+    if (bytes.length === 0) continue;
+    const baseName = path.split(/[\\/]/).pop()!;
+    const text = strFromU8(bytes);
+    if (baseName === 'bundle_structure.json' || baseName === 'bundle_metadata.json') {
+      // Earlier exports of the app named the file after the preset, so this may be one.
+      let isPreset = false;
+      try { isPreset = isEarlierExport(JSON.parse(text)); } catch { /* Not needed to read the presets. */ }
+      if (!isPreset) continue;
     }
+    drafts.push(.../\.json$/i.test(path) ? [readPresetJson(text, baseName)] : readPresetIni(text, baseName));
   }
 
-  const presets: UserPreset[] = [];
-
-  for (const filePath of fileKeys) {
-    // Skip directories, OSX metadata, and bundle_structure.json
-    if (
-      filePath.endsWith('/') ||
-      filePath.includes('__MACOSX/') ||
-      filePath.endsWith('bundle_structure.json') ||
-      filePath.endsWith('bundle_metadata.json')
-    ) {
-      continue;
-    }
-
-    const bytes = unzipped[filePath];
-    if (!bytes || bytes.length === 0) continue;
-
-    const baseName = filePath.split(/[\\/]/).pop() || filePath;
-
-    if (filePath.toLowerCase().endsWith('.json')) {
-      const text = strFromU8(bytes);
-      const preset = await parseSingleDesktopPresetJson(text, baseName);
-      presets.push(preset);
-    } else if (filePath.toLowerCase().endsWith('.ini')) {
-      const text = strFromU8(bytes);
-      const inis = await parseDesktopPresetIni(text, baseName);
-      presets.push(...inis);
-    }
-  }
-
-  if (presets.length === 0) {
+  if (drafts.length === 0) {
     throw new Error('Malformed preset archive: no valid preset files found');
   }
 
-  return { presets, bundleStructure };
+  // Desktop's filament bundles repeat a filament for every vendor it is made for.
+  return [...new Map((await loadDrafts(drafts)).map((preset) => [JSON.stringify(preset), preset])).values()];
+}
+
+/** The app's own bundle holds option text, in earlier versions with every list joined by ";". */
+async function webBundle(raw: unknown): Promise<{ kind: 'web-bundle'; bundle: PresetBundle }> {
+  const validated = validatePresetBundle(raw);
+  if (!validated.valid) throw new Error(validated.error);
+  const { configDefs } = useAppStore.getState();
+  const presets = correctLists(validated.bundle.presets, configDefs);
+  await mapInParts(presets, ({ name, values }) => checkSettings(values).catch((err) => { throw invalidPreset({ file: '', name }, err); }));
+  return { kind: 'web-bundle', bundle: { ...validated.bundle, presets } };
 }
 
 /**
- * Exports a printer preset bundle archive (.orca_printer) matching desktop OrcaSlicer layout.
+ * The names the user's presets have in every export. Desktop stores a preset in a file with its name, so that loses the
+ * characters a file name cannot have. The file is `<name>.json`, or `<name>` if that ends in .json already.
+ */
+function exportNames(users: UserPreset[]) {
+  const safe = (name: string) => /^\.+$/.test(name) ? '-' : name.replace(/[<>:"/\\|?*]/g, '-');
+  const file = (kind: PresetKind, name: string) => `${kind}/${/\.json$/i.test(name) ? name : `${name}.json`}`.toLowerCase();
+  const names = new Map<string, string>();
+  const taken = new Set<string>();
+  // A name that is fine as it is stays, whatever comes before it.
+  const changed = (p: UserPreset) => Number(safe(p.name) !== p.name);
+  for (const { kind, name } of [...users].sort((a, b) => changed(a) - changed(b))) {
+    let free = safe(name);
+    for (let n = 2; taken.has(file(kind, free)); n++) free = `${safe(name)} (${n})`;
+    taken.add(file(kind, free));
+    names.set(`${kind}/${name}`, free);
+  }
+  return (kind: PresetKind, name: string) => names.get(`${kind}/${name}`) ?? name;
+}
+
+/**
+ * The files of an archive. Their names are numbers because desktop extracts all folders into one. A base has to be a
+ * system preset, as desktop finds no other after a restart: the values of a user base are written along.
+ */
+function presetFiles(presets: UserPreset[], users: UserPreset[], folder?: string) {
+  const exportName = exportNames(users);
+  return presets.map(({ kind, name: ownName }, index) => {
+    const name = exportName(kind, ownName);
+    const { inherits, values } = standalonePreset(kind, ownName, users);
+    // Connection details stay out, as in ExportConfigsDialog::earse_preset_fields_for_safe.
+    const safeValues = Object.fromEntries(Object.entries(values).filter(([k]) => kind !== 'printer' || !SENSITIVE_PRINTER_KEYS.has(k)));
+    for (const [key, listed] of [['compatible_printers', 'printer'], ['compatible_prints', 'process']] as const) {
+      if (safeValues[key]) safeValues[key] = listText(listItems(safeValues[key]).map((item) => exportName(listed, item)), 'strings');
+    }
+    const content = {
+      name,
+      type: kind === 'printer' ? 'machine' : kind,
+      from: 'User',
+      inherits,
+      version: '1.0.0.0',
+      ...plainTexts(safeValues),
+      // Desktop tells the kind of a preset by this option and skips a file without it.
+      ...(kind === 'printer' ? { printer_settings_id: name } : kind === 'process' ? { print_settings_id: name } : { filament_settings_id: [name] })
+    };
+    return { kind, name, path: `${folder ?? kind}/${index + 1}.json`, data: strToU8(JSON.stringify(content, null, 2)) };
+  });
+}
+
+const zipFiles = (files: { path: string; data: Uint8Array }[], bundleStructure?: object) => zipSync({
+  ...(bundleStructure && { 'bundle_structure.json': strToU8(JSON.stringify(bundleStructure, null, 2)) }),
+  ...Object.fromEntries(files.map((file) => [file.path, file.data]))
+});
+
+/**
+ * Exports a printer preset bundle archive (.orca_printer) matching desktop OrcaSlicer layout, with the filaments and
+ * processes that fit the printer.
  */
 export function exportDesktopPrinterBundle(
   printerPreset: UserPreset,
   allUserPresets: UserPreset[],
-  compatiblePresetNames?: Set<string> | string[]
+  compatible: { filament: string[]; process: string[] }
 ): Uint8Array {
-  const printerName = printerPreset.name;
-  const timestamp = Date.now();
-  const bundleId = `offline_${printerName}_${timestamp}`;
+  const fitting = (kind: 'filament' | 'process') => allUserPresets.filter((p) => p.kind === kind && compatible[kind].includes(p.name));
+  const files = presetFiles([printerPreset, ...fitting('filament'), ...fitting('process')], allUserPresets);
+  const paths = (kind: PresetKind) => files.filter((file) => file.kind === kind).map((file) => file.path);
 
-  const compatSet = compatiblePresetNames
-    ? (compatiblePresetNames instanceof Set ? compatiblePresetNames : new Set(compatiblePresetNames))
-    : null;
-
-  const relatedFilaments = allUserPresets.filter(
-    (p) => p.kind === 'filament' && (!compatSet || compatSet.has(p.name))
-  );
-  const relatedProcesses = allUserPresets.filter(
-    (p) => p.kind === 'process' && (!compatSet || compatSet.has(p.name))
-  );
-
-  const bundleStructure = {
+  return zipFiles(files, {
     version: '',
-    bundle_id: bundleId,
+    bundle_id: `offline_${files[0].name}_${Date.now()}`,
     bundle_type: 'printer config bundle',
-    printer_preset_name: printerName,
-    printer_config: [`printer/${printerName}.json`],
-    filament_config: relatedFilaments.map((f) => `filament/${f.name}.json`),
-    process_config: relatedProcesses.map((p) => `process/${p.name}.json`)
-  };
-
-  // Safe printer values with print host keys erased
-  const safePrinterValues: Record<string, string> = {};
-  for (const [k, v] of Object.entries(printerPreset.values)) {
-    if (!SENSITIVE_PRINTER_KEYS.has(k)) {
-      safePrinterValues[k] = v;
-    }
-  }
-
-  const printerJson = {
-    name: printerName,
-    type: 'machine',
-    from: 'User',
-    inherits: printerPreset.inherits || '',
-    version: '1.0.0.0',
-    ...safePrinterValues
-  };
-
-  const zipFiles: Record<string, Uint8Array> = {
-    'bundle_structure.json': strToU8(JSON.stringify(bundleStructure, null, 2)),
-    [`printer/${printerName}.json`]: strToU8(JSON.stringify(printerJson, null, 2))
-  };
-
-  for (const fil of relatedFilaments) {
-    const filJson = {
-      name: fil.name,
-      type: 'filament',
-      from: 'User',
-      inherits: fil.inherits || '',
-      version: '1.0.0.0',
-      ...fil.values
-    };
-    zipFiles[`filament/${fil.name}.json`] = strToU8(JSON.stringify(filJson, null, 2));
-  }
-
-  for (const proc of relatedProcesses) {
-    const procJson = {
-      name: proc.name,
-      type: 'process',
-      from: 'User',
-      inherits: proc.inherits || '',
-      version: '1.0.0.0',
-      ...proc.values
-    };
-    zipFiles[`process/${proc.name}.json`] = strToU8(JSON.stringify(procJson, null, 2));
-  }
-
-  return zipSync(zipFiles);
+    printer_preset_name: files[0].name,
+    printer_config: paths('printer'),
+    filament_config: paths('filament'),
+    process_config: paths('process')
+  });
 }
 
 /**
@@ -352,36 +388,14 @@ export function exportDesktopFilamentBundle(
   filamentPreset: UserPreset,
   vendor = 'Custom'
 ): Uint8Array {
-  const filamentName = filamentPreset.name;
-  const timestamp = Date.now();
-  const bundleId = `offline_${filamentName}_${timestamp}`;
+  const files = presetFiles([filamentPreset], useAppStore.getState().userPresets, vendor);
 
-  const filamentRelPath = `${vendor}/${filamentName}.json`;
-  const bundleStructure = {
+  return zipFiles(files, {
     version: '',
-    bundle_id: bundleId,
+    bundle_id: `offline_${files[0].name}_${Date.now()}`,
     bundle_type: 'filament config bundle',
-    filament_name: filamentName,
-    printer_vendor: [
-      {
-        vendor,
-        filament_path: [filamentRelPath]
-      }
-    ]
-  };
-
-  const filJson = {
-    name: filamentName,
-    type: 'filament',
-    from: 'User',
-    inherits: filamentPreset.inherits || '',
-    version: '1.0.0.0',
-    ...filamentPreset.values
-  };
-
-  return zipSync({
-    'bundle_structure.json': strToU8(JSON.stringify(bundleStructure, null, 2)),
-    [filamentRelPath]: strToU8(JSON.stringify(filJson, null, 2))
+    filament_name: files[0].name,
+    printer_vendor: [{ vendor, filament_path: [files[0].path] }]
   });
 }
 
@@ -389,28 +403,7 @@ export function exportDesktopFilamentBundle(
  * Exports a general presets ZIP archive containing all given user presets.
  */
 export function exportDesktopPresetsZip(presets: UserPreset[]): Uint8Array {
-  const zipFiles: Record<string, Uint8Array> = {};
-
-  for (const p of presets) {
-    const safeValues: Record<string, string> = {};
-    for (const [k, v] of Object.entries(p.values)) {
-      if (p.kind === 'printer' && SENSITIVE_PRINTER_KEYS.has(k)) continue;
-      safeValues[k] = v;
-    }
-
-    const typeStr = p.kind === 'printer' ? 'machine' : p.kind === 'filament' ? 'filament' : 'process';
-    const jsonContent = {
-      name: p.name,
-      type: typeStr,
-      from: 'User',
-      inherits: p.inherits || '',
-      version: '1.0.0.0',
-      ...safeValues
-    };
-    zipFiles[`${p.name}.json`] = strToU8(JSON.stringify(jsonContent, null, 2));
-  }
-
-  return zipSync(zipFiles);
+  return zipFiles(presetFiles(presets, presets));
 }
 
 /**
@@ -423,8 +416,7 @@ export async function parsePresetsFromUniversalInput(
   // 1. Check for binary zip buffer
   if (rawInput instanceof Uint8Array || rawInput instanceof ArrayBuffer) {
     const bytes = rawInput instanceof ArrayBuffer ? new Uint8Array(rawInput) : rawInput;
-    const { presets } = await parseDesktopArchive(bytes);
-    return { kind: 'parsed-presets', presets };
+    return desktopPresets(await parseDesktopArchive(bytes));
   }
 
   // 2. Check for base64-encoded zip or raw PK zip string
@@ -446,8 +438,7 @@ export async function parsePresetsFromUniversalInput(
       } else {
         bytes = strToU8(trimmed);
       }
-      const { presets } = await parseDesktopArchive(bytes);
-      return { kind: 'parsed-presets', presets };
+      return desktopPresets(await parseDesktopArchive(bytes));
     }
 
     // JSON string detection
@@ -466,13 +457,7 @@ export async function parsePresetsFromUniversalInput(
       if (isJson) {
         // If it looks like a web bundle
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          if (parsed.format === BUNDLE_FORMAT) {
-            const validated = validatePresetBundle(parsed);
-            if (!validated.valid) {
-              throw new Error(validated.error);
-            }
-            return { kind: 'web-bundle', bundle: validated.bundle };
-          }
+          if (parsed.format === BUNDLE_FORMAT) return await webBundle(parsed);
 
           // If it specifies an explicit unsupported format, enforce boundary error
           if (parsed.format) {
@@ -486,25 +471,20 @@ export async function parsePresetsFromUniversalInput(
 
           // If it's a single desktop preset JSON
           if (parsed.name || parsed.type || parsed.inherits || parsed.printer_settings_id || parsed.print_settings_id || parsed.filament_settings_id) {
-            const single = await parseSingleDesktopPresetJson(trimmed);
-            return { kind: 'parsed-presets', presets: [single] };
+            return desktopPresets(await loadDrafts([readPresetJson(trimmed)]));
           }
         }
 
         // If array of presets
         if (Array.isArray(parsed)) {
-          const presets = await Promise.all(parsed.map((item, idx) => parseSingleDesktopPresetJson(JSON.stringify(item), `preset_${idx}`)));
-          return { kind: 'parsed-presets', presets };
+          return desktopPresets(await loadDrafts(parsed.map((item, idx) => readPresetJson(JSON.stringify(item), `preset_${idx}`))));
         }
       }
     }
 
     // Try INI parsing
     if (trimmed.includes('=') || trimmed.startsWith('[') || trimmed.startsWith(';')) {
-      const inis = await parseDesktopPresetIni(trimmed);
-      if (inis.length > 0) {
-        return { kind: 'parsed-presets', presets: inis };
-      }
+      return desktopPresets(await loadDrafts(readPresetIni(trimmed)));
     }
 
     throw new Error('Unsupported preset format: expected JSON bundle, desktop archive (.orca_printer/.orca_filament/.zip), or INI file.');
@@ -513,11 +493,7 @@ export async function parsePresetsFromUniversalInput(
   // 3. Object input
   if (rawInput && typeof rawInput === 'object') {
     const obj = rawInput as Record<string, any>;
-    if (obj.format === BUNDLE_FORMAT) {
-      const validated = validatePresetBundle(obj);
-      if (!validated.valid) throw new Error(validated.error);
-      return { kind: 'web-bundle', bundle: validated.bundle };
-    }
+    if (obj.format === BUNDLE_FORMAT) return await webBundle(obj);
     if (obj.format) {
       throw new Error(`Unsupported bundle format "${obj.format}". ${BUNDLE_BOUNDARY_NOTE}`);
     }
@@ -525,8 +501,7 @@ export async function parsePresetsFromUniversalInput(
       throw new Error(`Missing required bundle format identifier. ${BUNDLE_BOUNDARY_NOTE}`);
     }
     if (obj.name || obj.type || obj.inherits) {
-      const single = await parseSingleDesktopPresetJson(JSON.stringify(obj));
-      return { kind: 'parsed-presets', presets: [single] };
+      return desktopPresets(await loadDrafts([readPresetJson(JSON.stringify(obj))]));
     }
   }
 

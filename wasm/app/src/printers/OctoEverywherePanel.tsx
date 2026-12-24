@@ -1,12 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { confirmDialog } from '../components/ModalBackdrop';
-import { usePrinterConnectionStore } from './connectionStore';
+import { lastWritten, transferTo, usePrinterConnectionStore } from './connectionStore';
+import { checkStillValid, useMonitoredConfirm, type Moment } from './monitoredConfirm';
+import { useTranslation } from '../i18n';
 import { useMobile } from '../mobile/useMobile';
-import { OctoEverywhereApi, type OctoEverywhereCamera, type OctoEverywhereFile, type OctoEverywhereFileDetails, type OctoEverywhereStartOptions } from './octoEverywhere';
+import { OctoEverywhereApi, OctoEverywhereError, type OctoEverywhereCamera, type OctoEverywhereFile, type OctoEverywhereFileDetails, type OctoEverywhereStartOptions } from './octoEverywhere';
 import type { PhysicalPrinter, PrinterState } from './types';
 import { formatBytes, formatDuration } from './format';
 import { UploadProgress } from './UploadProgress';
 import './OctoEverywhere.css';
+
+/** Whether a failed request may have reached the printer all the same: its answer came too late or was lost. */
+const unanswered = (error: unknown) => !(error instanceof OctoEverywhereError) || [408, 600, 602].includes(error.code) || (error.code >= 500 && error.code < 600);
 
 const flatten = (files: OctoEverywhereFile[]): OctoEverywhereFile[] => files.flatMap(file => file.Type === 'folder' ? flatten(file.Children ?? []) : [file]);
 
@@ -18,6 +22,8 @@ export const OctoEverywherePanel: React.FC<{
   controls?: React.ReactNode;
 }> = ({ printer, state, cachedState, active, controls }) => {
   const mobile = useMobile();
+  const { t } = useTranslation();
+  const confirmation = useMonitoredConfirm();
   const adapter = usePrinterConnectionStore(s => s.activeApi);
   const connectionStatus = usePrinterConnectionStore(s => s.status);
   const api = adapter instanceof OctoEverywhereApi ? adapter : undefined;
@@ -84,14 +90,29 @@ export const OctoEverywherePanel: React.FC<{
     catch { if (generation === epoch.current) setMessage('OctoEverywhere could not complete this action. Check the connection, account limits and printer, then try again.'); }
     finally { if (generation === epoch.current) setBusy(false); }
   };
-  const confirm = async (title: string, message: string, label: string) =>
-    await confirmDialog({ title, message, confirmLabel: label, cancelLabel: 'Cancel' }) && isCurrent();
+  const confirm = async (title: string, message: string, label: string, moment?: Moment) => {
+    try { return await confirmation.ask(api, { title, message, confirmLabel: label, cancelLabel: 'Cancel' }, moment); }
+    catch (reason) { if (isCurrent()) setMessage((reason as Error).message); return false; }
+  };
+  const transferRunning = () => t('A file is already being sent to this printer, here or in another tab. Nothing was sent.');
+  /** Another file has taken this path. Takes back what was read and chosen of the one before, and says so. */
+  const dropFile = (written: string) => {
+    setFiles(files => files?.some(file => file.VirtualPath === written) ? undefined : files);
+    setDetails(details => details?.VirtualPath === written ? undefined : details);
+    setPath(chosen => chosen === written ? '' : chosen);
+    return t('The file was replaced on the printer. Refresh the files and choose it again.');
+  };
+  useEffect(() => usePrinterConnectionStore.subscribe(({ writtenFile }, before) => {
+    const written = writtenFile !== before.writtenFile && lastWritten(writtenFile, printer);
+    if (!written) return;
+    const text = dropFile(written);
+    if (written === path) setMessage(text);
+  }), [printer, path]); // eslint-disable-line react-hooks/exhaustive-deps
   const refresh = async (client: OctoEverywhereApi) => {
     const result = await client.listFiles(root);
     if (isCurrent()) setFiles(flatten(result));
   };
   const start = () => run(async client => {
-    if (!await confirm('Start print?', `Start ${path} on ${printer.name}? Check the build plate and loaded material.`, 'Start print')) return;
     const isBambu = printer.host_type === 'bambu' || printer.host_type === 'bambu-cloud';
     const startOptions: OctoEverywhereStartOptions = isBambu
       ? { UseAms: false, FlowCali: false, Timelapse: false, BedLeveling: false, VibrationCali: false, LayerInspect: false, ...options }
@@ -100,7 +121,37 @@ export const OctoEverywherePanel: React.FC<{
       if (!/^\d+(\s*,\s*\d+)*$/.test(mapping)) throw new Error('mapping');
       startOptions.AmsMapping = mapping.split(',').map(Number);
     }
-    await client.startFile(path, startOptions); setMessage('Print start requested.');
+    const generation = epoch.current;
+    // The app sends no other file to the printer from the question on until the command is answered.
+    const outcome = await transferTo(printer, async () => {
+      const { writtenFile } = usePrinterConnectionStore.getState();
+      const replaced = () => {
+        const now = usePrinterConnectionStore.getState().writtenFile;
+        return now !== writtenFile && lastWritten(now, printer) === path;
+      };
+      const moment: Moment = { seen: state, applies: now => now.state !== 'printing' && now.state !== 'paused' && !replaced() };
+      // Somebody else can replace the file too. This is what the user has seen of it, and then what the printer says before the question.
+      const known = [{ SizeBytes: files?.find(file => file.VirtualPath === path)?.SizeBytes }, details?.VirtualPath === path ? details : {}] as Partial<OctoEverywhereFileDetails>[];
+      const unchanged = async () => {
+        if (!client.capabilities.fileRoots.details.includes(path.split('/')[0])) return true;
+        const now = await client.getFileDetails(path);
+        const same = known.every(file => (['SizeBytes', 'ModifiedTimeSec'] as const).every(key => file[key] == null || now[key] == null || file[key] === now[key]));
+        known.push(now);
+        return same;
+      };
+      if (!await unchanged()) return dropFile(path);
+      // The panel can be gone by now, and nobody would see the question.
+      if (generation !== epoch.current) return '';
+      if (!await confirm('Start print?', `Start ${path} on ${printer.name}? Check the build plate and loaded material.`, 'Start print', moment))
+        return replaced() ? dropFile(path) : '';
+      if (!await unchanged()) return dropFile(path);
+      try { checkStillValid(client, moment); } catch (reason) { return (reason as Error).message; }
+      try { await client.startFile(path, startOptions); return 'Print start requested.'; } catch (error) {
+        if (!unanswered(error)) throw error;
+        return t('The print may already have started. Check the printer before choosing Print again.');
+      }
+    });
+    if (outcome !== '' && usePrinterConnectionStore.getState().selectedPrinterId === printer.id) setMessage(outcome ?? transferRunning());
   });
   const refreshCameras = () => run(async client => {
     const result = await client.listCameras();
@@ -165,6 +216,7 @@ export const OctoEverywherePanel: React.FC<{
   const bambu = printer.host_type === 'bambu' || printer.host_type === 'bambu-cloud';
   const progress = readings?.progress != null && Number.isFinite(readings.progress) ? Math.round(Math.min(1, Math.max(0, readings.progress)) * 100) : undefined;
   return <div className="oe-panel oe-remote" aria-label="OctoEverywhere remote tools" aria-busy={busy && uploadProgress === null}>
+    {confirmation.dialog}
     <div className="oe-dashboard">
     <section className="oe-job oe-surface" aria-label="Print status"><div className="oe-section-heading"><h4>Print status</h4><strong>{readings?.state ?? 'unknown'}</strong></div>
       <p className="oe-job-file">{readings?.file || 'No active file reported'}</p>
@@ -205,8 +257,8 @@ export const OctoEverywherePanel: React.FC<{
     </details>
     <div className="oe-live-controls">{controls}
     {caps?.lights && !!remote?.lights?.length && <section className="oe-surface" aria-label="Printer lights"><h4>Lights</h4>{remote.lights.map(light => <div className="oe-actions" key={light.Name}><span>{light.Name}: {light.On == null ? 'Unknown' : light.On ? 'On' : 'Off'}</span>
-      <button className="ds-btn" disabled={busy} onClick={() => run(client => client.setLight(light.Name, true))}>Turn on</button>
-      <button className="ds-btn" disabled={busy} onClick={() => run(client => client.setLight(light.Name, false))}>Turn off</button></div>)}</section>}
+      <button className="ds-btn" disabled={busy || connectionStatus !== 'online'} onClick={() => run(client => client.setLight(light.Name, true))}>Turn on</button>
+      <button className="ds-btn" disabled={busy || connectionStatus !== 'online'} onClick={() => run(client => client.setLight(light.Name, false))}>Turn off</button></div>)}</section>}
     </div>
     <details className="oe-limits"><summary>Connection limits</summary><dl>
       <dt>Upload</dt><dd>{limits?.MaxUploadFileSizeBytes == null ? 'Unknown' : formatBytes(limits.MaxUploadFileSizeBytes)}</dd>
@@ -265,7 +317,7 @@ export const OctoEverywherePanel: React.FC<{
         </dl>}
         {caps.fileRoots.upload.includes(root) && <label>Upload file only<input type="file" disabled={busy} onChange={event => {
           const file = event.target.files?.[0]; event.target.value = ''; if (!file) return;
-          void run(async client => {
+          const upload = async (client: OctoEverywhereApi) => {
             const controller = new AbortController();
             uploadController.current = controller;
             const generation = epoch.current;
@@ -290,7 +342,8 @@ export const OctoEverywherePanel: React.FC<{
             }
             if (controller.signal.aborted) return;
             await refresh(client);
-          });
+          };
+          void run(async client => { if (!await transferTo(printer, () => upload(client).then(() => true))) setMessage(transferRunning()); });
         }} /></label>}
         {uploadProgress !== null && <UploadProgress fraction={uploadProgress} waitForPrinter onCancel={() => uploadController.current?.abort()} />}
       </> : <p>Common file browsing and transfers are unavailable for this host or plugin. {printer.host_type === 'prusalink' ? 'You can start an existing printer path below when supported.' : 'Use the printer’s own app.'}</p>}
@@ -301,7 +354,7 @@ export const OctoEverywherePanel: React.FC<{
           <div className="oe-options"><label>Plate (optional)<input className="ds-input" type="number" min="1" value={options.Plate ?? ''} onChange={event => setOptions({ ...options, Plate: event.target.value ? Number(event.target.value) : undefined })} /></label>
             {(['UseAms', 'FlowCali', 'Timelapse', 'BedLeveling', 'VibrationCali', 'LayerInspect'] as const).map(key => <label key={key}><input type="checkbox" checked={options[key] ?? false} onChange={event => setOptions({ ...options, [key]: event.target.checked })} />{({ UseAms: 'Use AMS', FlowCali: 'Flow calibration', Timelapse: 'Timelapse', BedLeveling: 'Bed leveling', VibrationCali: 'Vibration calibration', LayerInspect: 'Layer inspection' })[key]}</label>)}
           </div><label>AMS mapping values (comma separated)<input className="ds-input" value={mapping} onChange={event => setMapping(event.target.value)} placeholder="Use reported material mapping values" /></label></>}
-        <button className="ds-btn" disabled={busy || !path.trim() || (bambu && !/\.3mf$/i.test(path))} onClick={start}>Start print…</button>
+        <button className="ds-btn" disabled={busy || state?.state === 'printing' || state?.state === 'paused' || !path.trim() || (bambu && !/\.3mf$/i.test(path))} onClick={start}>Start print…</button>
       </>}
     </details>
     <details className="oe-sharing"><summary>Sharing and notifications</summary>

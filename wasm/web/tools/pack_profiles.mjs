@@ -5,6 +5,8 @@
  *
  * Usage:
  *   node wasm/web/tools/pack_profiles.mjs <repoRoot> <outDir> [Vendor ...]
+ *
+ * Without vendor names it packs all of them and removes what an earlier pack left in <outDir>/profiles.
  */
 
 import fs from 'node:fs';
@@ -33,8 +35,30 @@ if (!fs.existsSync(profilesDir)) {
   process.exit(1);
 }
 
+const isVendorName = name => /^(?!\.\.?$)[^/\\]+$/.test(name);
+if (!specifiedVendors.every(isVendorName)) {
+  console.error(`Error: a vendor is the name of a folder in ${profilesDir}, without a path`);
+  process.exit(1);
+}
+
+// The pack overwrites and removes files, so neither the output nor a link in it may lead to files of someone else.
+function resolveLinks(target) {
+  return fs.existsSync(target) ? fs.realpathSync(target) : path.join(resolveLinks(path.dirname(target)), path.basename(target));
+}
+const [from, to] = [profilesDir, profilesOutDir].map(dir => resolveLinks(dir) + path.sep);
+if (from.startsWith(to) || to.startsWith(from)) {
+  console.error(`Error: ${profilesOutDir} overlaps the source profiles in ${profilesDir}; choose another output directory`);
+  process.exit(1);
+}
+
+const isLink = target => fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink();
+if (isLink(outDir) || isLink(profilesOutDir)
+  || (fs.existsSync(profilesOutDir) && fs.readdirSync(profilesOutDir, { recursive: true, withFileTypes: true }).some(entry => entry.isSymbolicLink()))) {
+  console.error(`Error: ${profilesOutDir} is a link or contains one; choose another output directory`);
+  process.exit(1);
+}
+
 fs.mkdirSync(profilesOutDir, { recursive: true });
-fs.mkdirSync(outDir, { recursive: true });
 
 function walkFiles(dir) {
   let results = [];
@@ -49,6 +73,21 @@ function walkFiles(dir) {
     }
   }
   return results;
+}
+
+// Tests and dev servers read these files while another process packs them again, so swap in finished files.
+const written = new Set();
+function replaceFile(target, write) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  write(`${target}.${process.pid}.tmp`);
+  fs.renameSync(`${target}.${process.pid}.tmp`, target);
+  written.add(target);
+}
+function writeText(target, text) {
+  replaceFile(target, temporary => fs.writeFileSync(temporary, text, 'utf8'));
+}
+function copyFile(source, target) {
+  replaceFile(target, temporary => fs.copyFileSync(source, temporary));
 }
 
 // Determine vendor list
@@ -69,7 +108,10 @@ if (specifiedVendors.length > 0) {
   vendorList.sort();
 }
 
-const indexEntries = [];
+const indexFile = path.join(profilesOutDir, 'index.json');
+const earlierEntries = fs.existsSync(indexFile) ? JSON.parse(fs.readFileSync(indexFile, 'utf8')) : [];
+// A pack of some vendors keeps the entries of the others.
+const indexEntries = specifiedVendors.length > 0 ? earlierEntries.filter(({ name }) => !vendorList.includes(name)) : [];
 
 // Pack each vendor
 for (const vendor of vendorList) {
@@ -92,8 +134,7 @@ for (const vendor of vendorList) {
     if (file.endsWith('.json')) bundle.files[relPath] = fs.readFileSync(file, 'utf8');
     else if (/\.(stl|svg|png|jpg|jpeg)$/i.test(file) && !file.endsWith('_cover.png')) {
       const assetPath = path.join(profilesOutDir, 'assets', relPath);
-      fs.mkdirSync(path.dirname(assetPath), { recursive: true });
-      fs.copyFileSync(file, assetPath);
+      copyFile(file, assetPath);
     }
   }
 
@@ -101,13 +142,12 @@ for (const vendor of vendorList) {
   const coversOut = path.join(profilesOutDir, 'covers', vendor);
   for (const file of subFiles) {
     if (!file.endsWith('_cover.png')) continue;
-    fs.mkdirSync(coversOut, { recursive: true });
-    fs.copyFileSync(file, path.join(coversOut, path.basename(file)));
+    copyFile(file, path.join(coversOut, path.basename(file)));
   }
 
   const bundleJson = JSON.stringify(bundle);
   const outFile = path.join(profilesOutDir, `${vendor}.json`);
-  fs.writeFileSync(outFile, bundleJson, 'utf8');
+  writeText(outFile, bundleJson);
 
   const byteLength = Buffer.byteLength(bundleJson, 'utf8');
   indexEntries.push({
@@ -119,7 +159,7 @@ for (const vendor of vendorList) {
 // Write profiles/index.json
 indexEntries.sort((a, b) => a.name.localeCompare(b.name));
 const indexJson = JSON.stringify(indexEntries, null, 2);
-fs.writeFileSync(path.join(profilesOutDir, 'index.json'), indexJson, 'utf8');
+writeText(indexFile, indexJson);
 
 // Pack resources (resources/info/**)
 const infoDir = path.join(resourcesDir, 'info');
@@ -135,8 +175,19 @@ for (const file of infoFiles) {
 }
 
 const resourcesJson = JSON.stringify(resourcesBundle);
-fs.writeFileSync(path.join(outDir, 'resources.json'), resourcesJson, 'utf8');
+writeText(path.join(outDir, 'resources.json'), resourcesJson);
 // Also write into profiles/ directory for flexible hosting
-fs.writeFileSync(path.join(profilesOutDir, 'resources.json'), resourcesJson, 'utf8');
+writeText(path.join(profilesOutDir, 'resources.json'), resourcesJson);
+
+// A vendor or picture that is gone from the source must not stay in a reused folder. The index of the earlier pack
+// tells which files it wrote. Anything else there belongs to someone else.
+if (specifiedVendors.length === 0) {
+  for (const vendor of earlierEntries.map(({ name }) => name).filter(isVendorName)) {
+    const pictures = ['covers', 'assets'].flatMap(folder => walkFiles(path.join(profilesOutDir, folder, vendor)));
+    for (const file of [path.join(profilesOutDir, `${vendor}.json`), ...pictures]) {
+      if (!written.has(file) && !file.endsWith('.tmp')) fs.rmSync(file, { force: true });
+    }
+  }
+}
 
 console.log(`Successfully packed ${vendorList.length} vendor(s) and resources bundle to ${outDir}`);

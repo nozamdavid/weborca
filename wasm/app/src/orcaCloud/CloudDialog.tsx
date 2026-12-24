@@ -4,8 +4,9 @@ import { Dialog } from "../components/Dialog";
 import { useTranslation } from '../i18n';
 import { useAppStore } from '../store/appStore';
 import { loadUserPresets } from '../presets/presetStorage';
+import { PresetCircleError } from '../presets/effectivePreset';
 import { useWizardStore } from '../wizard/wizardStore';
-import { type CloudAccount, type OAuthProvider } from './index';
+import { type CloudAccount, type CloudRecord, type OAuthProvider } from './index';
 import { checkCloudSession, cloudClient, cloudSync, setAutomaticSync, signOutCloud, useCloudAccount } from './account';
 import { SavedPrinterSelector } from '../printers/SavedPrinterSelector';
 import './cloud.css';
@@ -31,11 +32,6 @@ function AccountDialog() {
   const mounted = useRef(true);
   const expires = useRef(Date.now() + 300000);
   const accountId = status?.accountId;
-  const refreshChoices = async () => {
-    const userPresets = await loadUserPresets();
-    // Stored choices only: applying a preset would overwrite the open project.
-    useAppStore.setState({ userPresets });
-  };
   const refreshJournal = async () => {
     if (useCloudAccount.getState().status?.accountId) {
       const next = await cloudSync().snapshot();
@@ -78,7 +74,12 @@ function AccountDialog() {
     if (busy) return;
     setBusy(true); setMessage(''); useCloudAccount.setState({ working: true });
     try { const result = await work(); if (mounted.current) { await refreshJournal(); setMessage(typeof result === 'string' ? result : result === false ? 'Cloud operation canceled' : 'Cloud operation complete'); } }
-    catch { if (mounted.current) setMessage('Cloud operation failed'); }
+    catch (error) {
+      if (!mounted.current) return;
+      setMessage(error instanceof PresetCircleError
+        ? t("'{{name}}' would inherit from itself, so nothing was changed. Change its parent here or in the cloud, then try again.", { name: error.preset }) : 'Cloud operation failed');
+      await refreshJournal().catch(() => {});
+    }
     finally { useCloudAccount.setState({ working: false }); if (mounted.current) setBusy(false); }
   };
   const authenticated = async (work: () => Promise<void>) => {
@@ -86,7 +87,7 @@ function AccountDialog() {
     const next = await checkCloudSession();
     if (!before || next?.accountId !== before) throw new Error('Account changed');
     await work();
-    await refreshChoices();
+    await useAppStore.getState().applyUserPresets(await loadUserPresets());
   };
   const begin = (provider: OAuthProvider) => {
     // Open synchronously so browser popup policy does not block provider navigation.
@@ -104,9 +105,11 @@ function AccountDialog() {
       } catch (error) { tab?.close(); throw error; }
     });
   };
-  const resolve = (id: string, choice: 'use-cloud' | 'use-local' | 'copy') => void run(async () => {
+  const resolve = (shown: CloudRecord, choice: 'use-cloud' | 'use-local' | 'copy') => void run(async () => {
     if (!await confirmDialog({ title: t('Cloud resolve conflict'), message: t(choice === 'use-local' ? 'Cloud override consent' : 'Cloud replace consent'), confirmLabel: t('Confirm'), cancelLabel: t('Cancel') })) return false;
-    await authenticated(async () => { await cloudSync().resolve(id, choice, copyNames[id]); });
+    let resolved = false;
+    await authenticated(async () => { resolved = await cloudSync().resolve(shown, choice, copyNames[shown.id]); });
+    if (!resolved) return 'Cloud conflict changed';
   });
   return <Dialog id="orca-cloud-dialog" className="modal-backdrop cloud-backdrop" role="dialog" aria-modal="true" aria-labelledby="cloud-title" onClose={close}>
     <section className="cloud-dialog ds-dialog ds-dialog--lg">
@@ -152,7 +155,7 @@ function AccountDialog() {
               <p>{t(record.conflict ? 'Cloud conflict' : record.deleted ? 'Cloud pending deletion' : record.dirty ? 'Cloud pending upload' : 'Cloud saved')}</p>
               {record.conflict && <p>{t(record.conflict.server === null ? 'Cloud server deleted' : record.conflict.server.content ? 'Cloud server changed' : 'Cloud full pull needed')}</p>}
               {record.deleted && record.conflict && <p>{t('Cloud pending deletion')}</p>}
-              {record.conflict && <><div className="cloud-actions"><button disabled={busy} onClick={() => resolve(record.id, 'use-cloud')}>{t('Cloud use cloud')}</button><button disabled={busy || !status.presetWrites} onClick={() => resolve(record.id, 'use-local')}>{t('Cloud use local')}</button></div><label>{t('Cloud copy name')}<input value={copyNames[record.id] ?? ''} onChange={e => setCopyNames({ ...copyNames, [record.id]: e.target.value })} /></label><div className="cloud-actions"><button disabled={busy || !copyNames[record.id]?.trim()} onClick={() => resolve(record.id, 'copy')}>{t('Cloud keep copy')}</button></div></>}
+              {record.conflict && <><div className="cloud-actions"><button disabled={busy} onClick={() => resolve(record, 'use-cloud')}>{t('Cloud use cloud')}</button><button disabled={busy || !status.presetWrites} onClick={() => resolve(record, 'use-local')}>{t('Cloud use local')}</button></div><label>{t('Cloud copy name')}<input value={copyNames[record.id] ?? ''} onChange={e => setCopyNames({ ...copyNames, [record.id]: e.target.value })} /></label><div className="cloud-actions"><button disabled={busy || !copyNames[record.id]?.trim()} onClick={() => resolve(record, 'copy')}>{t('Cloud keep copy')}</button></div></>}
             </li>)}</ul>
             <details><summary>{t('Cloud offline profiles')}</summary><div className="cloud-actions"><button disabled={busy} onClick={() => void run(async () => {
               const profiles = await cloudSync().exportProfiles();

@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { usePrinterConnectionStore } from './connectionStore';
 import { formatBytes, formatDuration } from './format';
+import { gatewayFetch } from './gatewayFetch';
 import { parseHost } from './gatewayUrl';
 import type { PhysicalPrinter, PrinterState } from './types';
-import { confirmDialog } from '../components/ModalBackdrop';
+import { checkStillValid, useMonitoredConfirm, type Moment } from './monitoredConfirm';
 import { getCurrentPrinterApi, reconnectPrinterSession } from './session';
 import type { PrinterApi } from './types';
 import type { PrinterConnectionStatus } from './connectionStore';
@@ -50,7 +51,10 @@ const ControlsCard: React.FC<{ printer: PhysicalPrinter; state: PrinterState | n
   const remote = printer.octoeverywhere?.mode === 'remote';
   const caps = getEffectivePrinterCapabilities(printer, state ?? undefined);
   const commandApi = usePrinterConnectionStore(s => s.activeApi);
-  const [commandError, setCommandError] = useState<string | null>(null);
+  const commandError = usePrinterConnectionStore(s => s.commandError?.api === s.activeApi ? s.commandError?.text : undefined);
+  const waiting = usePrinterConnectionStore(s => s.waitingCommand?.api === s.activeApi ? s.waitingCommand : undefined);
+  // The command on its way, also right after a click, before the next render.
+  const inFlight = () => { const { waitingCommand } = usePrinterConnectionStore.getState(); return waitingCommand?.api === commandApi ? waitingCommand : undefined; };
   const [step, setStep] = useState<number>(10);
   const [extrudeAmount, setExtrudeAmount] = useState<number>(10);
   const [nozzleTarget, setNozzleTarget] = useState<string>('200');
@@ -59,6 +63,7 @@ const ControlsCard: React.FC<{ printer: PhysicalPrinter; state: PrinterState | n
   const [fanSpeed, setFanSpeed] = useState<number>(100);
   const [printSpeed, setPrintSpeed] = useState<number>(100);
   const [toolIndex, setToolIndex] = useState(0);
+  const confirmation = useMonitoredConfirm();
   const tools = state?.octoeverywhere?.materialSystem?.Tools?.filter(tool => tool.Index != null && Number.isInteger(tool.Index) && tool.Index >= 0);
 
   if (!caps || (!caps.home && !caps.jog && !caps.extrude && !caps.temps && !caps.fan && !caps.speed && !caps.job)) {
@@ -71,54 +76,84 @@ const ControlsCard: React.FC<{ printer: PhysicalPrinter; state: PrinterState | n
   const motionDisabled = !isOnline || isPrinting;
   const controlsDisabled = !isOnline;
 
-  const runCmd = async (fn: (api: PrinterApi) => Promise<void>) => {
+  const attempt = async (action: () => Promise<void>) => {
     try {
-      setCommandError(null);
-      const api = getCurrentPrinterApi();
-      if (!api || api !== commandApi) throw new Error('Printer connection changed. Try again.');
-      await fn(api);
+      usePrinterConnectionStore.setState({ commandError: null });
+      await action();
     } catch (err: any) {
-      setCommandError(err.message ?? String(err));
+      usePrinterConnectionStore.setState({ commandError: { api: commandApi, text: err.message ?? String(err) } });
     }
   };
-
-  const handleCancelPrint = async () => {
-    const ok = await confirmDialog({
-      title: t('Cancel print?'),
-      message: t('Are you sure you want to cancel the print?'),
-      confirmLabel: t('Cancel print'),
-      cancelLabel: t('Keep printing')
-    });
-    if (!ok) return;
-    await runCmd((api) => {
-      if (!api.cancelPrint) throw new Error('Cancel print not supported');
-      return api.cancelPrint();
-    });
+  /**
+   * Sends a command if it still fits what the printer is doing. A printer that has been quiet for a while is asked first.
+   * A stop goes ahead of a command that waits for that answer, which is then dropped.
+   */
+  const send = async (fn: (api: PrinterApi, check: () => void) => Promise<void>, moment: Moment, stop = false) => {
+    const api = getCurrentPrinterApi();
+    if (!api || api !== commandApi) throw new Error('Printer connection changed. Try again.');
+    const command = { api, stop };
+    usePrinterConnectionStore.setState({ waitingCommand: command });
+    const current = () => usePrinterConnectionStore.getState().waitingCommand === command;
+    const check = () => {
+      if (!current()) throw new Error('Replaced by another command.');
+      checkStillValid(api, moment);
+    };
+    try {
+      await api.refreshState?.();
+      check();
+      await fn(api, check);
+    } catch (reason) {
+      if (current()) throw reason;
+    } finally {
+      if (current()) usePrinterConnectionStore.setState({ waitingCommand: null });
+    }
   };
+  /** A button acts on the state it was pressed in. */
+  const runCmd = async (fn: (api: PrinterApi, check: () => void) => Promise<void>) => {
+    if (!inFlight()) await attempt(() => send(fn, { seen: state, applies: now => now.state === state?.state }));
+  };
+
+  /** Asks first. The action has to make sense all the time from the question until it is sent. */
+  const confirmCmd = (question: { title: string; message: string; confirmLabel: string; cancelLabel: string },
+    applies: Moment['applies'], fn: (api: PrinterApi, check: () => void) => Promise<void>, stop = false) => attempt(async () => {
+    const moment = { seen: state, applies };
+    if (await confirmation.ask(commandApi, question, moment)) await send(fn, moment, stop);
+  });
+
+  // Stopping a print does not wait for another command, only for a stop that is on its way.
+  const handleCancelPrint = () => inFlight()?.stop ? undefined : confirmCmd({
+    title: t('Cancel print?'),
+    message: t('Are you sure you want to cancel the print?'),
+    confirmLabel: t('Cancel print'),
+    cancelLabel: t('Keep printing')
+  }, now => now.state === 'printing' || now.state === 'paused', (api, check) => {
+    if (!api.cancelPrint) throw new Error('Cancel print not supported');
+    return api.cancelPrint(check);
+  }, true);
 
   const handleSetNozzleTemp = async (targetVal: number) => {
     if (!Number.isFinite(targetVal)) return;
     const clamped = Math.max(0, Math.min(remote ? 260 : 300, targetVal));
-    if (clamped > 260) {
-      const ok = await confirmDialog({
-        title: t('High temperature warning'),
-        message: t('Setting nozzle temperature above 260°C can degrade PTFE tubes and generate fumes. Proceed?'),
-        confirmLabel: t('Heat anyway'),
-        cancelLabel: t('Cancel')
-      });
-      if (!ok) return;
-    }
-    await runCmd((api) => {
+    const heat = (api: PrinterApi) => {
       if (!api.setTemperature) throw new Error('Set temperature not supported');
       return api.setTemperature('extruder', clamped, remote ? toolIndex : undefined);
-    });
+    };
+    if (clamped <= 260) await runCmd(heat);
+    else if (!inFlight()) await confirmCmd({
+      title: t('High temperature warning'),
+      message: t('Setting nozzle temperature above 260°C can degrade PTFE tubes and generate fumes. Proceed?'),
+      confirmLabel: t('Heat anyway'),
+      cancelLabel: t('Cancel')
+    }, now => now.state !== 'error', heat);
   };
 
   const hasChamber = state?.heaters.some((h) => h.kind === 'chamber');
 
   return (
-    <div className="device-card" id="device-controls" data-remote={remote}>
-      <h4>{t('Controls')}</h4>
+    <div className="device-card" id="device-controls" data-remote={remote}
+      data-waiting={!!waiting && (waiting.stop ? 'stop' : true)}>
+      {confirmation.dialog}
+      <h4>{t('Controls')} <span className="device-control-waiting" role="status">{waiting && t('Waiting for the printer...')}</span></h4>
       {remote && <p className="device-message">Remote temperature limits: tool 0–260 °C; bed and chamber 0–75 °C.</p>}
       {remote && !!tools?.length && (caps.extrude || caps.temps) && <label className="oe-panel">Tool
         <select className="ds-select" aria-label="Tool" value={toolIndex} onChange={event => setToolIndex(Number(event.target.value))}>
@@ -139,7 +174,7 @@ const ControlsCard: React.FC<{ printer: PhysicalPrinter; state: PrinterState | n
               id="control-pause"
               className="btn btn-secondary"
               disabled={!isOnline || state?.state !== 'printing'}
-              onClick={() => runCmd((api) => api.pausePrint?.() ?? Promise.resolve())}
+              onClick={() => runCmd((api, check) => api.pausePrint?.(check) ?? Promise.resolve())}
             >
               {t('Pause')}
             </button>
@@ -147,7 +182,7 @@ const ControlsCard: React.FC<{ printer: PhysicalPrinter; state: PrinterState | n
               id="control-resume"
               className="btn btn-secondary"
               disabled={!isOnline || !isPaused}
-              onClick={() => runCmd((api) => api.resumePrint?.() ?? Promise.resolve())}
+              onClick={() => runCmd((api, check) => api.resumePrint?.(check) ?? Promise.resolve())}
             >
               {t('Resume')}
             </button>
@@ -535,6 +570,32 @@ const ControlsCard: React.FC<{ printer: PhysicalPrinter; state: PrinterState | n
   );
 };
 
+/** A camera that needs a request header. Each frame is fetched and shown from a blob URL that lives until the next one. */
+const FetchedSnapshot: React.FC<{ url: string; authorization: string; alt: string }> = ({ url, authorization, alt }) => {
+  const [src, setSrc] = useState<string>();
+  useEffect(() => {
+    const abort = new AbortController();
+    let frame: string | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    const show = (blob?: Blob) => {
+      if (frame) URL.revokeObjectURL(frame);
+      frame = blob && URL.createObjectURL(blob);
+      setSrc(frame);
+    };
+    const load = async () => {
+      const blob = await gatewayFetch(url, { headers: { Authorization: authorization }, cache: 'no-store', signal: abort.signal })
+        .then((response) => response.ok ? response.blob() : undefined)
+        .catch(() => undefined);
+      if (abort.signal.aborted) return;
+      show(blob);
+      timer = setTimeout(load, 2000);
+    };
+    void load();
+    return () => { abort.abort(); clearTimeout(timer); show(); };
+  }, [url, authorization]);
+  return <img src={src} alt={alt} />;
+};
+
 const StatusColumn: React.FC<{ printer: PhysicalPrinter; state: PrinterState | null; liveState: PrinterState | null; status: PrinterConnectionStatus; active: boolean }> = ({ printer, state, liveState, status, active }) => {
     const { t } = useTranslation();
   const [camera, setCamera] = useState(0);
@@ -542,10 +603,10 @@ const StatusColumn: React.FC<{ printer: PhysicalPrinter; state: PrinterState | n
   const cam = state?.webcams?.[Math.min(camera, (state.webcams?.length ?? 1) - 1)];
 
   useEffect(() => {
-    if (!active || !cam?.snapshot) return;
+    if (!active || !cam?.snapshot || cam.authorization) return;
     const timer = setInterval(() => setTick((t) => t + 1), 2000);
     return () => clearInterval(timer);
-  }, [active, cam?.snapshot, cam?.url]);
+  }, [active, cam?.snapshot, cam?.authorization, cam?.url]);
 
   const snapmaker = printer.host_type === 'snapmaker-cloud';
   const prusa = printer.host_type === 'prusaconnect';
@@ -668,7 +729,8 @@ const StatusColumn: React.FC<{ printer: PhysicalPrinter; state: PrinterState | n
               {state.webcams!.map((w, i) => <option key={w.name} value={i}>{w.name}</option>)}
             </select>
           )}
-          <img crossOrigin={cam.url.startsWith('http') ? 'anonymous' : undefined} referrerPolicy="origin" src={cam.snapshot ? `${cam.url}${cam.url.includes('?') ? '&' : '?'}t=${tick}` : cam.url} alt={cam.name} />
+          {cam.authorization ? <FetchedSnapshot key={cam.url} url={cam.url} authorization={cam.authorization} alt={cam.name} />
+            : <img crossOrigin={cam.url.startsWith('http') ? 'anonymous' : undefined} referrerPolicy="origin" src={cam.snapshot ? `${cam.url}${cam.url.includes('?') ? '&' : '?'}t=${tick}` : cam.url} alt={cam.name} />}
         </div>
       )}
 
@@ -761,7 +823,7 @@ const UI_COLLAPSED_KEY = 'orca.device.webUiCollapsed';
 export const DevicePanel: React.FC<{ active: boolean }> = ({ active }) => {
     const { t } = useTranslation();
   const mobile = useMobile();
-  const { printers, selectedPrinterId, status, error, liveState, cachedState, lastRefreshedAt, monitoringPaused, selectPrinter, openDialog, setDeviceTabActive, savePrinter } = usePrinterConnectionStore();
+  const { printers, selectedPrinterId, status, error, liveState, cachedState, lastRefreshedAt, monitoringPaused, selectPrinter, openDialog, setDeviceTabActive, updatePrinter } = usePrinterConnectionStore();
   const printer = useMemo(() => printers.find((p) => p.id === selectedPrinterId), [printers, selectedPrinterId]);
   const [uiCollapsed, setUiCollapsedState] = useState(() => {
     try { return localStorage.getItem(UI_COLLAPSED_KEY) === '1'; } catch { return false; }
@@ -802,11 +864,11 @@ export const DevicePanel: React.FC<{ active: boolean }> = ({ active }) => {
     <details className="oe-panel device-connection-settings"><summary>Remote connection · {isOeRemote ? 'OctoEverywhere' : 'Local'}</summary>
       <OctoEverywhereConnection key={printer.id} printer={printer} onChange={updated => {
         const current = usePrinterConnectionStore.getState();
-        if (current.selectedPrinterId === printer.id && current.printers.find(p => p.id === printer.id) === printer) savePrinter(updated);
+        if (current.selectedPrinterId === printer.id && current.printers.find(p => p.id === printer.id) === printer) updatePrinter(printer, updated);
       }} />
     </details>
   );
-  const printerSettings = <button className="btn btn-secondary" id="device-edit-printer" onClick={() => openDialog(selectedPrinterId)}>{t("Printer settings")}</button>;
+  const printerSettings = <button className="btn btn-secondary" id="device-edit-printer" onClick={() => openDialog(printer?.id ?? null)}>{t("Printer settings")}</button>;
   const mobileSettings = mobile && <div className="device-mobile-settings">
     {connectionSettings}
     {printerSettings}
@@ -822,6 +884,7 @@ export const DevicePanel: React.FC<{ active: boolean }> = ({ active }) => {
             openDialog(null);
           } else selectPrinter(e.target.value);
         }} aria-label={t("Printer")} aria-describedby="device-connection-status">
+          {!printer && <option value={selectedPrinterId ?? ''} disabled>{t('Choose a printer')}</option>}
           {printers.map((p) => <option key={p.id} value={p.id}>{p.name} ({HOST_TYPE_LABELS[p.host_type]})</option>)}
           {mobile && <option value="__add_printer__">{t('Add printer')}</option>}
         </select>
@@ -832,6 +895,7 @@ export const DevicePanel: React.FC<{ active: boolean }> = ({ active }) => {
           ? !liveState && cachedState && <span className="device-saved-label">{t('Saved readings')}</span>
           : <DeviceFreshness active={active} paused={monitoringPaused} saved={!liveState && !!cachedState} refreshedAt={lastRefreshedAt} />}
         {status === 'error' && error && <span className="device-error" id="device-connection-error">{error}</span>}
+        {selectedPrinterId && !printer && <span className="device-error" id="device-printer-gone" role="status">{t('The printer you chose is no longer saved. Choose a printer.')}</span>}
         {status === 'error' && (printer?.host_type === 'snapmaker-cloud' || printer?.octoeverywhere?.mode === 'remote') && (
           <button className="btn btn-secondary" id="device-reconnect" onClick={reconnectPrinterSession}>{t('Retry')}</button>
         )}

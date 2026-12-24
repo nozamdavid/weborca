@@ -5,23 +5,24 @@
  */
 
 import { create } from 'zustand';
-import { effectivePreset } from '../presets/effectivePreset';
-import { getEngine, getConfig, selectPresets, evaluateRules } from '../engine/orcaEngine';
+import { getEngine, getConfig, selectPresets, setOptions } from '../engine/orcaEngine';
+import { translate } from '../i18n';
+import { cancelOpenEdit, changesSettled, inTurn, settleOpenEdit, startProject, trackChange } from '../store/changes';
 import { usePlateStore } from '../plate/plateStore';
 import { useObjectListStore } from '../objectlist/objectListStore';
-import { usePaintingStore } from '../painting/paintingStore';
-import { useAppStore } from '../store/appStore';
+import { NO_QUESTION, dropOtherDevice, findPresets, followPresets, optionKind, presetChoice, selectPresetsUnder, useAppStore, type PresetChoice } from '../store/appStore';
+import { showToast } from '../shell/toastStore';
 import { usePlatesStore } from '../plates/platesStore';
 import type { PlateObject } from '../plate/types';
 import type { InstanceRef } from '../plate/plateStore';
 import type {
+  EditOptions,
   HistoryInstanceSelection,
   HistorySnapshot,
   HistoryStoreState,
   HistorySelection,
-  HistoryPaintState,
   HistoryPlateState,
-  HistorySettingsState
+  HistorySettings
 } from './types';
 
 const MAX_SLOTS = 20;
@@ -103,10 +104,17 @@ function withLock<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/** Takes a turn after the text being typed has been settled in turns of its own, so that no other step holds it. */
+function afterOpenEdit<T>(options: EditOptions | undefined, fn: () => Promise<T>): Promise<T> {
+  const settled = options?.openEdit ? undefined : settleOpenEdit();
+  return settled ? settled.then(() => withLock(fn)) : withLock(fn);
+}
+
 export function capturePlateState(): HistoryPlateState {
   const platesStore = usePlatesStore.getState();
   return {
     plates: platesStore.plates.map((p) => ({
+      id: p.id,
       index: p.index,
       name: p.name,
       locked: !!p.locked,
@@ -117,42 +125,48 @@ export function capturePlateState(): HistoryPlateState {
   };
 }
 
-function captureSettingsState(): HistorySettingsState {
-  const app = useAppStore.getState();
-  // Effective overrides include saved web preset values, which the native
-  // engine cannot recover by selecting their system parent alone.
-  const options: Record<string, string> = {
-    ...app.processOverrides, ...app.filamentOverrides, ...app.printerOverrides
-  };
-  for (const name of app.selectedFilaments) {
-    const saved = app.userPresets.find(preset => preset.kind === 'filament' && preset.name === name);
-    for (const key of Object.keys(saved?.values || {})) {
-      if (app.currentConfig[key] !== undefined) options[key] = app.currentConfig[key];
-    }
-  }
-  for (const [key, value] of Object.entries(app.currentConfig)) {
-    if (value !== app.presetConfig[key]) {
-      options[key] = value;
-    }
-  }
+export function captureSettings(): HistorySettings {
+  const { selectedVendor, selectedPrinter, selectedProcess, selectedFilaments, selectedUserPresets, calibrationChanges, currentConfig } = useAppStore.getState();
+  return { selection: { selectedVendor, selectedPrinter, selectedProcess, selectedFilaments }, selectedUserPresets, calibrationChanges, currentConfig };
+}
 
-  return {
-    vendor: app.selectedVendor,
-    printer: app.selectedPrinter,
-    process: app.selectedProcess,
-    filaments: [...app.selectedFilaments],
-    activeUserPreset: {
-      process: app.activeUserPreset.process,
-      filament: app.activeUserPreset.filament,
-      printer: app.activeUserPreset.printer
-    },
-    processOverrides: { ...app.processOverrides },
-    filamentOverrides: { ...app.filamentOverrides },
-    printerOverrides: { ...app.printerOverrides },
-    presetConfig: { ...app.presetConfig },
-    currentConfig: { ...app.currentConfig },
-    options
+/** Settings as of the last recorded step, for a calibration, which records its step after changing them. */
+let recordedSettings: HistorySettings | null = null;
+
+const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** Whether a setting has a value for each filament, or names one of them by its number. */
+const isOfFilaments = (key: string) => /^filament(_|$)|_filament(_id)?$/.test(key) || optionKind(key, useAppStore.getState().layout) === 'filament';
+
+/**
+ * The settings after undoing or redoing a step that changed settings itself. Only what the step changed moves from
+ * `from` to `to`, and only where the user has not chosen another value since. `left` is `from` with the values of today,
+ * so going back again ends here.
+ *
+ * What a step with another printer or number of filaments (`slots`) changed moves as a whole. With the number of
+ * filaments, all that belongs to them moves along: a later value may be for a slot that means another filament there.
+ */
+function crossStep(active: HistorySettings, from: HistorySettings, to: HistorySettings, slots: boolean): { settings: HistorySettings; left: HistorySettings } {
+  const printer = (settings: HistorySettings) => settings.selection.selectedPrinter;
+  const switched = printer(from) !== printer(to);
+  // The user has chosen a third printer since, so nothing is left of the switch.
+  if (switched && printer(active) !== printer(from)) return { settings: active, left: from };
+
+  const settings = structuredClone(active);
+  const left = structuredClone(from);
+  const put = (values: Record<string, any>, key: string, value: unknown) => {
+    if (value === undefined) delete values[key];
+    else values[key] = value;
   };
+  for (const part of Object.keys(active) as Array<keyof HistorySettings>) {
+    for (const key of new Set([active, from, to].flatMap(step => Object.keys(step[part])))) {
+      const whole = slots && isOfFilaments(key);
+      if (!whole && sameValue(from[part][key], to[part][key])) continue;
+      if (whole || slots || switched || sameValue(active[part][key], from[part][key])) put(settings[part], key, to[part][key]);
+      put(left[part], key, active[part][key]);
+    }
+  }
+  return { settings, left };
 }
 
 function captureInstanceIdentities(objects: PlateObject[]): HistoryInstanceSelection[] {
@@ -242,19 +256,6 @@ function resolveVolumeId(selection: HistorySelection, objectId: number): number 
     : null;
 }
 
-export function capturePaintState(): HistoryPaintState | null {
-  const paint = usePaintingStore.getState();
-  if (!paint.isPaintingActive) return null;
-  const volumes = useObjectListStore.getState().objects.find(obj => obj.id === paint.selectedObjectId)?.volumes ?? [];
-  const index = volumes.findIndex(volume => volume.id === paint.selectedVolumeId);
-  return { isPaintingActive: true, paintTarget: paint.paintTarget, selectedVolumeId: paint.selectedVolumeId,
-    volumeIndex: index >= 0 ? index : undefined };
-}
-
-export function resolvePaintVolumeId(paint: HistoryPaintState, objectId: number): number | null {
-  return resolveVolumeId({ volumeIndex: paint.volumeIndex, volumeId: paint.selectedVolumeId ?? undefined }, objectId);
-}
-
 export interface RestoredHistorySelection {
   primary: InstanceRef;
   extras: InstanceRef[];
@@ -286,6 +287,8 @@ export const useHistoryStore = create<HistoryStoreState>((set, get) => ({
   future: [],
   currentSnapshot: null,
   isRestoring: false,
+  outOfStep: false,
+  settingsOutOfStep: false,
   canUndo: false,
   canRedo: false,
   maxSnapshots: MAX_SLOTS,
@@ -293,6 +296,8 @@ export const useHistoryStore = create<HistoryStoreState>((set, get) => ({
   totalRetainedBytes: 0,
 
   initHistory: async () => {
+    // Called for a new project: files that are still being read belong to the one before.
+    startProject();
     return withLock(async () => {
       // Clear and release any prior slots
       const { past, future, currentSnapshot } = get();
@@ -303,9 +308,9 @@ export const useHistoryStore = create<HistoryStoreState>((set, get) => ({
         if (!retiredSlots.has(i)) availableSlots.add(i);
       }
 
-      // Capture actual current settings and plates, not fabricated default state
+      // Capture the actual plates, not fabricated default state
       const plateState = capturePlateState();
-      const settings = captureSettingsState();
+      recordedSettings = captureSettings();
 
       const initialSnap: HistorySnapshot = {
         id: `snap_init_${Date.now()}`,
@@ -314,10 +319,8 @@ export const useHistoryStore = create<HistoryStoreState>((set, get) => ({
         isEmpty: true,
         byteSize: 1024,
         selection: null,
-        paintState: null,
         modelFileName: null,
-        plateState,
-        settings
+        plateState
       };
 
       set({
@@ -325,6 +328,7 @@ export const useHistoryStore = create<HistoryStoreState>((set, get) => ({
         future: [],
         currentSnapshot: initialSnap,
         isRestoring: false,
+        outOfStep: false,
         canUndo: false,
         canRedo: false,
         totalRetainedBytes: 1024
@@ -332,210 +336,25 @@ export const useHistoryStore = create<HistoryStoreState>((set, get) => ({
     });
   },
 
-  commitTransaction: async (description: string) => {
-    return withLock(async () => {
-      const { isRestoring, currentSnapshot, past, future, maxSnapshots, maxBytes } = get();
-
-      // Never record transactions during restore or active slice
-      if (isRestoring || useAppStore.getState().isSlicing) {
-        return;
-      }
-
-      useAppStore.getState().invalidateSlicePreview();
-
-      const engine = await getEngine();
-      if (typeof window !== 'undefined') {
-        (window as any).__orcaEngine = engine;
-      }
-      const plateObjects = usePlateStore.getState().objects;
-      const isEmpty = plateObjects.length === 0;
-
-      // Reclaim discarded redo and the oldest history before writing a file.
-      // A live snapshot's slot must never be reused while its metadata remains.
-      for (const snap of future) await releaseSlot(snap.slotId, engine);
-      const nextFuture: HistorySnapshot[] = [];
-      const nextPast = currentSnapshot ? [...past, currentSnapshot] : [...past];
-      while (!isEmpty && availableSlots.size === 0 && nextPast.length > 0) {
-        if (!await releaseSlot(nextPast.shift()?.slotId, engine)) break;
-      }
-
-      let slotId: number | undefined;
-      let filePath: string | undefined;
-      let byteSize = 1024;
-
-      if (!isEmpty) {
-        try {
-          slotId = allocateSlot();
-          filePath = `/out/undo_slot_${slotId}.3mf`;
-          // Undo snapshots use fast compression; explicit project exports keep the default.
-          await engine.call('saveProject', { path: filePath, compressionLevel: 2 });
-          byteSize = estimateMeshBytes();
-        } catch (err: any) {
-          console.warn('[historyStore] Failed to save project snapshot:', err);
-          if (slotId !== undefined) {
-            await releaseSlot(slotId, engine);
-          }
-          // Do not record an invalid snapshot without geometry file.
-          // Maintain slot consistency: future slots were released so future must be cleared.
-          const retainedBytes = nextPast.reduce((sum, s) => sum + (s.byteSize || 1024), 0);
-          set({
-            past: nextPast,
-            future: nextFuture,
-            currentSnapshot: null,
-            canUndo: nextPast.length > 0,
-            canRedo: false,
-            totalRetainedBytes: retainedBytes
-          });
-          // Some editing actions catch their own errors, so surface a failed
-          // history write here as well as rejecting the transaction.
-          useAppStore.setState({ engineError: `Could not save Undo snapshot: ${err instanceof Error ? err.message : String(err)}` });
-          throw err;
-        }
-      }
-
-      // Capture the primary and extra selection by snapshot identity.
-      const selection = captureSelection(plateObjects);
-
-      // Capture painting state
-      const paintState = capturePaintState();
-
-      const plateState = capturePlateState();
-      const settings = captureSettingsState();
-      const layerRanges = useObjectListStore.getState().objects.map((o, idx) => ({
-        objectIndex: idx,
-        ranges: o.layerRanges || []
-      })).filter((x) => x.ranges.length > 0);
-
-      const newSnapshot: HistorySnapshot = {
-        id: `snap_${++nextSnapshotSeq}_${Date.now()}`,
-        description,
-        timestamp: Date.now(),
-        isEmpty,
-        filePath,
-        slotId,
-        byteSize,
-        selection,
-        paintState,
-        modelFileName: useAppStore.getState().modelFile?.name || null,
-        plateState,
-        settings,
-        layerRanges
-      };
-
-      // Enforce bounds by count & total bytes
-      let totalBytes = (newSnapshot.byteSize || 1024) + nextPast.reduce((sum, s) => sum + (s.byteSize || 1024), 0);
-      while ((nextPast.length >= maxSnapshots || totalBytes > maxBytes) && nextPast.length > 1) {
-        const evicted = nextPast.shift();
-        if (evicted) {
-          await releaseSlot(evicted.slotId, engine);
-          totalBytes -= evicted.byteSize || 1024;
-        }
-      }
-
-      set({
-        past: nextPast,
-        future: nextFuture,
-        currentSnapshot: newSnapshot,
-        canUndo: nextPast.length > 0,
-        canRedo: false,
-        totalRetainedBytes: totalBytes
-      });
-    });
+  edit: (description, change, options) => {
+    if (!options?.keepSlice) useAppStore.getState().invalidateSlicePreview();
+    return trackChange(afterOpenEdit(options, async () => {
+      const before = options?.settingsBefore ?? captureSettings();
+      const result = await change();
+      // `record` has reported a failure itself, and the change was still made.
+      if (result !== false) await record(description, before, options).catch(() => {});
+      return result;
+    }));
   },
 
-  undo: async () => {
-    return withLock(async () => {
-      const { past, future, currentSnapshot, isRestoring } = get();
-      if (past.length === 0 || isRestoring || useAppStore.getState().isSlicing) {
-        return false;
-      }
-
-      set({ isRestoring: true });
-
-      try {
-        // Invalidate stale slice preview immediately
-        useAppStore.getState().invalidateSlicePreview();
-
-        // Discard any in-progress painting strokes
-        usePaintingStore.getState().cancelStroke();
-        usePaintingStore.getState().stopPainting();
-
-        const targetSnap = past[past.length - 1];
-        const nextPast = past.slice(0, past.length - 1);
-        const nextFuture = currentSnapshot ? [currentSnapshot, ...future] : [...future];
-
-        await restoreSnapshotInternal(targetSnap);
-
-        const totalBytes =
-          (targetSnap.byteSize || 1024) +
-          nextPast.reduce((sum, s) => sum + (s.byteSize || 1024), 0) +
-          nextFuture.reduce((sum, s) => sum + (s.byteSize || 1024), 0);
-
-        set({
-          past: nextPast,
-          future: nextFuture,
-          currentSnapshot: targetSnap,
-          isRestoring: false,
-          canUndo: nextPast.length > 0,
-          canRedo: nextFuture.length > 0,
-          totalRetainedBytes: totalBytes
-        });
-
-        return true;
-      } catch (err: any) {
-        console.error('[historyStore] Failed to undo:', err);
-        set({ isRestoring: false });
-        return false;
-      }
-    });
+  commitTransaction: async (description, options) => {
+    if (get().isRestoring) return;
+    if (!options?.keepSlice) useAppStore.getState().invalidateSlicePreview();
+    await trackChange(afterOpenEdit(options, () => record(description, options?.settingsBefore ?? recordedSettings, options)));
   },
 
-  redo: async () => {
-    return withLock(async () => {
-      const { past, future, currentSnapshot, isRestoring } = get();
-      if (future.length === 0 || isRestoring || useAppStore.getState().isSlicing) {
-        return false;
-      }
-
-      set({ isRestoring: true });
-
-      try {
-        // Invalidate stale slice preview immediately
-        useAppStore.getState().invalidateSlicePreview();
-
-        // Discard any in-progress painting strokes
-        usePaintingStore.getState().cancelStroke();
-        usePaintingStore.getState().stopPainting();
-
-        const targetSnap = future[0];
-        const nextFuture = future.slice(1);
-        const nextPast = currentSnapshot ? [...past, currentSnapshot] : [...past];
-
-        await restoreSnapshotInternal(targetSnap);
-
-        const totalBytes =
-          (targetSnap.byteSize || 1024) +
-          nextPast.reduce((sum, s) => sum + (s.byteSize || 1024), 0) +
-          nextFuture.reduce((sum, s) => sum + (s.byteSize || 1024), 0);
-
-        set({
-          past: nextPast,
-          future: nextFuture,
-          currentSnapshot: targetSnap,
-          isRestoring: false,
-          canUndo: nextPast.length > 0,
-          canRedo: nextFuture.length > 0,
-          totalRetainedBytes: totalBytes
-        });
-
-        return true;
-      } catch (err: any) {
-        console.error('[historyStore] Failed to redo:', err);
-        set({ isRestoring: false });
-        return false;
-      }
-    });
-  },
+  undo: () => crossHistory(true),
+  redo: () => crossHistory(false),
 
   clearHistory: () => {
     return withLock(async () => {
@@ -545,6 +364,7 @@ export const useHistoryStore = create<HistoryStoreState>((set, get) => ({
         past: [],
         future: [],
         currentSnapshot: null,
+        outOfStep: false,
         canUndo: false,
         canRedo: false,
         totalRetainedBytes: 0
@@ -552,6 +372,159 @@ export const useHistoryStore = create<HistoryStoreState>((set, get) => ({
     });
   }
 }));
+
+/** Adds the plate as it is now as one undo step. `before` holds the settings from before that step. */
+async function record(description: string, before: HistorySettings | null, options?: EditOptions): Promise<void> {
+  const { currentSnapshot, past, future, maxSnapshots, maxBytes } = useHistoryStore.getState();
+  const engine = await getEngine();
+  if (typeof window !== 'undefined') {
+    (window as any).__orcaEngine = engine;
+  }
+  const plateObjects = usePlateStore.getState().objects;
+  const isEmpty = plateObjects.length === 0;
+
+  // Reclaim discarded redo and the oldest history before writing a file.
+  // A live snapshot's slot must never be reused while its metadata remains.
+  for (const snap of future) await releaseSlot(snap.slotId, engine);
+  const replaced = options?.replace ? currentSnapshot : null;
+  const nextPast = currentSnapshot && !replaced ? [...past, currentSnapshot] : [...past];
+  while (!isEmpty && availableSlots.size === 0 && nextPast.length > 0) {
+    if (!await releaseSlot(nextPast.shift()?.slotId, engine)) break;
+  }
+
+  let slotId: number | undefined;
+  let filePath: string | undefined;
+  let calibration: unknown;
+  let byteSize = 1024;
+
+  if (!isEmpty) {
+    try {
+      slotId = allocateSlot();
+      filePath = `/out/undo_slot_${slotId}.3mf`;
+      // Undo snapshots use fast compression; explicit project exports keep the default.
+      await engine.call('saveProject', { path: filePath, compressionLevel: 2 });
+      // Engine builds from before 2026-12-23 do not know this call. After any other failure there may well be a calibration.
+      calibration = await engine.call('getCalibration', {}).catch((err: any) => {
+        if (!/unknown operation/i.test(err?.message ?? String(err))) throw err;
+        return null;
+      });
+      byteSize = estimateMeshBytes();
+    } catch (err: any) {
+      console.warn('[historyStore] Failed to save project snapshot:', err);
+      if (slotId !== undefined) {
+        await releaseSlot(slotId, engine);
+      }
+      // Do not record an invalid snapshot without geometry file.
+      // Maintain slot consistency: future slots were released so future must be cleared.
+      if (replaced) nextPast.push(replaced);
+      useHistoryStore.setState({
+        past: nextPast,
+        future: [],
+        currentSnapshot: null,
+        canUndo: nextPast.length > 0,
+        canRedo: false,
+        totalRetainedBytes: retainedBytes(nextPast)
+      });
+      // Some editing actions catch their own errors, so surface a failed
+      // history write here as well as rejecting the transaction.
+      useAppStore.setState({ engineError: `Could not save Undo snapshot: ${err instanceof Error ? err.message : String(err)}` });
+      throw err;
+    }
+  }
+
+  const after = captureSettings();
+  // A calibration changes settings too, which shows in what it noted down.
+  const changedSettings = before && (options?.settingsBefore || !sameValue(before.calibrationChanges, after.calibrationChanges));
+  recordedSettings = after;
+
+  const newSnapshot: HistorySnapshot = {
+    id: `snap_${++nextSnapshotSeq}_${Date.now()}`,
+    description,
+    timestamp: Date.now(),
+    isEmpty,
+    filePath,
+    slotId,
+    byteSize,
+    selection: captureSelection(plateObjects),
+    modelFileName: useAppStore.getState().modelFile?.name || null,
+    plateState: capturePlateState(),
+    calibration: calibration ? { state: calibration, printer: after.selection.selectedPrinter } : undefined,
+    ...(changedSettings && { settingsChange: { before, after,
+      slots: before.selection.selectedFilaments.length !== after.selection.selectedFilaments.length } }),
+    ...(replaced && { description: replaced.description, settingsChange: replaced.settingsChange })
+  };
+
+  // Enforce bounds by count & total bytes
+  while ((nextPast.length >= maxSnapshots || retainedBytes([...nextPast, newSnapshot]) > maxBytes) && nextPast.length > 1) {
+    await releaseSlot(nextPast.shift()?.slotId, engine);
+  }
+
+  useHistoryStore.setState({
+    past: nextPast,
+    future: [],
+    currentSnapshot: newSnapshot,
+    canUndo: nextPast.length > 0,
+    canRedo: false,
+    totalRetainedBytes: retainedBytes([...nextPast, newSnapshot])
+  });
+  await releaseSlot(replaced?.slotId, engine);
+}
+
+function retainedBytes(snapshots: HistorySnapshot[]): number {
+  return snapshots.reduce((sum, snap) => sum + (snap.byteSize || 1024), 0);
+}
+
+/** Undo (`back`) or redo. The plate goes to the other step; the settings stay, except those the step changed itself. */
+async function crossHistory(back: boolean): Promise<boolean> {
+  const { isSlicing, isModelLoading } = useAppStore.getState();
+  if (isSlicing || isModelLoading) return false;
+  await cancelOpenEdit();
+  await changesSettled();
+  const { past, future, currentSnapshot } = useHistoryStore.getState();
+  const target = back ? past[past.length - 1] : future[0];
+  if (!target || useHistoryStore.getState().isRestoring || useAppStore.getState().isModelLoading) return false;
+
+  useHistoryStore.setState({ isRestoring: true });
+  useAppStore.getState().invalidateSlicePreview();
+  useAppStore.setState(NO_QUESTION);
+
+  return inTurn(() => withLock(async () => {
+    let active: HistorySettings | undefined;
+    const step = back ? currentSnapshot : target;
+    const change = step?.settingsChange;
+    try {
+      const { usePreviewStore } = await import('../preview/previewStore');
+      usePreviewStore.getState().resetGcodeAction();
+      active = { ...captureSettings(), currentConfig: await getConfig() };
+      const crossed = change && (back ? crossStep(active, change.after, change.before, change.slots) : crossStep(active, change.before, change.after, change.slots));
+      await restoreSnapshot(target, crossed?.settings ?? active, !!crossed);
+      if (crossed) step!.settingsChange = { ...change, [back ? 'after' : 'before']: crossed.left };
+      if (useAppStore.getState().selectedPrinter !== active.selection.selectedPrinter) dropOtherDevice();
+    } catch (err) {
+      const problem = err instanceof Error ? err.message : String(err);
+      console.error(`[historyStore] Failed to ${back ? 'undo' : 'redo'}:`, err);
+      await returnToCurrentStep(active, !!change);
+      useHistoryStore.setState({ isRestoring: false });
+      useAppStore.setState({ engineError: back ? translate('Undo failed: {{problem}}', { problem }) : translate('Redo failed: {{problem}}', { problem }) });
+      return false;
+    }
+
+    const nextPast = back ? past.slice(0, -1) : currentSnapshot ? [...past, currentSnapshot] : past;
+    const nextFuture = !back ? future.slice(1) : currentSnapshot ? [currentSnapshot, ...future] : future;
+    recordedSettings = captureSettings();
+    useHistoryStore.setState({
+      past: nextPast,
+      future: nextFuture,
+      currentSnapshot: target,
+      isRestoring: false,
+      outOfStep: false,
+      canUndo: nextPast.length > 0,
+      canRedo: nextFuture.length > 0,
+      totalRetainedBytes: retainedBytes([...nextPast, target, ...nextFuture])
+    });
+    return true;
+  }));
+}
 
 export async function restorePlatesOnEmptyCanvas(engine: any, plateState?: HistoryPlateState): Promise<void> {
   const targetPlates = plateState?.plates && plateState.plates.length > 0
@@ -572,6 +545,9 @@ export async function restorePlatesOnEmptyCanvas(engine: any, plateState?: Histo
       await engine.call('deletePlate', { plateIndex: 0, deleteObjects: false });
       currentCount--;
     }
+
+    // Pauses and custom G-code belong to the project that was just emptied.
+    await engine.call('clearLayerEvents', { allPlates: true });
 
     // Now plate 0 is fresh. Configure it with targetPlates[0]
     const p0 = targetPlates[0];
@@ -604,107 +580,85 @@ export async function restorePlatesOnEmptyCanvas(engine: any, plateState?: Histo
   }
 }
 
-async function restoreSettingsOnEmptyCanvas(engine: any, settings?: HistorySettingsState): Promise<void> {
-  if (!settings) return;
-
-  try {
-    const app = useAppStore.getState();
-    const needPresetSelect =
-      (settings.printer && settings.printer !== app.selectedPrinter) ||
-      (settings.process && settings.process !== app.selectedProcess) ||
-      (settings.filaments && JSON.stringify(settings.filaments) !== JSON.stringify(app.selectedFilaments));
-
-    if (needPresetSelect && settings.printer && settings.process) {
-      const systemName = (kind: 'printer' | 'process' | 'filament', name: string) =>
-        effectivePreset(kind, name, app.userPresets).preset;
-      await selectPresets({
-        printer: systemName('printer', settings.printer),
-        process: systemName('process', settings.process),
-        filaments: (settings.filaments.length > 0 ? settings.filaments : app.selectedFilaments)
-          .map(name => systemName('filament', name))
-      });
-    }
-
-    // Reset native option overrides
-    await engine.call('resetOptions', {});
-
-    // Reapply modified options from snapshot
-    if (settings.options && Object.keys(settings.options).length > 0) {
-      await engine.call('setOptions', { options: settings.options });
-    }
-
-    const effectiveConfig = await getConfig();
-
-    const userName = (kind: 'printer' | 'process' | 'filament', name: string) =>
-      app.userPresets.some((p) => p.kind === kind && p.name === name) ? name : null;
-
-    const filaments = settings.filaments && settings.filaments.length > 0
-      ? settings.filaments
-      : app.selectedFilaments;
-    const printer = settings.printer || app.selectedPrinter;
-    const process = settings.process || app.selectedProcess;
-
-    useAppStore.setState({
-      currentConfig: effectiveConfig,
-      presetConfig: settings.presetConfig || effectiveConfig,
-      selectedVendor: settings.vendor || app.selectedVendor,
-      selectedPrinter: printer,
-      selectedProcess: process,
-      selectedFilaments: [...filaments],
-      selectedFilament: filaments[0] || app.selectedFilament,
-      activeUserPreset: {
-        printer: settings.activeUserPreset?.printer ?? userName('printer', printer),
-        process: settings.activeUserPreset?.process ?? userName('process', process),
-        filament: settings.activeUserPreset?.filament ?? userName('filament', filaments[0] || app.selectedFilament)
-      },
-      processOverrides: { ...(settings.processOverrides || {}) },
-      filamentOverrides: { ...(settings.filamentOverrides || {}) },
-      printerOverrides: { ...(settings.printerOverrides || {}) }
-    });
-
-    try {
-      const rulesRes = await evaluateRules({ kind: 'print', filamentIndex: useAppStore.getState().activeFilamentSlot || 0 });
-      if (rulesRes) {
-        useAppStore.setState((s) => ({
-          rulesState: {
-            fields: { ...s.rulesState.fields, ...rulesRes.fields },
-            fixes: rulesRes.fixes || [],
-            messages: rulesRes.messages || []
-          }
-        }));
-      }
-    } catch (_) {}
-  } catch (err) {
-    throw err;
-  }
+/** The names in the engine's list of selected filaments, for example `"Generic PLA @System";"Generic PETG @System"`. */
+function filamentNames(list: string): string[] {
+  return (list.match(/"(?:\\.|[^"\\])*"|[^;"]+/g) ?? [])
+    .map(name => name.startsWith('"') ? name.slice(1, -1).replace(/\\(.)/g, '$1') : name);
 }
 
-async function restoreSnapshotInternal(snap: HistorySnapshot): Promise<void> {
+/**
+ * Selects the presets and sets every value that differs from them. The values include those of saved presets, so a
+ * preset renamed or deleted since still prints the same; it is shown under the name of the preset it was based on.
+ */
+async function applySettings(settings: HistorySettings, changed: boolean): Promise<void> {
+  const { selection, selectedUserPresets, calibrationChanges, currentConfig: config } = settings;
+  const printer = config.printer_settings_id;
+  const process = config.print_settings_id;
+  const filaments = filamentNames(config.filament_settings_id);
+  if (!changed) {
+    await selectPresets({ printer, process, filaments });
+    const selected = await getConfig();
+    await setOptions(Object.fromEntries(Object.entries(config).filter(([key, value]) => value !== selected[key])));
+    useAppStore.setState({ currentConfig: await getConfig() });
+    return;
+  }
+
+  const { userPresets, activeFilamentSlot, ...now } = useAppStore.getState();
+  const { selectedPrinter, selectedProcess, selectedFilaments } = selection;
+  // The user's presets as they are now, the others by the names the engine has for them.
+  const saved = followPresets({
+    printer: { name: selectedPrinter, user: selectedUserPresets.printer }, process: { name: selectedProcess, user: selectedUserPresets.process },
+    filaments: selectedFilaments.map((name: string, slot: number) => ({ name, user: selectedUserPresets.filaments[slot] }))
+  }, userPresets);
+  const current = (kind: 'printer' | 'process' | 'filament', preset: PresetChoice, name: string) => preset.user ? presetChoice(kind, preset.name) : { name };
+  const presets = {
+    printer: current('printer', saved.printer, printer), process: current('process', saved.process, process),
+    filaments: saved.filaments.map((preset, slot) => current('filament', preset, filaments[slot]))
+  };
+  // Another printer or process can have been chosen since the step, which does not offer all of its filaments.
+  const fitting = await findPresets(presets.printer, { process: presets.process.name, filaments: presets.filaments.map(({ name }) => name) });
+  const isInUse = ({ name }: PresetChoice) => presets.printer.name === now.selectedPrinter && now.selectedFilaments.includes(name);
+  const replaced = [...presets.filaments.keys()].filter(slot =>
+    !isInUse(presets.filaments[slot]) && fitting.filaments[slot].name !== presets.filaments[slot].name);
+  // The same filament for this printer is not a loss.
+  const names = replaced.map(slot => presets.filaments[slot].name).filter(name => fitting.replaced.includes(name));
+  for (const slot of replaced) presets.filaments[slot] = fitting.filaments[slot];
+  // The edits are what differs from the presets as they are now, so choosing another preset later keeps them.
+  await selectPresetsUnder(config, presets,
+    { calibrationChanges, activeFilamentSlot: Math.min(activeFilamentSlot, selectedFilaments.length - 1) }, replaced);
+  if (names.length) showToast(translate('Not carried over, because it does not exist any more or does not fit this printer: {{names}}',
+    { names: [...new Set(names)].join(', ') }));
+}
+
+export const OUT_OF_STEP = 'The last change failed halfway. Open your project again.';
+
+/** Whether the engine has the project and the settings that are on screen. */
+export function isInStep(): boolean {
+  const { outOfStep, settingsOutOfStep } = useHistoryStore.getState();
+  return !outOfStep && !settingsOutOfStep;
+}
+
+/** Saving, backups, exporting and sending must not write a project other than the one on screen. */
+export function assertInStep(): void {
+  if (!isInStep()) throw new Error(translate(OUT_OF_STEP));
+}
+
+/** For a failure that left the engine halfway. When it cannot go back either, slicing, saving, exporting and sending are blocked. */
+export async function returnToCurrentStep(settings: HistorySettings | undefined, changed: boolean): Promise<void> {
+  const { currentSnapshot } = useHistoryStore.getState();
+  const wentBack = !!settings && !!currentSnapshot && await restoreSnapshot(currentSnapshot, settings, changed).then(() => true, () => false);
+  useHistoryStore.setState({ outOfStep: !wentBack });
+}
+
+/** Puts a recorded plate back, with `settings`. `changed` when these are other settings than the active ones. */
+export async function restoreSnapshot(snap: HistorySnapshot, settings: HistorySettings, changed: boolean): Promise<void> {
   const engine = await getEngine();
 
   // Clear mesh cache in plate store since C++ object IDs will be re-assigned
   usePlateStore.setState({ meshCache: new Map() });
 
   if (snap.isEmpty) {
-    // Delete all current objects in engine
-    let currentObjs: any[] = [];
-    try {
-      if (typeof (engine as any).listObjects === 'function') {
-        currentObjs = await (engine as any).listObjects();
-      } else {
-        currentObjs = await engine.call('listObjects', {});
-      }
-    } catch (_) {}
-
-    for (const obj of currentObjs) {
-      try {
-        if (typeof (engine as any).deleteObject === 'function') {
-          await (engine as any).deleteObject(obj.id);
-        } else {
-          await engine.call('deleteObject', { objectId: obj.id });
-        }
-      } catch (_) {}
-    }
+    for (const { id } of await engine.listObjects()) await engine.deleteObject(id);
 
     usePlateStore.setState({ objects: [], selectedObjectId: null, selectedInstanceId: null });
     useObjectListStore.setState({ objects: [], selectedObjectId: null, selectedVolumeId: null });
@@ -712,84 +666,20 @@ async function restoreSnapshotInternal(snap: HistorySnapshot): Promise<void> {
 
     // Empty projects have no 3MF geometry, so restore their captured metadata.
     await restorePlatesOnEmptyCanvas(engine, snap.plateState);
-    await restoreSettingsOnEmptyCanvas(engine, snap.settings);
-  } else if (snap.filePath) {
-    // Restore from saved 3MF project
-    const openRes = await engine.call('openProject', { path: snap.filePath });
-
-    // openProject resets native config and clears options_override.
-    // Reapply modified options from snapshot to ensure native options_override matches.
-    if (snap.settings?.options && Object.keys(snap.settings.options).length > 0) {
-      await engine.call('setOptions', { options: snap.settings.options });
-    }
-
-    const effectiveConfig = await getConfig();
-    const state = useAppStore.getState();
-
-    const userName = (kind: 'printer' | 'process' | 'filament', name: string) =>
-      state.userPresets.some((p) => p.kind === kind && p.name === name) ? name : null;
-
-    if (snap.settings) {
-      const settings = snap.settings;
-      const filaments = (settings.filaments && settings.filaments.length > 0)
-        ? settings.filaments
-        : (openRes?.selectedPresets?.filaments || state.selectedFilaments);
-      const printer = settings.printer || openRes?.selectedPresets?.printer || state.selectedPrinter;
-      const process = settings.process || openRes?.selectedPresets?.process || state.selectedProcess;
-
-      useAppStore.setState({
-        currentConfig: effectiveConfig,
-        presetConfig: settings.presetConfig || state.presetConfig,
-        selectedVendor: settings.vendor || state.selectedVendor,
-        selectedPrinter: printer,
-        selectedProcess: process,
-        selectedFilaments: Array.isArray(filaments) ? [...filaments] : [filaments],
-        selectedFilament: Array.isArray(filaments) ? (filaments[0] || state.selectedFilament) : filaments,
-        activeUserPreset: {
-          printer: settings.activeUserPreset?.printer ?? userName('printer', printer),
-          process: settings.activeUserPreset?.process ?? userName('process', process),
-          filament: settings.activeUserPreset?.filament ?? userName('filament', Array.isArray(filaments) ? filaments[0] : filaments)
-        },
-        processOverrides: { ...(settings.processOverrides || {}) },
-        filamentOverrides: { ...(settings.filamentOverrides || {}) },
-        printerOverrides: { ...(settings.printerOverrides || {}) }
-      });
-    } else {
-      // Fallback if older snapshot has no settings
-      useAppStore.setState({ currentConfig: effectiveConfig });
-    }
-
-    try {
-      const rulesRes = await evaluateRules({ kind: 'print', filamentIndex: useAppStore.getState().activeFilamentSlot || 0 });
-      if (rulesRes) {
-        useAppStore.setState((s) => ({
-          rulesState: {
-            fields: { ...s.rulesState.fields, ...rulesRes.fields },
-            fixes: rulesRes.fixes || [],
-            messages: rulesRes.messages || []
-          }
-        }));
-      }
-    } catch (_) {}
   } else {
-    throw new Error(`Snapshot ${snap.id} has no valid geometry file to restore`);
+    await engine.call('openProject', { path: snap.filePath });
+    // Opening a project ends a calibration. On the bed of another printer it would print nothing.
+    if (snap.calibration?.printer === settings.selection.selectedPrinter) {
+      await engine.call('setCalibration', { calibration: snap.calibration!.state });
+    }
+    // The place of the prime tower belongs to the plate, unless that was recorded on another bed.
+    const { wipe_tower_x, wipe_tower_y, printable_area } = await getConfig();
+    if (printable_area === settings.currentConfig.printable_area) {
+      settings = { ...settings, currentConfig: { ...settings.currentConfig, wipe_tower_x, wipe_tower_y } };
+    }
   }
-
-  // Refresh plate store & object list store from engine
-  const refreshedObjects = await usePlateStore.getState().refreshObjects();
-  await useObjectListStore.getState().refreshTree();
-  if (snap.layerRanges) {
-    const listStore = useObjectListStore.getState();
-    const updated = listStore.objects.map((o, idx) => {
-      const match = snap.layerRanges?.find((lr) => lr.objectIndex === idx);
-      return { ...o, layerRanges: match ? match.ranges : [] };
-    });
-    useObjectListStore.setState({ objects: updated });
-  }
-
-  try {
-    await usePlatesStore.getState().fetchPlates();
-  } catch (_) {}
+  await applySettings(settings, changed);
+  const refreshedObjects = await reloadProject(snap.plateState?.plates.map(({ id }) => id));
 
   // Restore activePlateIndex if captured
   if (snap.plateState?.activePlateIndex !== undefined) {
@@ -806,31 +696,27 @@ async function restoreSnapshotInternal(snap: HistorySnapshot): Promise<void> {
   }
 
   // Safe selection restoration
-  const restoredSelection = restoreSelectionSafely(snap, refreshedObjects);
+  restoreSelectionSafely(snap, refreshedObjects);
+}
 
-  // Restore painting mode if it was active
-  if (snap.paintState?.isPaintingActive && restoredSelection) {
-    const targetObj = refreshedObjects.find((o) => o.id === restoredSelection.primary.objectId);
-
-    if (targetObj) {
-      try {
-        await usePaintingStore.getState().startPainting(targetObj.id, resolvePaintVolumeId(snap.paintState, targetObj.id));
-        if (snap.paintState.paintTarget) {
-          await usePaintingStore.getState().setPaintTarget(snap.paintState.paintTarget);
-        }
-      } catch (err) {
-        console.warn('[historyStore] Failed to restore painting mode:', err);
-      }
-    }
-  } else {
-    usePaintingStore.getState().stopPainting();
+/**
+ * Reads the objects, the object list and the plates from the engine, after it has loaded another project. When one of
+ * them fails, its store keeps what it showed before. That is not what would be sliced, so this throws.
+ */
+export async function reloadProject(plateIds?: number[]): Promise<PlateObject[]> {
+  await usePlateStore.getState().refreshObjects();
+  await useObjectListStore.getState().refreshTree();
+  await usePlatesStore.getState().fetchPlates(plateIds);
+  const { objects } = usePlateStore.getState();
+  const tree = useObjectListStore.getState();
+  const problem = tree.error ?? usePlatesStore.getState().error;
+  if (problem || !sameValue(objects.map(({ id }) => id), tree.objects.map(({ id }) => id))) {
+    throw new Error(problem ?? 'The objects could not be read');
   }
+  return objects;
 }
 
 // Global debug exposure for tests
 if (typeof window !== 'undefined') {
   (window as any).__historyStore = useHistoryStore;
-  getEngine().then((eng) => {
-    (window as any).__orcaEngine = eng;
-  }).catch(() => {});
 }

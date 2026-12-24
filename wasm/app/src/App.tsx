@@ -21,7 +21,9 @@ import { ErrorBanner } from './components/ErrorBanner';
 import { IsolationNotice } from './components/IsolationNotice';
 import { StepImportModal } from './components/StepImportModal';
 import { stopAppStartup } from './store/appStore';
+import { appCrashed } from './AppBoundary';
 import { EngineLoadingIndicator } from './components/EngineLoadingIndicator';
+import { usePlateStore } from './plate/plateStore';
 import { PlateView } from './plate/PlateView';
 import { PreviewView } from './preview/PreviewView';
 import { ManagePresetsDialog } from './presets/ManagePresetsDialog';
@@ -111,8 +113,9 @@ export const App: React.FC = () => {
     const current = ++mountGeneration.current;
     return () => {
       // StrictMode replays effects synchronously. Keep its one startup/download,
-      // while an actual unmount invalidates the pending initialization.
-      queueMicrotask(() => { if (mountGeneration.current === current) stopAppStartup(); });
+      // while an actual unmount invalidates the pending initialization. A crash
+      // unmounts too, and the engine stays then, so that the project can be saved.
+      queueMicrotask(() => { if (mountGeneration.current === current && !appCrashed()) stopAppStartup(); });
     };
   }, [initApp]);
 
@@ -125,7 +128,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (activeTab !== 'preview') return;
     const { sliceResult: sliced, isSlicing: busy, modelFile } = useAppStore.getState();
-    if (!sliced && !busy && modelFile) void useAppStore.getState().startSlice();
+    const hasModel = modelFile || usePlateStore.getState().objects.length > 0;
+    if (!sliced && !busy && hasModel) void useAppStore.getState().startSlice();
   }, [activeTab]);
 
   // Global drag-and-drop for .3mf project files, .gcode and model files

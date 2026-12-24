@@ -1,11 +1,10 @@
 import { usePlatesStore } from '../plates/platesStore';
 import { create } from 'zustand';
-import { addModel as addEngineModel, getEngine } from '../engine/orcaEngine';
-import { isStepFileName } from '../engine/stepModule';
+import { getEngine } from '../engine/orcaEngine';
 import { useAppStore } from '../store/appStore';
-import { useHistoryStore } from '../history';
+import { changesSettled } from '../store/changes';
+import { useHistoryStore, type HistoryStoreState } from '../history';
 import type { PlateObject, MeshBufferData, ViewerMeshData, BedConfig, GizmoMode } from './types';
-import type { StepImportOptions } from '../engine/types';
 import { groupScaleEntries } from './multiScale';
 
 export function parseMeshBuffer(bytes: Uint8Array): MeshBufferData {
@@ -36,7 +35,14 @@ export function parseMeshBuffer(bytes: Uint8Array): MeshBufferData {
 }
 
 const PASTE_OFFSET_MM = 20;
-let clipboardWork: Promise<void> = Promise.resolve();
+
+const edit: HistoryStoreState['edit'] = (...args) => useHistoryStore.getState().edit(...args);
+
+async function applyTransforms(entries: (InstanceRef & InstanceTransform)[]): Promise<void> {
+  const engine = await getEngine();
+  for (const entry of entries) await engine.call('setInstanceTransform', entry);
+  await usePlateStore.getState().refreshObjects(true);
+}
 
 /** Arrange options; an empty spacing uses the distance from the print settings. */
 export interface ArrangeSettings {
@@ -130,7 +136,6 @@ export interface PlateStoreState {
   setArrangeSettings: (settings: Partial<ArrangeSettings>) => void;
   arrangeDialogOpen: boolean;
   setArrangeDialogOpen: (open: boolean) => void;
-  importFile: (file: File, options?: StepImportOptions) => Promise<void>;
 }
 
 export const usePlateStore = create<PlateStoreState>((set, get) => ({
@@ -240,6 +245,8 @@ export const usePlateStore = create<PlateStoreState>((set, get) => ({
 
       // Publish objects with current native membership after every completed mutation.
       await usePlatesStore.getState().fetchPlates();
+      // Deleting its last object ends a calibration. Its settings go back here, as part of the same undo step.
+      if (!useAppStore.getState().isModelLoading) await (await import('../calibration/calibrationRunner')).endCalibration();
       set({ objects: objs });
 
       // Keep surviving selected instances, promoting an extra if the primary was removed.
@@ -324,62 +331,57 @@ export const usePlateStore = create<PlateStoreState>((set, get) => ({
     const refs = [{ objectId: selectedObjectId, instanceId: selectedInstanceId }, ...extraSelection];
     const plates = usePlatesStore.getState();
     const origin = plates.plates[plates.activePlateIndex]?.origin ?? [0, 0, 0];
-    clipboardWork = (async () => {
-      const engine = await getEngine();
-      await engine.call('copySelection', { instances: refs, cut });
-      set({ clipboard: refs, clipboardOrigin: [...origin] as [number, number, number] });
-      if (cut) {
-        await get().refreshObjects();
-        await useHistoryStore.getState().commitTransaction('Cut objects');
+    const { clipboard, clipboardOrigin } = get();
+    // Set at once, so that a paste may follow while the engine is still copying.
+    set({ clipboard: refs, clipboardOrigin: [...origin] as [number, number, number] });
+    await edit('Cut objects', async () => {
+      try {
+        await (await getEngine()).call('copySelection', { instances: refs, cut });
+      } catch (error) {
+        set({ clipboard, clipboardOrigin });
+        throw error;
       }
-    })();
-    await clipboardWork;
+      if (!cut) return false;
+      await get().refreshObjects();
+    }, { keepSlice: !cut });
   },
 
   cutSelected: async () => get().copySelected(true),
 
   pasteClipboard: async () => {
-    await clipboardWork;
     if (!get().clipboard.length) return;
-    const engine = await getEngine();
     const plates = usePlatesStore.getState();
     const origin = plates.plates[plates.activePlateIndex]?.origin ?? [0, 0, 0];
     const copiedOrigin = get().clipboardOrigin;
     const offset = origin.map((value, index) => value - copiedOrigin[index] + (index < 2 ? PASTE_OFFSET_MM : 0));
-    const result = await engine.call('pasteSelection', { offset }) as { objectIds: number[] };
-    const after = await get().refreshObjects();
-    const [first, ...rest] = result.objectIds.flatMap((id) => after.find((o) => o.id === id)?.instances.map((i) => ({ objectId: id, instanceId: i.id })) ?? []);
-    if (first) set({ selectedObjectId: first.objectId, selectedInstanceId: first.instanceId, extraSelection: rest });
-    await useHistoryStore.getState().commitTransaction(result.objectIds.length > 1 ? 'Paste objects' : 'Paste object');
+    await edit(get().clipboard.length > 1 ? 'Paste objects' : 'Paste object', async () => {
+      const result = await (await getEngine()).call('pasteSelection', { offset }) as { objectIds: number[] };
+      const after = await get().refreshObjects();
+      const [first, ...rest] = result.objectIds.flatMap((id) => after.find((o) => o.id === id)?.instances.map((i) => ({ objectId: id, instanceId: i.id })) ?? []);
+      if (first) set({ selectedObjectId: first.objectId, selectedInstanceId: first.instanceId, extraSelection: rest });
+    });
   },
 
   mirrorSelected: async (axis) => {
     const { selectedObjectId, selectedInstanceId, extraSelection } = get();
     if (selectedObjectId === null || selectedInstanceId === null) return;
-    const engine = await getEngine();
-    for (const { objectId, instanceId } of [{ objectId: selectedObjectId, instanceId: selectedInstanceId }, ...extraSelection]) {
-      await engine.call('mirrorInstance', { objectId, instanceId, axis });
-    }
-    await get().refreshObjects();
-    try {
-      await useHistoryStore.getState().commitTransaction(`Mirror ${'XYZ'[axis]}`);
-    } catch (_) {}
+    await edit(`Mirror ${'XYZ'[axis]}`, async () => {
+      const engine = await getEngine();
+      for (const { objectId, instanceId } of [{ objectId: selectedObjectId, instanceId: selectedInstanceId }, ...extraSelection]) {
+        await engine.call('mirrorInstance', { objectId, instanceId, axis });
+      }
+      await get().refreshObjects();
+    });
   },
 
   deleteAll: async () => {
+    // An edit on its way, such as a paste, may still add objects.
+    await changesSettled();
     await get().deleteObjects(get().objects.map((o) => o.id));
   },
 
   setInstanceTransforms: async (entries) => {
-    if (entries.length === 0) return;
-    const engine = await getEngine();
-    for (const { objectId, instanceId, ...transform } of entries) {
-      await engine.call('setInstanceTransform', { objectId, instanceId, ...transform });
-    }
-    await get().refreshObjects(true);
-    try {
-      await useHistoryStore.getState().commitTransaction('Transform objects');
-    } catch (_) {}
+    if (entries.length) await edit('Transform objects', () => applyTransforms(entries));
   },
 
   setMeasureActive: (active) => set({ measureActive: active, measurePoints: [], ...(active ? { explodeActive: false } : {}) }),
@@ -442,38 +444,30 @@ export const usePlateStore = create<PlateStoreState>((set, get) => ({
   },
 
   setVolumeTransform: async (objectId, volumeId, transform) => {
-    const engine = await getEngine();
-    await engine.call('setVolumeTransform', { objectId, volumeId, ...transform });
-    const cache = new Map(get().meshCache);
-    cache.delete(objectId);
-    set({ meshCache: cache });
-    await get().refreshObjects();
-    useAppStore.getState().invalidateSlicePreview();
-    await useHistoryStore.getState().commitTransaction('Transform part');
+    await edit('Transform part', async () => {
+      await (await getEngine()).call('setVolumeTransform', { objectId, volumeId, ...transform });
+      await get().refreshObjects();
+    });
   },
 
   setInstanceTransform: async (objectId, instanceId, transform) => {
-    const engine = await getEngine();
-    if (typeof (engine as any).setInstanceTransform === 'function') {
-      await (engine as any).setInstanceTransform({ objectId, instanceId, ...transform });
-    } else {
-      await engine.call('setInstanceTransform', { objectId, instanceId, ...transform });
-    }
-    await get().refreshObjects(true);
-    try {
-      await useHistoryStore.getState().commitTransaction('Transform object');
-    } catch (_) {}
+    await edit('Transform object', () => applyTransforms([{ objectId, instanceId, ...transform }]));
   },
 
   moveSelection: async (delta: [number, number, number]) => {
-    const { objects, selectedObjectId, selectedInstanceId, extraSelection } = get();
+    const { selectedObjectId, selectedInstanceId, extraSelection } = get();
     if (selectedObjectId === null || selectedInstanceId === null) return;
     const refs = [{ objectId: selectedObjectId, instanceId: selectedInstanceId }, ...extraSelection];
-    const entries = refs.flatMap((r) => {
-      const inst = objects.find((o) => o.id === r.objectId)?.instances.find((i) => i.id === r.instanceId);
-      return inst ? [{ ...r, offset: [inst.offset[0] + delta[0], inst.offset[1] + delta[1], inst.offset[2] + delta[2]] as [number, number, number] }] : [];
+    await edit('Transform objects', async () => {
+      // Read once it is this move's turn: the one before it may still have been under way.
+      const { objects } = get();
+      const entries = refs.flatMap((r) => {
+        const inst = objects.find((o) => o.id === r.objectId)?.instances.find((i) => i.id === r.instanceId);
+        return inst ? [{ ...r, offset: [inst.offset[0] + delta[0], inst.offset[1] + delta[1], inst.offset[2] + delta[2]] as [number, number, number] }] : [];
+      });
+      if (!entries.length) return false;
+      await applyTransforms(entries);
     });
-    await get().setInstanceTransforms(entries);
   },
 
   rotateSelection: async (euler: [number, number, number]) => {
@@ -483,55 +477,40 @@ export const usePlateStore = create<PlateStoreState>((set, get) => ({
   },
 
   scaleSelection: async (scale: [number, number, number]) => {
-    const { selectedObjectId, selectedInstanceId, extraSelection, objects, isLoading } = get();
+    const { selectedObjectId, selectedInstanceId, extraSelection, isLoading } = get();
     if (isLoading || useHistoryStore.getState().isRestoring || useAppStore.getState().isSelectingPreset ||
         useAppStore.getState().isSlicing || useAppStore.getState().isModelLoading ||
         scale.some(v => !Number.isFinite(v) || v <= 0)) return;
     if (selectedObjectId === null || selectedInstanceId === null) return;
-    if (extraSelection.length) {
-      set({ isLoading: true });
-      try {
-        const entries = await groupScaleEntries(objects,
-          [{ objectId: selectedObjectId, instanceId: selectedInstanceId }, ...extraSelection], scale, get().getMesh);
-        // Reject a changed selection/removal while meshes were being loaded.
-        if (get().objects !== objects || get().selectedObjectId !== selectedObjectId ||
-            get().selectedInstanceId !== selectedInstanceId || get().extraSelection !== extraSelection) return;
-        await get().setInstanceTransforms(entries);
-        if (entries.length) useAppStore.getState().invalidateSlicePreview();
-      } finally { set({ isLoading: false }); }
+    if (!extraSelection.length) {
+      await get().setInstanceTransform(selectedObjectId, selectedInstanceId, { scale });
       return;
     }
-    await get().setInstanceTransform(selectedObjectId, selectedInstanceId, { scale });
+    set({ isLoading: true });
+    try {
+      await edit('Transform objects', async () => {
+        const { objects } = get();
+        const entries = await groupScaleEntries(objects,
+          [{ objectId: selectedObjectId, instanceId: selectedInstanceId }, ...extraSelection], scale, get().getMesh);
+        // Reject a removal while meshes were being loaded.
+        if (!entries.length || get().objects !== objects) return false;
+        await applyTransforms(entries);
+      });
+    } finally { set({ isLoading: false }); }
   },
 
   deleteSelected: async () => {
     const { selectedObjectId, selectedInstanceId, extraSelection } = get();
     if (selectedObjectId === null || selectedInstanceId === null) return;
-    const engine = await getEngine();
-    await engine.call('deleteInstances', {
-      instances: [{ objectId: selectedObjectId, instanceId: selectedInstanceId }, ...extraSelection]
+    await edit('Delete selected instances', async () => {
+      await (await getEngine()).call('deleteInstances', {
+        instances: [{ objectId: selectedObjectId, instanceId: selectedInstanceId }, ...extraSelection]
+      });
+      await get().refreshObjects();
     });
-    await get().refreshObjects();
-    await useHistoryStore.getState().commitTransaction('Delete selected instances');
   },
 
-  deleteObject: async (objectId: number) => {
-    const engine = await getEngine();
-    if (typeof (engine as any).deleteObject === 'function') {
-      await (engine as any).deleteObject(objectId);
-    } else {
-      await engine.call('deleteObject', { objectId });
-    }
-
-    const { meshCache } = get();
-    meshCache.delete(objectId);
-    set({ meshCache: new Map(meshCache) });
-
-    await get().refreshObjects();
-    try {
-      await useHistoryStore.getState().commitTransaction('Delete object');
-    } catch (_) {}
-  },
+  deleteObject: (objectId: number) => get().deleteObjects([objectId]),
 
   mergeSelected: async () => {
     const { selectedObjectId, selectedInstanceId, extraSelection } = get();
@@ -539,54 +518,30 @@ export const usePlateStore = create<PlateStoreState>((set, get) => ({
     const instances = [{ objectId: selectedObjectId, instanceId: selectedInstanceId }, ...extraSelection];
     if (instances.length < 2) return;
 
-    const engine = await getEngine();
-    const result: any = await engine.call('mergeObjects', { instances });
+    await edit('Merge to multipart object', async () => {
+      const result: any = await (await getEngine()).call('mergeObjects', { instances });
+      await get().refreshObjects();
+      const objStore = (await import('../objectlist/objectListStore')).useObjectListStore.getState();
+      await objStore.refreshTree();
 
-    const { meshCache, viewerMeshCache } = get();
-    const newMeshCache = new Map(meshCache);
-    const newViewerCache = new Map(viewerMeshCache);
-    for (const inst of instances) {
-      newMeshCache.delete(inst.objectId);
-      newViewerCache.delete(inst.objectId);
-    }
-    set({ meshCache: newMeshCache, viewerMeshCache: newViewerCache });
-
-    await get().refreshObjects();
-    const objStore = (await import('../objectlist/objectListStore')).useObjectListStore.getState();
-    await objStore.refreshTree();
-
-    const mergedId = result?.objectId ?? result?.id;
-    if (mergedId !== undefined) {
-      const updated = get().objects.find((o) => o.id === mergedId);
-      const newInstId = updated?.instances?.[0]?.id ?? null;
-      get().selectObject(mergedId, newInstId);
-      objStore.selectItem(mergedId, null);
-    }
-
-    useAppStore.getState().invalidateSlicePreview();
-    try {
-      await useHistoryStore.getState().commitTransaction('Merge to multipart object');
-    } catch (_) {}
+      const mergedId = result?.objectId ?? result?.id;
+      if (mergedId !== undefined) {
+        const updated = get().objects.find((o) => o.id === mergedId);
+        const newInstId = updated?.instances?.[0]?.id ?? null;
+        get().selectObject(mergedId, newInstId);
+        objStore.selectItem(mergedId, null);
+      }
+    });
   },
 
   convertVolumeType: async (objectId: number, volumeId: number, type: 'part' | 'negative' | 'modifier' | 'support_blocker' | 'support_enforcer') => {
-    const engine = await getEngine();
-    await engine.call('setVolumeType', { objectId, volumeId, type });
-    const { meshCache, viewerMeshCache } = get();
-    const newMeshCache = new Map(meshCache);
-    const newViewerCache = new Map(viewerMeshCache);
-    newMeshCache.delete(objectId);
-    newViewerCache.delete(objectId);
-    set({ meshCache: newMeshCache, viewerMeshCache: newViewerCache });
-
-    await get().refreshObjects();
-    const objStore = (await import('../objectlist/objectListStore')).useObjectListStore.getState();
-    await objStore.refreshTree();
-    objStore.selectItem(objectId, volumeId);
-    useAppStore.getState().invalidateSlicePreview();
-    try {
-      await useHistoryStore.getState().commitTransaction('Change part type');
-    } catch (_) {}
+    await edit('Change part type', async () => {
+      await (await getEngine()).call('setVolumeType', { objectId, volumeId, type });
+      await get().refreshObjects();
+      const objStore = (await import('../objectlist/objectListStore')).useObjectListStore.getState();
+      await objStore.refreshTree();
+      objStore.selectItem(objectId, volumeId);
+    });
   },
 
   duplicateSelected: async () => {
@@ -596,99 +551,48 @@ export const usePlateStore = create<PlateStoreState>((set, get) => ({
   },
 
   duplicateRefs: async (refs) => {
-    const engine = await getEngine();
-    for (const { objectId, instanceId } of refs) {
-      await engine.call('duplicateInstance', { objectId, instanceId });
-    }
-    await get().refreshObjects();
-    try {
-      await useHistoryStore.getState().commitTransaction(refs.length > 1 ? 'Duplicate instances' : 'Duplicate instance');
-    } catch (_) {}
+    await edit(refs.length > 1 ? 'Duplicate instances' : 'Duplicate instance', async () => {
+      const engine = await getEngine();
+      for (const { objectId, instanceId } of refs) {
+        await engine.call('duplicateInstance', { objectId, instanceId });
+      }
+      await get().refreshObjects();
+    });
   },
 
   deleteObjects: async (objectIds) => {
     const ids = [...new Set(objectIds)];
     if (ids.length === 0) return;
-    const engine = await getEngine();
-    const { meshCache } = get();
-    for (const objectId of ids) {
-      await engine.call('deleteObject', { objectId });
-      meshCache.delete(objectId);
-    }
-    set({ meshCache: new Map(meshCache) });
-    await get().refreshObjects();
-    try {
-      await useHistoryStore.getState().commitTransaction(ids.length > 1 ? 'Delete objects' : 'Delete object');
-    } catch (_) {}
+    await edit(ids.length > 1 ? 'Delete objects' : 'Delete object', async () => {
+      const engine = await getEngine();
+      for (const objectId of ids) await engine.call('deleteObject', { objectId });
+      await get().refreshObjects();
+    });
   },
 
   arrange: async (useBed = false) => {
     set({ isLoading: true });
     try {
-      const engine = await getEngine();
-      const { spacing, allowRotations } = get().arrangeSettings;
-      const args: any = { useBed, ...(spacing !== null ? { spacing } : {}), allowRotations, lockedOrientations: get().lockedOrientations };
-      const { plateScope } = get().arrangeSettings;
-      if (plateScope === 'current') {
-        const activePlate = usePlatesStore.getState().activePlateIndex;
-        if (activePlate >= 0) args.plateIndex = activePlate;
-      }
-      const plates = usePlatesStore.getState();
-      const targets = useBed && plateScope !== 'current'
-        ? (await plates.fetchPlates()).map((plate) => plate.index)
-        : [args.plateIndex];
-      for (const plateIndex of targets) {
-        const options = { ...args, ...(plateIndex !== undefined ? { plateIndex } : {}) };
-        if (typeof (engine as any).arrange === 'function') {
-          await (engine as any).arrange(options);
-        } else {
-          await engine.call('arrange', options);
-        }
-      }
-      await get().refreshObjects();
-      try {
-        await useHistoryStore.getState().commitTransaction('Arrange objects');
-      } catch (_) {}
-    } finally {
-      set({ isLoading: false });
-    }
-  },
-
-  importFile: async (file: File, options?: StepImportOptions) => {
-    set({ isLoading: true });
-    try {
-      const engine = await getEngine();
-      const buffer = await file.arrayBuffer();
-      const bytes = new Uint8Array(buffer);
-
-      if (isStepFileName(file.name)) {
-        // The engine has no STEP reader; the STEP module tessellates it first.
-        await addEngineModel(file.name, bytes, options);
-      } else if (typeof (engine as any).addModel === 'function') {
-        await (engine as any).addModel(file.name, bytes, options);
-      } else if (typeof (engine as any).loadModel === 'function' && get().objects.length === 0) {
-        await (engine as any).loadModel(file.name, bytes, options);
-      } else {
-        await engine.call('addModel', { fileName: file.name, bytes });
-      }
-
-      await get().arrange();
-      await get().refreshObjects();
-
-      useAppStore.setState({
-        modelFile: { name: file.name, size: file.size }
-      });
-      try {
-        await useHistoryStore.getState().commitTransaction(`Import ${file.name}`);
-      } catch (_) {}
-    } catch (err) {
-      console.error('[plateStore] Failed to import model file:', err);
-      throw err;
+      await edit('Arrange objects', () => arrangeObjects(useBed));
     } finally {
       set({ isLoading: false });
     }
   }
 }));
+
+/** Arranges as part of another edit; `arrange` is an edit of its own. */
+export async function arrangeObjects(useBed: boolean): Promise<void> {
+  const engine = await getEngine();
+  const { arrangeSettings: { spacing, allowRotations, plateScope }, lockedOrientations, refreshObjects } = usePlateStore.getState();
+  const plates = usePlatesStore.getState();
+  const targets = plateScope === 'current' ? [plates.activePlateIndex]
+    : useBed ? (await plates.fetchPlates()).map((plate) => plate.index) : [undefined];
+  for (const plateIndex of targets) {
+    await engine.call('arrange', { useBed, ...(spacing !== null && { spacing }), allowRotations, lockedOrientations,
+      ...(plateIndex !== undefined && { plateIndex }) });
+  }
+  await refreshObjects();
+}
 
 // Expose on window for easy headless / Playwright test access
 if (typeof window !== 'undefined') {

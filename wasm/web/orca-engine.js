@@ -4,6 +4,8 @@
  * Communicates with engine-worker.js via Web Worker RPC.
  */
 
+import { autoThreads } from './engine-core.js';
+
 export function isAppleMobile(navigatorLike = typeof navigator === 'undefined' ? {} : navigator) {
   const userAgent = navigatorLike?.userAgent || '';
   return /iPhone|iPad|iPod/i.test(userAgent)
@@ -20,10 +22,14 @@ export function supportsMemory64() {
   }
 }
 
+/** Whether this browser needs the wasm32 builds. The engine and the G-code preview both ask here. */
+export function needsWasm32Runtime({ navigatorLike, memory64Supported } = {}) {
+  return isAppleMobile(navigatorLike) || !(memory64Supported ?? supportsMemory64());
+}
+
 export function selectEngineModuleUrls({ navigatorLike, memory64Supported } = {}) {
   const base = new URL('/engine/', import.meta.url);
-  const useWasm32 = isAppleMobile(navigatorLike) || !(memory64Supported ?? supportsMemory64());
-  if (useWasm32) return [new URL('wasm32/orca_engine.mjs', base).href];
+  if (needsWasm32Runtime({ navigatorLike, memory64Supported })) return [new URL('wasm32/orca_engine.mjs', base).href];
   return [
     new URL('memory64/orca_engine.mjs', base).href,
     new URL('orca_engine.mjs', base).href
@@ -35,13 +41,15 @@ export function selectEngineModuleUrls({ navigatorLike, memory64Supported } = {}
  * @property {string} [workerUrl] - URL to engine-worker.js
  * @property {string} [moduleUrl] - URL to orca_engine.mjs
  * @property {string} [profilesUrl] - Base URL to packed vendor profiles directory
- * @property {number} [threads] - Requested slicing concurrency (default: Math.min(hardwareConcurrency, 8)); the generated loader controls worker preloading
+ * @property {number} [threads] - Requested slicing concurrency (default: all cores up to 8 below 12 cores, otherwise 12); the generated loader controls worker preloading
+ * @property {() => void} [onStopped] - Called when the worker of a created engine dies. The engine cannot be used again
  */
 
 /**
  * @typedef {Object} PresetItem
  * @property {string} name
- * @property {string} vendor
+ * @property {string} vendor - The brand's display name, empty without a brand
+ * @property {string} bundle - The brand's id, empty without a brand
  * @property {boolean} isSystem
  * @property {boolean} isCompatible
  * @property {string} inherits
@@ -66,7 +74,11 @@ export function selectEngineModuleUrls({ navigatorLike, memory64Supported } = {}
  * @property {number} filamentMm - Filament length used in mm
  * @property {number} filamentG - Filament weight used in grams
  * @property {string[]} warnings - Any slicing warnings
+ * @property {boolean} [toolpathOutside] - A printing path leaves the bed
  */
+
+/** How long a new worker may take to send its first message. */
+const WORKER_START_MS = 30_000;
 
 export class OrcaEngine {
   /**
@@ -77,13 +89,37 @@ export class OrcaEngine {
     this._worker = worker;
     this._options = options;
     this._nextId = 1;
-    this._disposed = false;
+    this._ready = false;
+    /** @type {Error | null} Why no more calls are possible. */
+    this._stopError = null;
     /** @type {Map<number, { resolve: Function, reject: Function, onProgress?: Function, cleanup?: Function }>} */
     this._pending = new Map();
+    // A worker that dies before it has said anything cannot be noticed in any other way.
+    this._startTimer = setTimeout(() => {
+      this._neverStarted = true;
+      this._fail('The worker did not start');
+    }, WORKER_START_MS);
 
     this._worker.onmessage = (event) => {
+      clearTimeout(this._startTimer);
       const data = event.data;
       if (!data || typeof data !== 'object') return;
+
+      // Browsers send no event when a worker disappears. The worker holds this
+      // lock for its whole life, so getting the lock means that it is gone.
+      // Every browser with cross-origin isolation, which the engine needs, has Web Locks.
+      // When one refuses the lock, the engine goes on without this detection.
+      if (data.lifeLock !== undefined) {
+        if (data.lifeLock) navigator.locks.request(data.lifeLock, () => this._fail('The worker disappeared'))
+          .catch(err => console.warn('[engine] this page cannot notice when the worker dies:', err));
+        return;
+      }
+
+      // The WebAssembly module crashed, so the running call never gets a reply.
+      if (data.crashed) {
+        this._fail(data.crashed);
+        return;
+      }
 
       // Streaming progress update for an in-flight operation
       if (data.progress !== undefined) {
@@ -113,14 +149,46 @@ export class OrcaEngine {
       }
     };
 
+    // A worker that cannot start only reports an uncaught error. Later ones leave the engine working:
+    // the worker tells a crash apart, see engine-worker.js.
     this._worker.onerror = (event) => {
-      const err = new Error(event.message || 'Worker encountered an error');
-      for (const handler of this._pending.values()) {
-        if (handler.cleanup) handler.cleanup();
-        handler.reject(err);
-      }
-      this._pending.clear();
+      if (this._ready) console.error('[engine] uncaught error:', event.message);
+      else this._fail(event.message);
     };
+    // The reply is lost, and it does not say to which call. By its name a caller can tell that the engine may have done the work.
+    this._worker.onmessageerror = () => this._rejectPending(
+      Object.assign(new Error('A reply of the slicing engine could not be read'), { name: 'LostReplyError' }));
+  }
+
+  /**
+   * Stops for good after a fatal worker error and tells the owner.
+   * @private
+   */
+  _fail(reason) {
+    if (this._stopError) return;
+    console.error('[engine] stopped:', reason);
+    this._stop(new Error('The slicing engine stopped', { cause: reason }));
+    this._onStopped?.();
+  }
+
+  /**
+   * Rejects every pending and later call and ends the worker.
+   * @private
+   */
+  _stop(err) {
+    clearTimeout(this._startTimer);
+    this._stopError = err;
+    this._rejectPending(err);
+    this._worker.terminate();
+  }
+
+  /** @private */
+  _rejectPending(err) {
+    for (const handler of this._pending.values()) {
+      if (handler.cleanup) handler.cleanup();
+      handler.reject(err);
+    }
+    this._pending.clear();
   }
 
   /**
@@ -129,17 +197,12 @@ export class OrcaEngine {
    * @returns {Promise<OrcaEngine>}
    */
   static async create(options = {}) {
-    const defaultThreads = Math.min(
-      typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4,
-      8
-    );
-
     const merged = {
       workerUrl: options.workerUrl || new URL('./engine-worker.js', import.meta.url).href,
       profilesUrl: options.profilesUrl
         ? new URL(options.profilesUrl, import.meta.url).href
         : new URL('/wasm/build/web/profiles/', import.meta.url).href,
-      threads: typeof options.threads === 'number' ? options.threads : defaultThreads
+      threads: typeof options.threads === 'number' ? options.threads : autoThreads()
     };
 
     const moduleUrls = options.moduleUrl
@@ -154,11 +217,14 @@ export class OrcaEngine {
       try {
         if (options.signal?.aborted) abort();
         await engine._call('init', { moduleUrl, profilesUrl: merged.profilesUrl, threads: merged.threads }, { onProgress: options.onProgress });
+        engine._onStopped = options.onStopped;
+        engine._ready = true;
         return engine;
       } catch (error) {
         lastError = error;
         engine.dispose();
-        if (options.signal?.aborted) throw error;
+        // The other runtime needs a worker too, so it would only double the wait.
+        if (options.signal?.aborted || engine._neverStarted) throw error;
       } finally {
         options.signal?.removeEventListener('abort', abort);
       }
@@ -171,7 +237,7 @@ export class OrcaEngine {
    * @private
    */
   _call(method, args = {}, { onProgress, signal, transfer = [] } = {}) {
-    if (this._disposed) return Promise.reject(new Error('Engine has been disposed'));
+    if (this._stopError) return Promise.reject(this._stopError);
     if (signal?.aborted) {
       const err = new Error('canceled');
       err.name = 'AbortError';
@@ -243,6 +309,9 @@ export class OrcaEngine {
    * @param {string} params.printer
    * @param {string} [params.printerName]
    * @param {Record<string, string>} [params.printerOverrides]
+   * @param {string} [params.process] - System process that filaments must fit besides the printer
+   * @param {string} [params.processName] - The user process based on it
+   * @param {Record<string, string>} [params.processOverrides]
    * @param {Array<{ name: string, kind: "process"|"filament", inherits: string, values?: Record<string, string> }>} [params.userPresets]
    * @returns {Promise<{ compatibleUserPresets: string[], compatibleProcesses: string[], compatibleFilaments: string[] }>}
    */
@@ -710,15 +779,11 @@ export class OrcaEngine {
    * @returns {Promise<SliceResult>}
    */
   async slice(options = {}) {
-    const defaultThreads = Math.min(
-      typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4,
-      8
-    );
     const configuredThreads = (typeof options.threads === 'number' && options.threads > 0)
       ? options.threads
       : (typeof this._options?.threads === 'number' && this._options.threads > 0)
         ? this._options.threads
-        : defaultThreads;
+        : autoThreads();
     const threads = Math.max(1, Math.floor(configuredThreads));
     const { onProgress, signal, plateIndex } = options;
     const outPath = options.outPath || (typeof plateIndex === 'number' ? `/out/plate_${plateIndex + 1}.gcode` : '/out/plate_1.gcode');
@@ -733,15 +798,7 @@ export class OrcaEngine {
    * Disposes of the engine and terminates the background Web Worker.
    */
   dispose() {
-    if (this._disposed) return;
-    this._disposed = true;
-    const err = new Error('Engine has been disposed');
-    for (const handler of this._pending.values()) {
-      if (handler.cleanup) handler.cleanup();
-      handler.reject(err);
-    }
-    this._pending.clear();
-    this._worker.terminate();
+    if (!this._stopError) this._stop(new Error('Engine has been disposed'));
   }
 }
 

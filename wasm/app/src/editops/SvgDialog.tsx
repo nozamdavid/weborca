@@ -1,6 +1,7 @@
 import React, { useRef } from 'react';
 import { useEditOpsStore } from './editOpsStore';
 import { usePlateStore } from '../plate/plateStore';
+import { currentProject, isCurrentProject } from '../store/changes';
 import { Dialog } from '../components/Dialog';
 import { useTranslation } from "../i18n";
 
@@ -30,10 +31,10 @@ export const SvgDialog: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    const project = currentProject();
     const reader = new FileReader();
     reader.onload = () => {
-      const text = reader.result as string;
-      setSvgData(text, file.name);
+      if (isCurrentProject(project)) setSvgData(reader.result as string, file.name);
     };
     reader.readAsText(file);
   };

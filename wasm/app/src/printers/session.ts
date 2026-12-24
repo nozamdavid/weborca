@@ -19,6 +19,7 @@ let frameFocusCheck: ReturnType<typeof setTimeout> | undefined;
 let started = false;
 let syncing = false;
 let resync = false;
+let filamentSync = false;
 let previousPrinters: PhysicalPrinter[] | undefined;
 const store = usePrinterConnectionStore;
 const refreshIntervalMs = 15_000;
@@ -35,7 +36,7 @@ function active(): boolean {
   const remote = state.printers.find(p => p.id === state.selectedPrinterId)?.octoeverywhere?.mode === 'remote';
   // Reload can report no focus before any browser focus event. Allow the visible
   // remote session to start, then obey the normal focus lifecycle.
-  return state.deviceTabActive && (typeof document === 'undefined' ||
+  return (state.deviceTabActive || filamentSync) && (typeof document === 'undefined' ||
     (!document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus() || (remote && startupFocus))));
 }
 function watchFrameFocus() {
@@ -74,6 +75,12 @@ export function reconnectPrinterSession() {
   if (store.getState().status !== 'error' || !active()) return;
   clearTimeout(retry); retry = undefined;
   failed = false;
+  sync();
+}
+
+/** While the filament sync dialog is open, the selected printer is read away from the Device page too, and at once. */
+export function readForFilamentSync(open: boolean) {
+  filamentSync = open;
   sync();
 }
 
@@ -135,7 +142,7 @@ function syncOnce() {
   const remaining = lastRefreshedAt === null ? 0 : refreshIntervalMs - (Date.now() - lastRefreshedAt);
   // A resumed session keeps its display snapshot until a fresh read is due.
   // Error recovery (including manual Retry) must still reconnect immediately.
-  if ((printer.octoeverywhere?.mode !== 'remote' || connectionAttempted) && status !== 'error' && remaining > 0) {
+  if (!filamentSync && (printer.octoeverywhere?.mode !== 'remote' || connectionAttempted) && status !== 'error' && remaining > 0) {
     if (refreshWait === undefined) {
       const epoch = generation;
       refreshWait = setTimeout(() => {
@@ -162,8 +169,8 @@ function syncOnce() {
     if (!current()) return;
     stopMonitoring();
     failed = true;
-    // Schedule before notifying subscribers: a store update may reenter sync().
-    retryLater();
+    // Schedule before notifying subscribers: a store update may reenter sync(). `retry: false` is for what waiting cannot change.
+    if ((error as { retry?: boolean }).retry !== false) retryLater();
     store.setState({ liveState: null, status: 'error', error: error.message });
   };
   deadline = setTimeout(() => onError(new Error('Printer monitoring timed out. Retrying when active.')), 35_000);

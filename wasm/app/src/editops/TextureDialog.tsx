@@ -5,9 +5,8 @@ import { usePlateStore } from '../plate/plateStore';
 import { useObjectListStore } from '../objectlist/objectListStore';
 import { useHistoryStore } from '../history/historyStore';
 import { getEngine } from '../engine/orcaEngine';
-import { refreshAndCommit, stopConflictingTools, useEditOpsStore } from './editOpsStore';
+import { refreshMeshes, stopConflictingTools, useEditOpsStore } from './editOpsStore';
 import { useTranslation } from '../i18n';
-import { useAppStore } from '../store/appStore';
 
 const bundledTextures = Object.entries(import.meta.glob('../../../../resources/textures/displacement/*.png', { eager: true, query: '?url', import: 'default' }))
   .map(([path, url]) => ({ name: path.split('/').pop()!.replace(/\.png$/, ''), url: url as string }))
@@ -99,22 +98,24 @@ const TextureForm: React.FC = () => {
     if (busy || loading || !valid || !image || target.objectId == null || target.volumeId == null || useHistoryStore.getState().isRestoring) return;
     useEditOpsStore.setState({ isOperating: true }); setError('');
     let geometryChanged = baked;
+    const { objectId } = target;
     try {
-      if (!geometryChanged) {
-        await stopConflictingTools();
-        const engine = await getEngine();
-        const result = await engine.call('textureDisplace', { ...target, image, depth, tileSize, rotation, midlevel, projection, invert });
-        if (!result.success) throw new Error(result.error ?? 'Texture bake failed.');
-        geometryChanged = true;
-        setBaked(true);
-        useAppStore.getState().invalidateSlicePreview();
-      }
-      await refreshAndCommit('Bake texture displacement', [target.objectId], target.objectId);
+      if (!geometryChanged) await stopConflictingTools();
+      await useHistoryStore.getState().edit('Bake texture displacement', async () => {
+        if (!geometryChanged) {
+          const engine = await getEngine();
+          const result = await engine.call('textureDisplace', { ...target, image, depth, tileSize, rotation, midlevel, projection, invert });
+          if (!result.success) throw new Error(result.error ?? 'Texture bake failed.');
+          geometryChanged = true;
+          setBaked(true);
+        }
+        await refreshMeshes([objectId], objectId);
+      });
       useEditOpsStore.setState({ activeDialog: null });
     } catch (e) {
       const detail = e instanceof Error ? e.message : 'Update failed.';
       setError(geometryChanged
-        ? `The geometry was baked, but updating the scene or saving Undo history failed. Retry update to finish without baking again. ${detail}`
+        ? `The geometry was baked, but updating the scene failed. Retry update to finish without baking again. ${detail}`
         : detail);
     }
     finally { useEditOpsStore.setState({ isOperating: false }); }

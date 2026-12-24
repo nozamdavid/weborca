@@ -2,6 +2,8 @@ import React, { useRef, useState } from 'react';
 import { useHelpStore } from '../shell/HelpDialogs';
 import { Dialog } from '../components/Dialog';
 import { useAppStore } from '../store/appStore';
+import { usePlateStore } from '../plate/plateStore';
+import { useOfferedUserPresets } from '../presets/useOfferedUserPresets';
 import { SavedPrinterSelector } from '../printers/SavedPrinterSelector';
 import { ADD_FILAMENT, openAddFilament } from '../wizard/addFilament';
 import { useHistoryStore } from '../history';
@@ -50,14 +52,16 @@ function MobileMenu({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
   const s = useAppStore();
   const history = useHistoryStore();
+  const hasObjects = usePlateStore(state => state.objects.length > 0);
   const busy = mobileBusy(s);
+  const userPresets = useOfferedUserPresets();
   const projectInput = useRef<HTMLInputElement>(null);
   const preset = (kind: 'process' | 'filament') => {
     const selected = kind === 'process' ? s.selectedProcess : s.selectedFilament;
-    const active = s.activeUserPreset[kind];
+    const isUser = kind === 'process' ? s.selectedUserPresets.process : s.selectedUserPresets.filaments[0];
     const system = (kind === 'process' ? s.processes : s.filaments).filter(p => p.isCompatible);
     return <label className="wm-field"><span className="wm-field-label">{t(kind === 'process' ? 'Process preset' : 'Filament')}</span>
-      <MobileSelect aria-label={t(kind === 'process' ? 'Process preset' : 'Filament')} value={active ? `user:${active}` : selected} disabled={busy}
+      <MobileSelect aria-label={t(kind === 'process' ? 'Process preset' : 'Filament')} value={isUser ? `user:${selected}` : selected} disabled={busy}
         onValueChange={value => {
           if (kind === 'filament' && value === ADD_FILAMENT) {
             onClose();
@@ -70,7 +74,7 @@ function MobileMenu({ onClose }: { onClose: () => void }) {
         }}>
         <option value="" disabled>{t('Select...')}</option>
         {system.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
-        <optgroup label={t('User presets')}>{s.userPresets.filter(p => p.kind === kind).map(p => <option key={p.name} value={`user:${p.name}`}>{p.name}</option>)}</optgroup>
+        <optgroup label={t('User presets')}>{userPresets.filter(p => p.kind === kind).map(p => <option key={p.name} value={`user:${p.name}`}>{p.name}</option>)}</optgroup>
         {kind === 'filament' && <option value={ADD_FILAMENT}>{t('Add filament')}...</option>}
       </MobileSelect>
     </label>;
@@ -87,7 +91,7 @@ function MobileMenu({ onClose }: { onClose: () => void }) {
           void requestOpenProject(file);
         }} />
       <button disabled={busy} onClick={() => projectInput.current?.click()}>{t('Open project...')}</button>
-      <button disabled={busy || !s.modelFile} onClick={() => void s.saveProjectFile()}>{t('Save project')}</button>
+      <button disabled={busy || !(s.modelFile || hasObjects)} onClick={() => void s.saveProjectFile()}>{t('Save project')}</button>
     </section>
     <section className="wm-group">
       <div className="wm-stack">
@@ -114,7 +118,7 @@ function MobileMenu({ onClose }: { onClose: () => void }) {
 export function MobileHeader() {
   const { t } = useTranslation();
   const [menu, setMenu] = useState(false);
-  return <><header className="wm-header wm-row"><span className="wm-brand"><img src="/icons/OrcaSlicer.svg" alt="" />{t('OrcaSlicer Web')}</span>
+  return <><header className="wm-header wm-row"><span className="wm-brand"><img src="/icons/OrcaSlicer.svg" alt="" />WebOrca</span>
     {import.meta.env.VITE_ALPHA_GATE_ENABLED === '1' && <div data-alpha-access-slot />}
     <button aria-haspopup="dialog" onClick={() => setMenu(true)}>{t('Menu')}</button></header>
     {menu && <MobileMenu onClose={() => setMenu(false)} />}</>;

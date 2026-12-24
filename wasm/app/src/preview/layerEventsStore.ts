@@ -11,9 +11,11 @@ import {
   clearLayerEvents,
   type LayerEvent
 } from '../engine/orcaEngine';
-import { useAppStore } from '../store/appStore';
 import { usePlatesStore } from '../plates/platesStore';
 import { useHistoryStore } from '../history';
+import { useAppStore } from '../store/appStore';
+import { translate } from '../i18n';
+import { showToast } from '../shell/toastStore';
 
 export interface CustomGcodeDialogState {
   isOpen: boolean;
@@ -26,12 +28,9 @@ export interface CustomGcodeDialogState {
 
 export interface LayerEventsStoreState {
   eventsByPlate: Record<number, LayerEvent[]>;
-  isLoading: boolean;
-  error: string | null;
   dialogState: CustomGcodeDialogState | null;
 
   // Actions
-  loadEventsForPlate: (plateIndex: number) => Promise<LayerEvent[]>;
   addPause: (plateIndex: number, printZ: number, message?: string) => Promise<void>;
   saveCustomGcode: (plateIndex: number, printZ: number, gcode: string) => Promise<void>;
   deleteEvent: (plateIndex: number, printZ: number) => Promise<void>;
@@ -66,151 +65,56 @@ export function getZForLayer(layer: number, layersZs: number[]): number {
   return Number(((layer + 1) * 0.2).toFixed(4));
 }
 
-export const useLayerEventsStore = create<LayerEventsStoreState>((set, get) => ({
+let latestRead = 0;
+
+/** Shows the engine's events of every plate. Only the latest read counts, so a slow reply never brings old events back. */
+async function readEvents(): Promise<void> {
+  const read = ++latestRead;
+  const plates = usePlatesStore.getState().plates.map(plate => plate.index);
+  try {
+    const replies = await Promise.all(plates.map(plateIndex => getLayerEvents({ plateIndex })));
+    if (read !== latestRead) return;
+    useLayerEventsStore.setState({ eventsByPlate: Object.fromEntries(plates.map((plate, i) => [plate, replies[i].events])) });
+  } catch (error) {
+    console.warn('[layerEventsStore] Failed to read the events:', error);
+  }
+}
+
+/** One undo step that puts `event` at a height, or removes what is there. The engine takes one event per layer. */
+async function changeEvent(description: string, plateIndex: number, printZ: number, event?: Omit<LayerEvent, 'printZ'>): Promise<boolean> {
+  try {
+    // The plate of an opened G-code file is empty: the event would wait there for the next model.
+    if (!useAppStore.getState().modelObjects?.length) throw new Error(translate('Pauses and custom G-code need a model on the plate.'));
+    await useHistoryStore.getState().edit(`${description} at ${printZ.toFixed(2)}mm`, async () => {
+      if (event) {
+        const { events } = await getLayerEvents({ plateIndex });
+        await setLayerEvents({ plateIndex, events: [...events.filter(e => Math.abs(e.printZ - printZ) >= 1e-4), { ...event, printZ }] });
+      } else {
+        await clearLayerEvents({ plateIndex, printZ });
+      }
+      await readEvents();
+    });
+    return true;
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error), 'error');
+    return false;
+  }
+}
+
+export const useLayerEventsStore = create<LayerEventsStoreState>(set => ({
   eventsByPlate: {},
-  isLoading: false,
-  error: null,
   dialogState: null,
 
-  loadEventsForPlate: async (plateIndex: number) => {
-    try {
-      set({ isLoading: true, error: null });
-      const res = await getLayerEvents({ plateIndex });
-      const events = res.events || [];
-      set((state) => ({
-        eventsByPlate: {
-          ...state.eventsByPlate,
-          [plateIndex]: events
-        },
-        isLoading: false
-      }));
-      return events;
-    } catch (err: any) {
-      console.warn(`[layerEventsStore] Failed to load events for plate ${plateIndex}:`, err);
-      set({ isLoading: false, error: err.message || String(err) });
-      return [];
-    }
+  addPause: async (plateIndex, printZ, message = 'Pause print') => {
+    await changeEvent('Add pause', plateIndex, printZ, { type: 'pause', message });
   },
 
-  addPause: async (plateIndex: number, printZ: number, message = '') => {
-    try {
-      set({ isLoading: true, error: null });
-      const currentList = get().eventsByPlate[plateIndex] || [];
-      // Remove any duplicate event at same printZ (native engine allows at most 1 event per layer Z)
-      const filtered = currentList.filter(
-        (e) => Math.abs(e.printZ - printZ) >= 1e-4
-      );
-      const newEvent: LayerEvent = {
-        printZ,
-        type: 'pause',
-        message: message || 'Pause print'
-      };
-      const updated = [...filtered, newEvent].sort((a, b) => a.printZ - b.printZ);
-
-      const res = await setLayerEvents({ plateIndex, events: updated });
-      set((state) => ({
-        eventsByPlate: {
-          ...state.eventsByPlate,
-          [plateIndex]: res.events || updated
-        },
-        isLoading: false
-      }));
-
-      // Invalidate slice preview to prompt re-slice (desktop Orca behavior)
-      useAppStore.getState().invalidateSlicePreview();
-
-      // Integrate with undo/redo transaction if available
-      try {
-        const history = useHistoryStore.getState();
-        if (history && !history.isRestoring) {
-          await history.commitTransaction(`Add pause at ${printZ.toFixed(2)}mm`);
-        }
-      } catch (_) {}
-    } catch (err: any) {
-      console.error('[layerEventsStore] Failed to add pause event:', err);
-      set({ isLoading: false, error: err.message || String(err) });
-      throw err;
-    }
+  saveCustomGcode: async (plateIndex, printZ, gcode) => {
+    if (await changeEvent('Custom G-code', plateIndex, printZ, { type: 'custom', gcode })) set({ dialogState: null });
   },
 
-  saveCustomGcode: async (plateIndex: number, printZ: number, gcode: string) => {
-    try {
-      set({ isLoading: true, error: null });
-      const currentList = get().eventsByPlate[plateIndex] || [];
-      const filtered = currentList.filter(
-        (e) => Math.abs(e.printZ - printZ) >= 1e-4
-      );
-      const newEvent: LayerEvent = {
-        printZ,
-        type: 'custom',
-        gcode: gcode.trim()
-      };
-      const updated = [...filtered, newEvent].sort((a, b) => a.printZ - b.printZ);
-
-      const res = await setLayerEvents({ plateIndex, events: updated });
-      set((state) => ({
-        eventsByPlate: {
-          ...state.eventsByPlate,
-          [plateIndex]: res.events || updated
-        },
-        isLoading: false,
-        dialogState: null
-      }));
-
-      // Invalidate slice preview to prompt re-slice
-      useAppStore.getState().invalidateSlicePreview();
-
-      // Integrate with undo/redo transaction
-      try {
-        const history = useHistoryStore.getState();
-        if (history && !history.isRestoring) {
-          await history.commitTransaction(`Custom G-code at ${printZ.toFixed(2)}mm`);
-        }
-      } catch (_) {}
-    } catch (err: any) {
-      console.error('[layerEventsStore] Failed to save custom G-code event:', err);
-      set({ isLoading: false, error: err.message || String(err) });
-      throw err;
-    }
-  },
-
-  deleteEvent: async (plateIndex: number, printZ: number) => {
-    try {
-      set({ isLoading: true, error: null });
-      const currentList = get().eventsByPlate[plateIndex] || [];
-      const updated = currentList.filter(
-        (e) => Math.abs(e.printZ - printZ) >= 1e-4
-      );
-
-      if (updated.length === 0) {
-        await clearLayerEvents({ plateIndex });
-      } else {
-        await setLayerEvents({ plateIndex, events: updated });
-      }
-
-      set((state) => ({
-        eventsByPlate: {
-          ...state.eventsByPlate,
-          [plateIndex]: updated
-        },
-        isLoading: false
-      }));
-
-      // Invalidate slice preview
-      useAppStore.getState().invalidateSlicePreview();
-
-      // Undo/redo transaction
-      try {
-        const history = useHistoryStore.getState();
-        if (history && !history.isRestoring) {
-          await history.commitTransaction(`Delete layer event at ${printZ.toFixed(2)}mm`);
-        }
-      } catch (_) {}
-    } catch (err: any) {
-      console.error('[layerEventsStore] Failed to delete layer event:', err);
-      set({ isLoading: false, error: err.message || String(err) });
-      throw err;
-    }
+  deleteEvent: async (plateIndex, printZ) => {
+    await changeEvent('Delete layer event', plateIndex, printZ);
   },
 
   openCustomGcodeDialog: (
@@ -241,21 +145,18 @@ export const useLayerEventsStore = create<LayerEventsStoreState>((set, get) => (
 if (typeof window !== 'undefined') {
   (window as any).__layerEventsStore = useLayerEventsStore;
 
-  // React to plate changes in usePlatesStore
-  usePlatesStore.subscribe((state, prevState) => {
-    if (state.activePlateIndex !== prevState.activePlateIndex) {
-      useLayerEventsStore.getState().loadEventsForPlate(state.activePlateIndex);
-    }
+  // Reading starts the engine, so it waits for the app, which checks for cross-origin isolation first.
+  useAppStore.subscribe((state, previous) => {
+    if (state.isEngineReady && !previous.isEngineReady) void readEvents();
   });
-
-  // React to undo/redo restores in useHistoryStore
-  useHistoryStore.subscribe(async (state, prevState) => {
-    if (prevState.isRestoring && !state.isRestoring) {
-      useLayerEventsStore.setState({ eventsByPlate: {} });
-      const plates = usePlatesStore.getState().plates;
-      for (const p of plates) {
-        await useLayerEventsStore.getState().loadEventsForPlate(p.index);
-      }
-    }
+  // Deleting a plate moves the events of the plates after it.
+  usePlatesStore.subscribe((state, previous) => {
+    if (state.plates.length !== previous.plates.length) void readEvents();
+  });
+  // Undo and redo, and the first step of another project.
+  useHistoryStore.subscribe((state, previous) => {
+    if (state.currentSnapshot === previous.currentSnapshot || !previous.isRestoring && state.past.length) return;
+    useLayerEventsStore.setState({ dialogState: null });
+    void readEvents();
   });
 }

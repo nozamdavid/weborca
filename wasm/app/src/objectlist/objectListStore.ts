@@ -3,20 +3,52 @@ import { getEngine } from '../engine/orcaEngine';
 import { usePlateStore } from '../plate/plateStore';
 import { useAppStore } from '../store/appStore';
 import { useHistoryStore } from '../history';
+import type { EditOptions } from '../history/types';
 import type { ObjectTreeNode, AddVolumeParams, VolumeType, LayerRangeTreeNode } from './types';
 import { placeAddedVolume } from '../plate/volumePlacement';
-import { syncLayerRangesToEngine, validateRangeBounds } from './layerRangeSync';
+import { validateRangeBounds } from './layerRangeSync';
 
+/** An edit whose failure is also shown in the object list. */
+async function edit<T>(description: string, failure: string, change: () => Promise<T>, options?: EditOptions): Promise<T> {
+  useObjectListStore.setState({ error: null });
+  try {
+    return await useHistoryStore.getState().edit(description, change, options);
+  } catch (err: any) {
+    useObjectListStore.setState({ isLoading: false, error: err.message || failure });
+    throw err;
+  }
+}
 
-async function refreshVolumeGeometry(objectId: number) {
-  const plate = usePlateStore.getState();
-  const cache = new Map(plate.meshCache);
-  const viewerCache = new Map(plate.viewerMeshCache);
-  cache.delete(objectId);
-  viewerCache.delete(objectId);
-  usePlateStore.setState({ meshCache: cache, viewerMeshCache: viewerCache });
-  await plate.refreshObjects();
-  useAppStore.getState().invalidateSlicePreview();
+async function refresh(): Promise<void> {
+  await usePlateStore.getState().refreshObjects();
+  await useObjectListStore.getState().refreshTree();
+}
+
+/** Sets the filament of one part, or of every part of the object. */
+async function assignExtruder(objectId: number, volumeId: number | null, extruder: number): Promise<void> {
+  const engine = await getEngine();
+  const volumes = volumeId !== null ? [volumeId]
+    : useObjectListStore.getState().objects.find(o => o.id === objectId)?.volumes.map(volume => volume.id) ?? [];
+  for (const id of volumes) await engine.call('setVolumeExtruder', { objectId, volumeId: id, extruder });
+}
+
+/** Changes the height ranges of one object. */
+function changeLayerRanges(
+  objectId: number,
+  failure: string,
+  description: string,
+  change: (ranges: LayerRangeTreeNode[], object: ObjectTreeNode) => { ranges: LayerRangeTreeNode[]; selected: number | null }
+): Promise<void> {
+  return edit(description, failure, async () => {
+    const object = useObjectListStore.getState().objects.find(o => o.id === objectId);
+    if (!object) throw new Error('Object not found');
+    const { ranges, selected } = change(object.layerRanges.map(range => ({ ...range })), object);
+    const { errors } = await (await getEngine()).call('setLayerRanges',
+      { objectId, ranges: ranges.map(({ minZ, maxZ, config }) => ({ minZ, maxZ, config })) }) as { errors: Array<{ error: string }> };
+    if (errors.length) throw new Error(errors.map(({ error }) => error).join(', '));
+    await useObjectListStore.getState().refreshTree();
+    useObjectListStore.getState().selectItem(objectId, null, selected);
+  });
 }
 
 export interface ObjectListState {
@@ -130,306 +162,125 @@ export const useObjectListStore = create<ObjectListState>((set, get) => ({
     }
   },
 
-  addVolume: async (params: AddVolumeParams) => {
-    try {
-      set({ isLoading: true, error: null });
-      const engine = await getEngine();
-      let res: any;
-      if (typeof (engine as any).addVolume === 'function') {
-        res = await (engine as any).addVolume(params);
-      } else {
-        res = await engine.call('addVolume', params);
-      }
-      const volumeId = res.volumeId || res.id;
-      // Imports bypass this creation action and retain their assembly geometry.
-      if (params.offset === undefined) await placeAddedVolume(params.objectId, volumeId);
-      await refreshVolumeGeometry(params.objectId);
-      await get().refreshTree();
-      // Select newly added volume
-      set({ selectedObjectId: params.objectId, selectedVolumeId: volumeId, selectedRangeIndex: null });
-      try {
-        await useHistoryStore.getState().commitTransaction('Add volume');
-      } catch (_) {}
-      return volumeId;
-    } catch (err: any) {
-      set({ isLoading: false, error: err.message || 'Failed to add volume' });
-      throw err;
-    }
-  },
+  addVolume: (params: AddVolumeParams) => edit('Add volume', 'Failed to add volume', async () => {
+    const res: any = await (await getEngine()).call('addVolume', params);
+    const volumeId = res.volumeId || res.id;
+    // Imports bypass this creation action and retain their assembly geometry.
+    if (params.offset === undefined) await placeAddedVolume(params.objectId, volumeId);
+    await refresh();
+    // Select newly added volume
+    set({ selectedObjectId: params.objectId, selectedVolumeId: volumeId, selectedRangeIndex: null });
+    return volumeId;
+  }),
 
-  deleteVolume: async (objectId: number, volumeId: number) => {
-    try {
-      set({ isLoading: true, error: null });
-      const engine = await getEngine();
-      if (typeof (engine as any).deleteVolume === 'function') {
-        await (engine as any).deleteVolume(objectId, volumeId);
-      } else {
-        await engine.call('deleteVolume', { objectId, volumeId });
-      }
-      await refreshVolumeGeometry(objectId);
-      if (get().selectedVolumeId === volumeId) {
-        set({ selectedVolumeId: null });
-      }
-      await get().refreshTree();
-      try {
-        await useHistoryStore.getState().commitTransaction('Delete volume');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ isLoading: false, error: err.message || 'Failed to delete volume' });
-      throw err;
-    }
-  },
+  deleteVolume: (objectId: number, volumeId: number) => edit('Delete volume', 'Failed to delete volume', async () => {
+    await (await getEngine()).call('deleteVolume', { objectId, volumeId });
+    if (get().selectedVolumeId === volumeId) set({ selectedVolumeId: null });
+    await refresh();
+  }),
 
   deleteObject: async (objectId: number) => {
     try {
-      set({ isLoading: true, error: null });
-      const plateStore = usePlateStore.getState();
-      await plateStore.deleteObject(objectId);
-      if (get().selectedObjectId === objectId) {
-        set({ selectedObjectId: null, selectedVolumeId: null, selectedRangeIndex: null });
-      }
+      await usePlateStore.getState().deleteObject(objectId);
       await get().refreshTree();
     } catch (err: any) {
-      set({ isLoading: false, error: err.message || 'Failed to delete object' });
+      set({ error: err.message || 'Failed to delete object' });
       throw err;
     }
   },
 
-  moveVolume: async (objectId: number, volumeId: number, toIndex: number) => {
-    const engine = await getEngine();
-    await engine.call("moveVolume", { objectId, volumeId, toIndex });
-    await refreshVolumeGeometry(objectId);
-    await get().refreshTree();
-    try {
-      await useHistoryStore.getState().commitTransaction("Reorder volume");
-    } catch (_) {}
-  },
-  moveObject: async (objectId: number, toIndex: number) => {
-    const engine = await getEngine();
-    await engine.call('moveObject', { objectId, toIndex });
-    await usePlateStore.getState().refreshObjects();
-    await get().refreshTree();
-    try {
-      await useHistoryStore.getState().commitTransaction('Reorder objects');
-    } catch (_) {}
-  },
+  moveVolume: (objectId: number, volumeId: number, toIndex: number) => edit('Reorder volume', 'Failed to reorder parts', async () => {
+    await (await getEngine()).call('moveVolume', { objectId, volumeId, toIndex });
+    await refresh();
+  }),
 
-  renameObject: async (objectId: number, name: string) => {
-    try {
-      const engine = await getEngine();
-      if (typeof (engine as any).renameObject === 'function') {
-        await (engine as any).renameObject(objectId, name);
-      } else {
-        await engine.call('renameObject', { objectId, name });
-      }
+  moveObject: (objectId: number, toIndex: number) => edit('Reorder objects', 'Failed to reorder objects', async () => {
+    await (await getEngine()).call('moveObject', { objectId, toIndex });
+    await refresh();
+  }),
+
+  renameObject: (objectId: number, name: string) => {
+    // The G-code names its objects when it labels them, for example to exclude one from the print.
+    const { gcode_label_objects, exclude_object } = useAppStore.getState().currentConfig;
+    return edit('Rename object', 'Failed to rename object', async () => {
+      await (await getEngine()).call('renameObject', { objectId, name });
       await usePlateStore.getState().refreshObjects(true);
       await get().refreshTree();
-      try {
-        await useHistoryStore.getState().commitTransaction('Rename object');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ error: err.message || 'Failed to rename object' });
-      throw err;
-    }
+    }, { keepSlice: gcode_label_objects !== '1' && exclude_object !== '1' });
   },
 
-  renameVolume: async (objectId: number, volumeId: number, name: string) => {
-    try {
-      const engine = await getEngine();
-      if (typeof (engine as any).renameVolume === 'function') {
-        await (engine as any).renameVolume(objectId, volumeId, name);
-      } else {
-        await engine.call('renameVolume', { objectId, volumeId, name });
-      }
-      await get().refreshTree();
-      try {
-        await useHistoryStore.getState().commitTransaction('Rename volume');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ error: err.message || 'Failed to rename volume' });
-      throw err;
-    }
-  },
+  renameVolume: (objectId: number, volumeId: number, name: string) => edit('Rename volume', 'Failed to rename volume', async () => {
+    await (await getEngine()).call('renameVolume', { objectId, volumeId, name });
+    await get().refreshTree();
+  }, { keepSlice: true }),
 
   setObjectConfig: async (
     objectId: number,
     volumeId: number | null,
     options: Record<string, string>
   ) => {
-    try {
-      if (options.extruder !== undefined) {
-        const extNum = parseInt(options.extruder, 10) || 0;
-        if (volumeId !== null) {
-          await get().setVolumeExtruder(objectId, volumeId, extNum);
-        } else {
-          await get().setObjectExtruder(objectId, extNum);
-        }
-        const remainingKeys = Object.keys(options).filter((k) => k !== 'extruder');
-        if (remainingKeys.length === 0) {
-          return { errors: [] };
-        }
-        const remainingOptions: Record<string, string> = {};
-        for (const k of remainingKeys) {
-          remainingOptions[k] = options[k];
-        }
-        options = remainingOptions;
+    let result: { errors: Array<{ key: string; error: string }> } = { errors: [] };
+    // When every value is refused nothing changes: the slice stays and there is no undo step.
+    await edit('Set object config', 'Failed to set config', async () => {
+      const { extruder, ...others } = options;
+      const count = Object.keys(others).length;
+      if (count) {
+        result = await (await getEngine()).call('setObjectConfig', { objectId, options: others, ...(volumeId !== null && { volumeId }) });
+        if (extruder === undefined && result.errors.length >= count) return false;
       }
-
-      const engine = await getEngine();
-      const payload: any = { objectId, options };
-      if (volumeId !== null) {
-        payload.volumeId = volumeId;
-      }
-      let res: any;
-      if (typeof (engine as any).setObjectConfig === 'function') {
-        res = await (engine as any).setObjectConfig(payload);
-      } else {
-        res = await engine.call('setObjectConfig', payload);
-      }
+      useAppStore.getState().invalidateSlicePreview();
+      if (extruder !== undefined) await assignExtruder(objectId, volumeId, parseInt(extruder, 10) || 0);
       await get().refreshTree();
-      try {
-        await useHistoryStore.getState().commitTransaction('Set object config');
-      } catch (_) {}
-      return res || { errors: [] };
-    } catch (err: any) {
-      set({ error: err.message || 'Failed to set config' });
-      throw err;
-    }
+    }, { keepSlice: true });
+    return result;
   },
 
-  resetObjectConfig: async (
+  resetObjectConfig: (
     objectId: number,
     volumeId: number | null,
     keys?: string[]
-  ) => {
-    try {
-      if (keys && keys.includes('extruder')) {
-        if (volumeId !== null) {
-          await get().setVolumeExtruder(objectId, volumeId, 0);
-        } else {
-          await get().setObjectExtruder(objectId, 0);
-        }
-        keys = keys.filter((k) => k !== 'extruder');
-        if (keys.length === 0) {
-          return;
-        }
-      } else if (!keys) {
-        if (volumeId !== null) {
-          await get().setVolumeExtruder(objectId, volumeId, 0);
-        } else {
-          await get().setObjectExtruder(objectId, 0);
-        }
-      }
-
-      const engine = await getEngine();
-      const payload: any = { objectId };
-      if (volumeId !== null) {
-        payload.volumeId = volumeId;
-      }
-      if (keys && keys.length > 0) {
-        payload.keys = keys;
-      }
-      if (typeof (engine as any).resetObjectConfig === 'function') {
-        await (engine as any).resetObjectConfig(payload);
-      } else {
-        await engine.call('resetObjectConfig', payload);
-      }
-      await get().refreshTree();
-      try {
-        await useHistoryStore.getState().commitTransaction('Reset object config');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ error: err.message || 'Failed to reset config' });
-      throw err;
+  ) => edit('Reset object config', 'Failed to reset config', async () => {
+    if (!keys || keys.includes('extruder')) await assignExtruder(objectId, volumeId, 0);
+    const others = keys?.filter((k) => k !== 'extruder');
+    if (!others || others.length) {
+      await (await getEngine()).call('resetObjectConfig', { objectId, ...(volumeId !== null && { volumeId }), ...(others && { keys: others }) });
     }
-  },
+    await get().refreshTree();
+  }),
 
-  setVolumeExtruder: async (
+  setVolumeExtruder: (
     objectId: number,
     volumeId: number,
     extruder: number
-  ) => {
-    try {
-      const engine = await getEngine();
-      if (typeof (engine as any).setVolumeExtruder === 'function') {
-        await (engine as any).setVolumeExtruder(objectId, volumeId, extruder);
-      } else {
-        await engine.call('setVolumeExtruder', { objectId, volumeId, extruder });
-      }
-      await get().refreshTree();
-      try {
-        await useHistoryStore.getState().commitTransaction('Set volume extruder');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ error: err.message || 'Failed to set volume extruder' });
-      throw err;
-    }
-  },
+  ) => edit('Set volume extruder', 'Failed to set volume extruder', async () => {
+    await assignExtruder(objectId, volumeId, extruder);
+    await get().refreshTree();
+  }),
 
-  setVolumeType: async (
+  setVolumeType: (
     objectId: number,
     volumeId: number,
     type: VolumeType
-  ) => {
-    try {
-      set({ isLoading: true, error: null });
-      const engine = await getEngine();
-      if (typeof (engine as any).setVolumeType === 'function') {
-        await (engine as any).setVolumeType({ objectId, volumeId, type });
-      } else {
-        await engine.call('setVolumeType', { objectId, volumeId, type });
-      }
-      await refreshVolumeGeometry(objectId);
-      await get().refreshTree();
-      get().selectItem(objectId, volumeId);
-      try {
-        await useHistoryStore.getState().commitTransaction('Change part type');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ isLoading: false, error: err.message || 'Failed to set volume type' });
-      throw err;
-    }
-  },
+  ) => edit('Change part type', 'Failed to set volume type', async () => {
+    await (await getEngine()).call('setVolumeType', { objectId, volumeId, type });
+    await refresh();
+    get().selectItem(objectId, volumeId);
+  }),
 
-  setObjectExtruder: async (
+  setObjectExtruder: (
     objectId: number,
     extruder: number
-  ) => {
-    try {
-      const { objects } = get();
-      const obj = objects.find((o) => o.id === objectId);
-      const engine = await getEngine();
-      if (obj && obj.volumes && obj.volumes.length > 0) {
-        for (const vol of obj.volumes) {
-          if (typeof (engine as any).setVolumeExtruder === 'function') {
-            await (engine as any).setVolumeExtruder(objectId, vol.id, extruder);
-          } else {
-            await engine.call('setVolumeExtruder', { objectId, volumeId: vol.id, extruder });
-          }
-        }
-      }
-      await get().refreshTree();
-      try {
-        await useHistoryStore.getState().commitTransaction('Set object extruder');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ error: err.message || 'Failed to set object extruder' });
-      throw err;
-    }
-  },
+  ) => edit('Set object extruder', 'Failed to set object extruder', async () => {
+    await assignExtruder(objectId, null, extruder);
+    await get().refreshTree();
+  }),
 
-  addLayerRange: async (objectId: number, minZ?: number, maxZ?: number) => {
-    try {
-      set({ error: null });
-      const { objects } = get();
-      const objIndex = objects.findIndex((o) => o.id === objectId);
-      if (objIndex === -1) throw new Error('Object not found');
-
-      const targetObj = objects[objIndex];
-      const existingRanges = [...(targetObj.layerRanges || [])].sort((a, b) => a.minZ - b.minZ);
+  addLayerRange: (objectId: number, minZ?: number, maxZ?: number) =>
+    changeLayerRanges(objectId, 'Failed to add layer range', 'Add layer range', (ranges, object) => {
+      const existingRanges = ranges.sort((a, b) => a.minZ - b.minZ);
 
       // Determine object height
-      const plateObj = usePlateStore.getState().objects.find((o) => o.id === objectId);
+      const plateObj = usePlateStore.getState().objects.find((o) => o.id === object.id);
       const objHeight = plateObj?.size?.[2] || 20.0;
 
       let newMinZ = minZ;
@@ -487,83 +338,23 @@ export const useObjectListStore = create<ObjectListState>((set, get) => ({
 
       const updatedRanges = [...existingRanges, newRange].sort((a, b) => a.minZ - b.minZ);
       const newRangeIndex = updatedRanges.findIndex((r) => r.minZ === newMinZ && r.maxZ === newMaxZ);
+      return { ranges: updatedRanges, selected: newRangeIndex >= 0 ? newRangeIndex : 0 };
+    }),
 
-      const updatedObjects = objects.map((o, idx) =>
-        idx === objIndex ? { ...o, layerRanges: updatedRanges } : o
-      );
+  deleteLayerRange: (objectId: number, rangeIndex: number) =>
+    changeLayerRanges(objectId, 'Failed to delete layer range', 'Delete layer range', ranges => {
+      ranges.splice(rangeIndex, 1);
+      return { ranges, selected: ranges.length > 0 ? Math.min(rangeIndex, ranges.length - 1) : null };
+    }),
 
-      set({ objects: updatedObjects, isLoading: false });
-      get().selectItem(objectId, null, newRangeIndex >= 0 ? newRangeIndex : 0);
-      try {
-        await useHistoryStore.getState().commitTransaction('Add layer range');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ isLoading: false, error: err.message || 'Failed to add layer range' });
-      throw err;
-    }
-  },
+  deleteAllLayerRanges: (objectId: number) =>
+    changeLayerRanges(objectId, 'Failed to clear layer ranges', 'Clear layer ranges', () => ({ ranges: [], selected: null })),
 
-  deleteLayerRange: async (objectId: number, rangeIndex: number) => {
-    try {
-      set({ error: null });
-      const { objects } = get();
-      const objIndex = objects.findIndex((o) => o.id === objectId);
-      if (objIndex === -1) throw new Error('Object not found');
-
-      const targetObj = objects[objIndex];
-      const updatedRanges = [...(targetObj.layerRanges || [])];
-      updatedRanges.splice(rangeIndex, 1);
-
-      const updatedObjects = objects.map((o, idx) =>
-        idx === objIndex ? { ...o, layerRanges: updatedRanges } : o
-      );
-
-      const nextRangeIdx = updatedRanges.length > 0 ? Math.min(rangeIndex, updatedRanges.length - 1) : null;
-      set({ objects: updatedObjects, isLoading: false });
-      get().selectItem(objectId, null, nextRangeIdx);
-      try {
-        await useHistoryStore.getState().commitTransaction('Delete layer range');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ isLoading: false, error: err.message || 'Failed to delete layer range' });
-      throw err;
-    }
-  },
-
-  deleteAllLayerRanges: async (objectId: number) => {
-    try {
-      set({ error: null });
-      const { objects } = get();
-      const objIndex = objects.findIndex((o) => o.id === objectId);
-      if (objIndex === -1) throw new Error('Object not found');
-
-      const updatedObjects = objects.map((o, idx) =>
-        idx === objIndex ? { ...o, layerRanges: [] } : o
-      );
-
-      set({ objects: updatedObjects, isLoading: false });
-      get().selectItem(objectId, null, null);
-      try {
-        await useHistoryStore.getState().commitTransaction('Clear layer ranges');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ isLoading: false, error: err.message || 'Failed to clear layer ranges' });
-      throw err;
-    }
-  },
-
-  editLayerRange: async (objectId: number, rangeIndex: number, newMinZ: number, newMaxZ: number) => {
-    try {
-      set({ error: null });
-      const { objects } = get();
-      const objIndex = objects.findIndex((o) => o.id === objectId);
-      if (objIndex === -1) throw new Error('Object not found');
-
-      const targetObj = objects[objIndex];
-      const existingRanges = [...(targetObj.layerRanges || [])];
+  editLayerRange: (objectId: number, rangeIndex: number, newMinZ: number, newMaxZ: number) =>
+    changeLayerRanges(objectId, 'Failed to edit layer range', 'Edit layer range', (existingRanges, object) => {
       if (!existingRanges[rangeIndex]) throw new Error('Range not found');
 
-      const plateObj = usePlateStore.getState().objects.find((o) => o.id === objectId);
+      const plateObj = usePlateStore.getState().objects.find((o) => o.id === object.id);
       const objHeight = plateObj?.size?.[2] || 20.0;
 
       const validation = validateRangeBounds(newMinZ, newMaxZ, objHeight, existingRanges, rangeIndex);
@@ -585,67 +376,21 @@ export const useObjectListStore = create<ObjectListState>((set, get) => ({
       const newIdx = sortedRanges.findIndex(
         (r) => r.minZ === Number(newMinZ.toFixed(2)) && r.maxZ === Number(newMaxZ.toFixed(2))
       );
-
-      const updatedObjects = objects.map((o, idx) =>
-        idx === objIndex ? { ...o, layerRanges: sortedRanges } : o
-      );
-
-      set({ objects: updatedObjects, isLoading: false });
-      get().selectItem(objectId, null, newIdx >= 0 ? newIdx : 0);
-      try {
-        await useHistoryStore.getState().commitTransaction('Edit layer range');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ isLoading: false, error: err.message || 'Failed to edit layer range' });
-      throw err;
-    }
-  },
+      return { ranges: sortedRanges, selected: newIdx >= 0 ? newIdx : 0 };
+    }),
 
   setLayerRangeConfig: async (objectId: number, rangeIndex: number, options: Record<string, string>) => {
-    try {
-      set({ error: null });
-      const { objects } = get();
-      const objIndex = objects.findIndex((o) => o.id === objectId);
-      if (objIndex === -1) throw new Error('Object not found');
-
-      const targetObj = objects[objIndex];
-      const ranges = [...(targetObj.layerRanges || [])];
+    await changeLayerRanges(objectId, 'Failed to set layer range config', 'Set layer range config', ranges => {
       if (!ranges[rangeIndex]) throw new Error('Range not found');
-
-      const updatedConfig = { ...ranges[rangeIndex].config, ...options };
-      const updatedOverrides = Object.keys(updatedConfig);
-
-      ranges[rangeIndex] = {
-        ...ranges[rangeIndex],
-        config: updatedConfig,
-        overrides: updatedOverrides
-      };
-
-      const updatedObjects = objects.map((o, idx) =>
-        idx === objIndex ? { ...o, layerRanges: ranges } : o
-      );
-
-      set({ objects: updatedObjects, isLoading: false });
-      get().selectItem(objectId, null, rangeIndex);
-      try {
-        await useHistoryStore.getState().commitTransaction('Set layer range config');
-      } catch (_) {}
-      return { errors: [] };
-    } catch (err: any) {
-      set({ isLoading: false, error: err.message || 'Failed to set layer range config' });
-      throw err;
-    }
+      const config = { ...ranges[rangeIndex].config, ...options };
+      ranges[rangeIndex] = { ...ranges[rangeIndex], config, overrides: Object.keys(config) };
+      return { ranges, selected: rangeIndex };
+    });
+    return { errors: [] };
   },
 
-  resetLayerRangeConfig: async (objectId: number, rangeIndex: number, keys?: string[]) => {
-    try {
-      set({ error: null });
-      const { objects } = get();
-      const objIndex = objects.findIndex((o) => o.id === objectId);
-      if (objIndex === -1) throw new Error('Object not found');
-
-      const targetObj = objects[objIndex];
-      const ranges = [...(targetObj.layerRanges || [])];
+  resetLayerRangeConfig: (objectId: number, rangeIndex: number, keys?: string[]) =>
+    changeLayerRanges(objectId, 'Failed to reset layer range config', 'Reset layer range config', ranges => {
       if (!ranges[rangeIndex]) throw new Error('Range not found');
 
       const defaultLayerHeight = useAppStore.getState().currentConfig['layer_height'] || '0.2';
@@ -669,21 +414,8 @@ export const useObjectListStore = create<ObjectListState>((set, get) => ({
         config: updatedConfig,
         overrides: updatedOverrides
       };
-
-      const updatedObjects = objects.map((o, idx) =>
-        idx === objIndex ? { ...o, layerRanges: ranges } : o
-      );
-
-      set({ objects: updatedObjects, isLoading: false });
-      get().selectItem(objectId, null, rangeIndex);
-      try {
-        await useHistoryStore.getState().commitTransaction('Reset layer range config');
-      } catch (_) {}
-    } catch (err: any) {
-      set({ isLoading: false, error: err.message || 'Failed to reset layer range config' });
-      throw err;
-    }
-  }
+      return { ranges, selected: rangeIndex };
+    })
 }));
 
 // Expose on window for tests / debug
@@ -695,7 +427,9 @@ if (typeof window !== 'undefined') {
 // plateStore, history and this store import each other, so plateStore may still be initializing when this
 // module runs. Subscribing in a microtask makes the link independent of the import order.
 queueMicrotask(() => {
-  usePlateStore.subscribe((state) => {
+  usePlateStore.subscribe((state, previous) => {
+    // Phones have no object list on screen that would ask for this.
+    if (state.objects !== previous.objects) void useObjectListStore.getState().refreshTree();
     const current = useObjectListStore.getState();
     if (state.selectedObjectId !== current.selectedObjectId) {
       useObjectListStore.setState({

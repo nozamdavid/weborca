@@ -32,21 +32,7 @@
  *    <TextPanel />
  *    ```
  *
- * 2. 3D PlateScene Raycast Click-to-Place (wasm/app/src/plate/PlateScene.ts):
- *    When text placement mode is active on click/pointerup:
- *    ```tsx
- *    import { placeTextAtHit } from '../text';
- *    ...
- *    if (isTextPlacing && intersect) {
- *      placeTextAtHit({
- *        objectId: intersectObject?.userData?.objectId ?? null,
- *        hit: [intersect.point.x, intersect.point.y, intersect.point.z],
- *        normal: intersect.face ? [intersect.face.normal.x, intersect.face.normal.y, intersect.face.normal.z] : [0, 0, 1]
- *      });
- *    }
- *    ```
- *
- * 3. Object List Context Menu (wasm/app/src/objectlist/ContextMenu.tsx & ObjectTreeItem.tsx):
+ * 2. Object List Context Menu (wasm/app/src/objectlist/ContextMenu.tsx & ObjectTreeItem.tsx):
  *    Add an "Edit 3D Text" option when right-clicking text volumes:
  *    ```tsx
  *    import { useTextStore } from '../text';
@@ -66,16 +52,16 @@
  *    )}
  *    ```
  *
- * 4. History / Undo-Redo & Scene Cache Hooks:
+ * 3. History / Undo-Redo & Scene Cache Hooks:
  *    - `useTextStore` automatically hooks into `usePlateStore.getState().refreshObjects()`
  *      and `useObjectListStore.getState().refreshTree()` after `addText` and `updateText`.
- *    - `useTextStore` records transactions in `useHistoryStore.getState().commitTransaction('Add 3D text')`
- *      and `commitTransaction('Update 3D text')`.
+ *    - All engine work of the panel goes through `useHistoryStore.getState().edit()`: adding, live edits, applying and
+ *      taking back. From the first live edit until it is applied or taken back, the text is the open edit of
+ *      `store/changes.ts`: `changesSettled()` and every other edit settle it, undo and another project cancel it.
  * ---------------------------------------------------------------------------
  */
 
 export * from './types';
 export * from './textApi';
 export * from './textStore';
-export * from './placementHelper';
 export { TextPanel } from './TextPanel';

@@ -1,6 +1,9 @@
 import { useAppStore } from '../store/appStore';
+import { afterChanges, changesSettled } from '../store/changes';
+import { isInStep, OUT_OF_STEP } from '../history';
 import { usePrefsStore } from '../prefs/prefsStore';
 import { usePlatesStore } from '../plates/platesStore';
+import { translate } from '../i18n';
 import { showToast } from './toastStore';
 import { buildExportGcodeFileName } from './exportName';
 import { getOrBuildGcodeWithThumbnails } from './gcodeThumbnails';
@@ -46,18 +49,25 @@ function exportSource(plateIndex?: number) {
   return { name, sliceResult, targetPlateIndex, currentConfig };
 }
 
-/** Reject a result invalidated or replaced while its thumbnails were being rendered. */
+/** Reject a result invalidated or replaced by an edit on its way, or while its thumbnails were being rendered. */
 async function prepareSource(source: NonNullable<ReturnType<typeof exportSource>>) {
+  await changesSettled();
   await usePlatesStore.getState().fetchPlates();
   const gcode = await getOrBuildGcodeWithThumbnails(source.sliceResult.gcode, {
     plateIndex: source.targetPlateIndex, currentConfig: source.currentConfig
   });
-  if (useAppStore.getState().sliceResult !== source.sliceResult ||
-      usePlatesStore.getState().activePlateIndex !== source.targetPlateIndex) {
-    showToast('The sliced result changed. Please export the current plate again.', 'info');
-    return;
-  }
-  return { name: source.name, gcode };
+  return afterChanges(() => {
+    if (!isInStep()) {
+      showToast(translate(OUT_OF_STEP), 'error');
+      return;
+    }
+    if (useAppStore.getState().sliceResult !== source.sliceResult ||
+        usePlatesStore.getState().activePlateIndex !== source.targetPlateIndex) {
+      showToast('The sliced result changed. Please export the current plate again.', 'info');
+      return;
+    }
+    return { name: source.name, gcode };
+  });
 }
 
 /** Shared payload for downloads, drive saves and printer uploads. */

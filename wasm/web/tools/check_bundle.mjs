@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * @file check_bundle.mjs
- * Verifies that a packed vendor bundle contains every file with identical content.
+ * Verifies that a packed vendor bundle contains every JSON file with identical content. Pictures and bed models are
+ * copied to profiles/covers and profiles/assets instead.
  *
  * Usage:
  *   node wasm/web/tools/check_bundle.mjs [repoRoot] [bundlePath] [vendor]
@@ -51,7 +52,7 @@ if (bundleData.vendor !== vendor) {
   process.exit(1);
 }
 
-const expectedFiles = [vendorRootJson, ...walkFiles(vendorDir)];
+const expectedFiles = [vendorRootJson, ...walkFiles(vendorDir).filter(file => file.endsWith('.json'))];
 let mismatches = 0;
 let missing = 0;
 
@@ -86,5 +87,5 @@ if (mismatches > 0 || missing > 0) {
 }
 
 console.log(
-  `Check PASSED: all ${expectedFiles.length} files in resources/profiles/${vendor}/** and ${vendor}.json are present with identical content.`
+  `Check PASSED: all ${expectedFiles.length} JSON files of ${vendor} in resources/profiles are present with identical content.`
 );

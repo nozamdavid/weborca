@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Dialog } from '../components/Dialog';
 import { useTranslation } from '../i18n';
 import {
+  CATALOG_TTL_MS,
   CatalogError,
   directThumbnail,
   createCatalogPageLoader,
@@ -25,22 +26,50 @@ import { usePrinterConnectionStore } from '../printers/connectionStore';
 
 const platformName = (source: string) => source === 'makerworld' ? 'MakerWorld' : source === 'printables' ? 'Printables' : source;
 
-function ModelFacts({ model, compact = false }: { model: Model; compact?: boolean }) {
+/** Seconds until the catalog accepts another request. */
+function useSecondsLeft(until: number) {
+  const [, tick] = useState(0);
+  const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+  useEffect(() => {
+    if (!left) return;
+    const timer = setTimeout(() => tick(value => value + 1), 1000);
+    return () => clearTimeout(timer);
+  });
+  return left;
+}
+
+function RateLimitMessage({ until }: { until: number }) {
   const { t } = useTranslation();
+  const left = useSecondsLeft(until);
+  // aria-live off: screen readers hear the message once, without every tick.
+  return <span aria-live="off">{left ? t('Rate limit reached. Try again in {{seconds}}s.', { seconds: left }) : t('Rate limit reached. You can retry now.')}</span>;
+}
+
+function RetryButton({ until, onClick }: { until: number; onClick: () => void }) {
+  const { t } = useTranslation();
+  const left = useSecondsLeft(until);
+  return <button className="ds-btn" type="button" disabled={left > 0} onClick={onClick}>{t('Retry')}</button>;
+}
+
+function ModelFacts({ model, compact = false }: { model: Model; compact?: boolean }) {
+  const { t, language } = useTranslation();
+  const locale = language.replace('_', '-');
+  const format = (value: number) => value.toLocaleString(locale);
   const tags = compact ? model.tags.slice(0, 2) : model.tags;
   const statItems: string[] = [];
   if (!compact) {
-    if (model.likes > 0) statItems.push(t('{{count}} likes', { count: model.likes.toLocaleString() }));
-    if (model.downloads > 0) statItems.push(t('{{count}} downloads', { count: model.downloads.toLocaleString() }));
+    if (model.likes > 0) statItems.push(t('{{count}} likes', { count: format(model.likes) }));
+    if (model.downloads > 0) statItems.push(t('{{count}} downloads', { count: format(model.downloads) }));
     if (model.ratingAvg !== undefined) {
+      const rating = model.ratingAvg.toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
       statItems.push(model.ratingCount !== undefined
-        ? t('{{rating}} rating ({{count}})', { rating: model.ratingAvg.toFixed(1), count: model.ratingCount.toLocaleString() })
-        : t('{{rating}} rating', { rating: model.ratingAvg.toFixed(1) }));
+        ? t('{{rating}} rating ({{count}})', { rating, count: format(model.ratingCount) })
+        : t('{{rating}} rating', { rating }));
     }
-    if (model.makesCount !== undefined) statItems.push(t('{{count}} makes', { count: model.makesCount.toLocaleString() }));
-    if (model.filesCount !== undefined) statItems.push(t('{{count}} files', { count: model.filesCount.toLocaleString() }));
-    if (model.remixCount !== undefined) statItems.push(t('{{count}} remixes', { count: model.remixCount.toLocaleString() }));
-    if (model.commentCount !== undefined) statItems.push(t('{{count}} comments', { count: model.commentCount.toLocaleString() }));
+    if (model.makesCount !== undefined) statItems.push(t('{{count}} makes', { count: format(model.makesCount) }));
+    if (model.filesCount !== undefined) statItems.push(t('{{count}} files', { count: format(model.filesCount) }));
+    if (model.remixCount !== undefined) statItems.push(t('{{count}} remixes', { count: format(model.remixCount) }));
+    if (model.commentCount !== undefined) statItems.push(t('{{count}} comments', { count: format(model.commentCount) }));
   }
   return <div className="model-facts">
     <p className="model-file-info"><strong>{platformName(model.source)}</strong><span>
@@ -65,7 +94,8 @@ function Thumbnail({ url }: { url?: string }) {
 }
 
 export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare: () => void }) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
+  const format = (value: number) => value.toLocaleString(language.replace('_', '-'));
   const [criteria, setCriteria] = useState<CatalogQuery>({ page: 1, pageSize: 24, sort: 'newest', hasThumbnail: true });
   const sortManual = useRef(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -102,16 +132,28 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
   }, [active]);
   const [models, setModels] = useState<Model[]>([]);
   const [total, setTotal] = useState(0);
-  const [pages, setPages] = useState(0);
+  const search = JSON.stringify({ ...criteria, page: undefined });
+  // A page that does not load leaves the others within reach. Another search has other pages.
+  const [found, setFound] = useState({ search: '', pages: 0 });
+  const pages = found.search === search ? found.pages : 0;
   const [stats, setStats] = useState<CatalogStats>();
   const scopedStats = useMemo(() => statsForSource(stats, criteria.source), [stats, criteria.source]);
   const [statsError, setStatsError] = useState(false);
   const [retry, setRetry] = useState(0);
   const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [catalogError, setCatalogError] = useState<CatalogError | null>(null);
+  // Every Retry button waits for the limit the catalog reported last, and so does every request made without one.
+  const [retryAt, setRetryAt] = useState(0);
+  const waitUntil = useRef(0);
+  const waiting = () => Date.now() < waitUntil.current;
+  const holdRetries = (error: unknown) => {
+    if (!(error instanceof CatalogError) || error.status !== 429) return;
+    waitUntil.current = Date.now() + (error.retryAfterSeconds ?? 60) * 1000;
+    setRetryAt(waitUntil.current);
+  };
   const request = useRef<AbortController>();
   const detailsRequest = useRef<AbortController>();
-  const [details, setDetails] = useState<{ id: string; text: string; html?: string; model?: Model }>();
+  const [details, setDetails] = useState<{ id: string; text: string; html?: string; model?: Model; limited?: boolean }>();
   const [infoModel, setInfoModel] = useState<Model>();
   const detailModel = infoModel
     ? (details?.id === modelKey(infoModel) && details.model ? { ...infoModel, ...details.model } : infoModel)
@@ -159,18 +201,22 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
       return;
     }
     setDownloadStatus(open ? '' : 'Preparing download…');
-    if (open) setOpening({ id: modelKey(model), phase: 'preparing' });
     setBusy(true);
     const controller = new AbortController();
     transfer.current = controller;
     try {
       if (open) {
-        const file = await makerWorldFile(printer, id, controller.signal, percent => {
-          if (!controller.signal.aborted) setOpening({ id: modelKey(model), phase: 'downloading', percent });
+        // Replacing the current project is asked about before the download.
+        const opened = await requestOpenProject(async () => {
+          setOpening({ id: modelKey(model), phase: 'preparing' });
+          const file = await makerWorldFile(printer, id, controller.signal, percent => {
+            if (!controller.signal.aborted) setOpening({ id: modelKey(model), phase: 'downloading', percent });
+          });
+          setOpening(undefined);
+          setInfoModel(undefined);
+          return file;
         });
-        setOpening(undefined);
-        setInfoModel(undefined);
-        if (await requestOpenProject(file)) onPrepare();
+        if (opened) onPrepare();
         return;
       }
       const url = await makerWorldDownload(printer, id, controller.signal);
@@ -178,8 +224,11 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
       link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.referrerPolicy = 'no-referrer';
       link.click();
       setDownloadStatus('Download opened in your browser. Import the downloaded 3MF in Prepare.');
-    } catch {
-      if (!controller.signal.aborted) setDownloadStatus('Could not open model. Check your Bambu Cloud sign-in and retry, or download on the original page.');
+    } catch (error) {
+      const { status, message } = error as Error & { status?: number };
+      if (!controller.signal.aborted) setDownloadStatus(status === 401
+        ? 'Could not open model. Check your Bambu Cloud sign-in and retry, or download on the original page.'
+        : `${t('Could not open model. You can retry, or download on the original page.')} ${t(message)}`);
     } finally {
       transfer.current = undefined;
       setOpening(undefined);
@@ -196,22 +245,24 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
   };
   const prefetchRef = useRef<{ key: string; controller: AbortController }>();
   useEffect(() => () => { request.current?.abort(); prefetchRef.current?.controller.abort(); transfer.current?.abort(); detailsRequest.current?.abort(); }, []);
-  const statsKey = useRef(-1);
-  const loadedKey = useRef('');
+  const loaded = useRef({ key: '', at: 0 });
   const pageLoader = useRef({ retry, load: createCatalogPageLoader() });
   useEffect(() => {
-    if (!active || stats || statsKey.current === retry) return;
+    if (!active) return;
     const controller = new AbortController();
+    if (waiting()) { setStatsError(true); return; }
     setStatsError(false);
-    void fetchStats(controller.signal).then(result => { if (!controller.signal.aborted) { statsKey.current = retry; setStats(result); } }).catch(() => { if (!controller.signal.aborted) setStatsError(true); });
+    // Returns the cached choices until they are old, so asking on every visit is cheap.
+    void fetchStats(controller.signal).then(result => { if (!controller.signal.aborted) setStats(result); }).catch(error => { if (!controller.signal.aborted) { holdRetries(error); setStatsError(true); } });
     return () => controller.abort();
-  }, [active, retry, stats]);
+  }, [active, retry]);
   useEffect(() => {
     if (!active) return;
     const criteriaKey = JSON.stringify(criteria);
     const key = criteriaKey + ':' + retry;
-    // Keep the loaded grid across tab switches; refetch only for new criteria or an explicit retry.
-    if (loadedKey.current === key) return;
+    // Keep the loaded grid across tab switches; refetch for new criteria, an explicit retry, or once it is old.
+    const refreshing = loaded.current.key === key;
+    if (refreshing && Date.now() - loaded.current.at < CATALOG_TTL_MS) return;
     const controller = new AbortController();
     request.current = controller;
     if (pageLoader.current.retry !== retry) {
@@ -224,8 +275,18 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
       prefetchRef.current = undefined;
     }
     const load = pageLoader.current.load;
-    setModels([]); setCatalogError(null); setStatus('loading'); setDetails(undefined); detailsRequest.current?.abort();
+    // A refresh keeps the old cards and any open description on screen until the answer arrives.
+    if (!refreshing) {
+      loaded.current = { key: '', at: 0 };
+      setModels([]); setCatalogError(null); setStatus('loading'); setDetails(undefined); detailsRequest.current?.abort();
+    }
     const showPage = () => {
+      if (waiting() && !load.hasRequest(criteria)) {
+        if (refreshing) return;
+        setCatalogError(new CatalogError(429, 'Rate limit reached'));
+        setStatus('error');
+        return;
+      }
       const foreground = load(criteria, controller.signal);
       if (prefetchRef.current?.key === criteriaKey) {
         // Release the prefetch subscriber now that the foreground request owns the shared flight.
@@ -234,8 +295,8 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
       }
       void foreground.then(result => {
         if (!controller.signal.aborted) {
-          loadedKey.current = key; setModels(result.items); setTotal(result.total); setPages(result.pages); setCatalogError(null); setStatus('ready');
-          if (result.page < result.pages) {
+          loaded.current = { key, at: Date.now() }; setModels(result.items); setTotal(result.total); setFound({ search, pages: result.pages }); setCatalogError(null); setStatus('ready');
+          if (result.page < result.pages && !waiting()) {
             const nextCriteria = { ...criteria, page: result.page + 1, pageSize: result.pageSize };
             const nextKey = JSON.stringify(nextCriteria);
             const prefetchController = new AbortController();
@@ -243,17 +304,19 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
             prefetchRef.current = { key: nextKey, controller: prefetchController };
             void load(nextCriteria, prefetchController.signal).then(next => {
               if (!prefetchController.signal.aborted) preloadModelThumbnails(next.items);
-            }).catch(() => { /* A failed prefetch is retried when the page is opened. */ });
+            }).catch(err => { if (!prefetchController.signal.aborted) holdRetries(err); /* The page is loaded again when it is opened. */ });
           }
         }
       }).catch(err => {
         if (!controller.signal.aborted) {
+          holdRetries(err);
           setCatalogError(err instanceof CatalogError ? err : null);
           setStatus('error');
         }
       });
     };
-    const timer = load.hasRequest(criteria) ? undefined : setTimeout(showPage, 250);
+    // Another request can run into the limit before the timer fires, so showPage checks again.
+    const timer = load.hasRequest(criteria) || waiting() ? undefined : setTimeout(showPage, 250);
     if (timer === undefined) showPage();
     return () => { clearTimeout(timer); controller.abort(); };
   }, [active, criteria, retry]);
@@ -261,6 +324,7 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
     detailsRequest.current?.abort();
     const controller = new AbortController(); detailsRequest.current = controller;
     const key = modelKey(model);
+    if (waiting()) { setDetails({ id: key, text: '', limited: true }); return; }
     setDetails({ id: key, text: t('Loading description…') });
     try {
       const result = await fetchModel(model.id, controller.signal, model.source);
@@ -269,10 +333,10 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
         : { id: key, text: result.description || t('No description available.'), model: result });
     } catch (err) {
       if (!controller.signal.aborted) {
-        const message = err instanceof CatalogError && err.status === 429
-          ? t('Rate limit reached. Try again in {{seconds}}s.', { seconds: err.retryAfterSeconds ?? 60 })
-          : t('Could not load description. Try again.');
-        setDetails({ id: key, text: message });
+        holdRetries(err);
+        setDetails(err instanceof CatalogError && err.status === 429
+          ? { id: key, text: '', limited: true }
+          : { id: key, text: t('Could not load description. Try again.') });
       }
     }
   };
@@ -280,6 +344,10 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
   const openInfo = (model: Model) => {
     setInfoModel(model);
     if (details?.id !== modelKey(model)) void fetchDescription(model);
+  };
+  const goToPage = (step: number) => {
+    setCriteria(current => ({ ...current, page: (current.page || 1) + step }));
+    if (browser.current) browser.current.scrollTop = 0;
   };
   return <section ref={browser} className="model-browser" aria-labelledby="models-title" aria-busy={status === 'loading'}>
     <header className="model-header"><h1 id="models-title" className="ds-title--page">{t('Models')}</h1>
@@ -324,15 +392,17 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
     <fieldset className="model-formats"><legend>{t('Verified file formats (match any)')}{!!criteria.formats?.length && <span className="model-filter-count">{criteria.formats.length}</span>}</legend><div className="model-format-list">{scopedStats?.formats.map(choice => <label className="model-format-chip" key={choice.name}><input className="ds-visually-hidden" type="checkbox" checked={criteria.formats?.includes(choice.name) || false} onChange={event => change({ formats: event.target.checked ? [...(criteria.formats || []), choice.name] : criteria.formats?.filter(format => format !== choice.name) })} /><span>.{choice.name}</span></label>)}</div></fieldset></div>
     </div>
     <div className="model-results-bar">
-    {statsError && <p>{t('Filter choices unavailable. Retry to load them.')} <button className="ds-btn" onClick={() => setRetry(value => value + 1)}>{t('Retry')}</button></p>}
+    {statsError && !stats && <p>{t('Filter choices unavailable. Retry to load them.')} <RetryButton until={retryAt} onClick={() => setRetry(value => value + 1)} /></p>}
     <div role="status" aria-live="polite">
       {status === 'loading' && t('Loading catalog…')}
       {status === 'error' && <p>{catalogError?.status === 429
-        ? t('Rate limit reached. Try again in {{seconds}}s.', { seconds: catalogError.retryAfterSeconds ?? 60 })
+        ? <RateLimitMessage until={retryAt} />
         : catalogError?.status === 400
           ? catalogError.message
-          : t('Could not load the catalog. Check your connection and retry.')} <button className="ds-btn" onClick={() => setRetry(value => value + 1)}>{t('Retry')}</button></p>}
-      {status === 'ready' && (total ? t('{{count}} models', { count: total.toLocaleString() }) : t('No models found. Try another search or clear the filters.'))}
+          : catalogError?.status === 0
+            ? t('The model catalog did not answer. Check your connection. If you run this site, the catalog may be refusing its address: set ORCA_MODEL_CATALOG_PROXY=1 on the server.')
+            : t('Could not load the catalog. Check your connection and retry.')} <RetryButton until={retryAt} onClick={() => setRetry(value => value + 1)} /></p>}
+      {status === 'ready' && (total ? t('{{count}} models', { count: format(total) }) : t('No models found. Try another search or clear the filters.'))}
     </div>
     {hasFilters && <div className="model-active-filters">
       {activeFilters.map(key => <button className="model-active-filter" type="button" key={key} onClick={() => change({ [key]: key === 'hasThumbnail' ? true : undefined })} aria-label={t('Remove filter: {{filter}}', { filter: t(filterLabels[key]) })}>{t(filterLabels[key])}: {key === 'hasThumbnail' ? t(criteria.hasThumbnail === false ? 'Without thumbnail' : 'Any') : key === 'source' ? platformName(String(criteria.source)) : String(criteria[key])}<span aria-hidden="true">×</span></button>)}
@@ -356,10 +426,7 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
         <button className="ds-btn ds-btn--sm ds-btn--subtle" disabled={busy} onClick={() => void download(model)}>{t('Download 3MF')}</button>
       </>}
     </div></div>)}</div>
-    {status === 'ready' && pages > 0 && <nav className="model-pagination" aria-label={t('Model pages')}><button className="ds-btn" disabled={(criteria.page || 1) <= 1} onClick={() => setCriteria(current => ({ ...current, page: (current.page || 1) - 1 }))}>{t('Previous')}</button><span>{t('Page {{page}} of {{pages}}', { page: criteria.page || 1, pages })}</span><button className="ds-btn" disabled={(criteria.page || 1) >= pages} onClick={() => {
-      setCriteria(current => ({ ...current, page: (current.page || 1) + 1 }));
-      if (browser.current) browser.current.scrollTop = 0;
-    }}>{t('Next')}</button></nav>}
+    {pages > 0 && <nav className="model-pagination" aria-label={t('Model pages')}><button className="ds-btn" disabled={(criteria.page || 1) <= 1} onClick={() => goToPage(-1)}>{t('Previous')}</button><span>{t('Page {{page}} of {{pages}}', { page: format(criteria.page || 1), pages: format(pages) })}</span><button className="ds-btn" disabled={(criteria.page || 1) >= pages} onClick={() => goToPage(1)}>{t('Next')}</button></nav>}
     {active && detailModel && <Dialog onClose={closeInfo} aria-labelledby="model-modal-title">
       <div className="model-detail">
         <header className="ds-dialog__head">
@@ -373,7 +440,9 @@ export function ModelBrowser({ active, onPrepare }: { active: boolean; onPrepare
             {details?.id === modelKey(detailModel) && details.html
               ? <div className="model-modal-description model-modal-description--html">{renderedDescription || details.text || t('No description available.')}</div>
               : details?.id === modelKey(detailModel)
-                ? <p className="model-modal-description">{details.text}</p>
+                ? details.limited
+                  ? <p className="model-modal-description" role="status"><RateLimitMessage until={retryAt} /> <RetryButton until={retryAt} onClick={() => void fetchDescription(detailModel)} /></p>
+                  : <p className="model-modal-description">{details.text}</p>
                 : <p className="model-modal-description" role="status">{t('Loading description…')}</p>}
             {downloadStatus && <p className="model-modal-status" role="status">{t(downloadStatus)}</p>}
           </div>

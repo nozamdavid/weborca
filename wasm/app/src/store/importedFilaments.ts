@@ -1,7 +1,7 @@
 import { strFromU8, unzipSync } from 'fflate';
+import { MAX_FILAMENT_SLOTS } from './filamentSlots';
 
 const projectSettings = 'metadata/project_settings.config';
-export const MAX_FILAMENT_SLOTS = 16;
 
 /** Read only the Orca/Bambu project palette, without applying the embedded printer or process. */
 export function readImportedFilamentColours(bytes: Uint8Array): (string | undefined)[] {

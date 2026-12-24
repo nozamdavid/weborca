@@ -1,6 +1,7 @@
 import type { ConnectOptions, PhysicalPrinter, PrinterApi, PrinterState, UploadOptions } from './types';
-import { samePrusaScope, usePrinterConnectionStore } from './connectionStore';
+import { cloudScope, rejectSignIn, sameSignIn, usePrinterConnectionStore, withSignIn } from './connectionStore';
 import { translate } from '../i18n';
+import { gatewayFetch } from './gatewayFetch';
 import { mergeSnapmakerObjects, parseSnapmakerFrame, snapmakerPrinterState, snapmakerMonitorError, SNAPMAKER_MONITOR_ERRORS, type SnapmakerObjects } from './snapmakerTelemetry';
 
 export interface SnapmakerTokens { access_token: string; refresh_token: string }
@@ -11,7 +12,6 @@ const identity = (v: unknown): string | undefined => text(v) ? v :
   typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? String(v) : undefined;
 const invalid = () => new Error('Invalid Snapmaker Cloud response. Retry when the service is available.');
 const rejected = (e: unknown) => (e as { status?: number })?.status === 401;
-const superseded = () => new DOMException('Session superseded', 'AbortError');
 
 function prefix(p: PhysicalPrinter): string {
   if (p.host_type !== 'snapmaker-cloud' || p.print_host !== 'id.snapmaker.com' || (p.cloud_region ?? 'global') !== 'global')
@@ -45,9 +45,9 @@ export function parseSnapmakerDevices(value: unknown): SnapmakerDevice[] {
     return { deviceId, name: item.name, sn: item.sn === undefined ? undefined : identity(item.sn), online: item.online };
   });
 }
-async function request(p: PhysicalPrinter, path: string, signal: AbortSignal, body?: object, token?: string): Promise<unknown> {
-  const bounded = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
-  const response = await fetch(`${prefix(p)}${path}`, { method: body ? 'POST' : 'GET', credentials: 'same-origin', signal: bounded,
+async function request(p: PhysicalPrinter, path: string, signal: AbortSignal | undefined, body?: object, token?: string): Promise<unknown> {
+  const bounded = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(15_000)]);
+  const response = await gatewayFetch(`${prefix(p)}${path}`, { method: body ? 'POST' : 'GET', credentials: 'same-origin', signal: bounded,
     headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}) });
   bounded.throwIfAborted();
@@ -67,70 +67,28 @@ export async function loginSnapmaker(p: PhysicalPrinter, email: string, secret: 
   const tokens = parseSnapmakerTokens(await request(p, '/auth/token', signal,
     'password' in secret ? { email, password: secret.password } : { email, code: secret.code }));
   signal.throwIfAborted();
-  const source = { ...p, cloud_region: 'global' as const, cloud_account: email, printhost_apikey: tokens.access_token,
+  // This sign-in is new. Without an id it is not exchanged for the one saved for this printer.
+  return { ...p, id: '', cloud_region: 'global' as const, cloud_account: email, printhost_apikey: tokens.access_token,
     cloud_refresh_token: tokens.refresh_token, printhost_password: undefined, use_gateway: true };
-  // Durable before profile/list requests, without storing the login secret or a device payload.
-  usePrinterConnectionStore.getState().saveSnapmakerSession(source);
-  return source;
 }
-const refreshing = new Map<string, Promise<SnapmakerTokens>>();
-export async function readSnapmakerSession(source: PhysicalPrinter, signal: AbortSignal,
-  onRefresh?: (tokens: SnapmakerTokens) => void): Promise<{ credentials: PhysicalPrinter; data: SnapmakerSession }> {
-  let expected = { ...source };
-  let refreshed = false;
-  const store = usePrinterConnectionStore;
-  const hadCache = store.getState().snapmakerSessions.some(p => samePrusaScope(p, source) && p.cloud_account === source.cloud_account);
-  const assertCurrent = () => {
-    signal.throwIfAborted();
-    const cached = store.getState().snapmakerSessions.find(p => samePrusaScope(p, expected) && p.cloud_account === expected.cloud_account);
-    if (hadCache && !cached) throw superseded();
-    if (cached && (cached.printhost_apikey !== expected.printhost_apikey || cached.cloud_refresh_token !== expected.cloud_refresh_token)) throw superseded();
-  };
-  const authenticated = async (path: string, body?: object): Promise<unknown> => {
-    assertCurrent();
-    try {
-      const result = await request(expected, path, signal, body, expected.printhost_apikey);
-      assertCurrent();
-      return result;
-    } catch (error) {
-      signal.throwIfAborted();
-      if (!rejected(error) || !expected.cloud_refresh_token || refreshed) throw error;
-      const key = JSON.stringify([prefix(expected), expected.cloud_account, expected.printhost_apikey, expected.cloud_refresh_token]);
-      let pending = refreshing.get(key);
-      if (!pending) {
-        assertCurrent();
-        pending = (async () => {
-          const tokens = parseSnapmakerTokens(await request(expected, '/auth/refresh', signal, { refresh_token: expected.cloud_refresh_token }));
-          assertCurrent();
-          if (!store.getState().rotateSnapmakerSession(expected, tokens.access_token, tokens.refresh_token)) throw superseded();
-          return tokens;
-        })();
-        refreshing.set(key, pending);
-        void pending.finally(() => { if (refreshing.get(key) === pending) refreshing.delete(key); }).catch(() => {});
-      }
-      const tokens = await pending;
-      signal.throwIfAborted();
-      refreshed = true;
-      expected = { ...expected, printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token };
-      assertCurrent();
-      onRefresh?.(tokens);
-      const result = await request(expected, path, signal, body, tokens.access_token);
-      assertCurrent();
-      return result;
-    }
-  };
+/** Checks the account and lists its printers. `source` gets the new sign-in when it had to be renewed. */
+export async function readSnapmakerSession(source: PhysicalPrinter, signal: AbortSignal): Promise<SnapmakerSession> {
+  const read = (path: string, body?: object) => withSignIn(source,
+    () => request(source, path, signal, body, source.printhost_apikey),
+    async refresh_token => {
+      // The caller's signal does not stop a renewal: the old refresh token may already be used up.
+      const tokens = parseSnapmakerTokens(await request(source, '/auth/refresh', undefined, { refresh_token }));
+      return { printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token };
+    });
   try {
-    const account = await authenticated('/account') as { code?: unknown; data?: { id?: unknown } };
+    const account = await read('/account') as { code?: unknown; data?: { id?: unknown } };
     if (account?.code !== 200 || !account.data?.id ||
       !['string', 'number'].includes(typeof account.data.id) || (typeof account.data.id === 'number' && !Number.isFinite(account.data.id))) throw invalid();
-    const devices = parseSnapmakerDevices(await authenticated('/devices', {}));
-    assertCurrent();
-    return { credentials: expected, data: { tokens: { access_token: expected.printhost_apikey!, refresh_token: expected.cloud_refresh_token! },
-      user: { id: String(account.data.id) }, devices } };
+    const devices = parseSnapmakerDevices(await read('/devices', {}));
+    return { tokens: { access_token: source.printhost_apikey!, refresh_token: source.cloud_refresh_token! },
+      user: { id: String(account.data.id) }, devices };
   } catch (error) {
-    signal.throwIfAborted();
-    assertCurrent();
-    if (rejected(error)) store.getState().rejectSnapmakerSession(expected);
+    if (rejected(error)) rejectSignIn(source);
     throw error;
   }
 }
@@ -142,9 +100,8 @@ export class SnapmakerCloudApi implements PrinterApi {
     const controller = new AbortController();
     const store = usePrinterConnectionStore;
     const selected = store.getState().selectedPrinterId;
-    let credentials = { ...this.printer };
+    const credentials = { ...this.printer };
     let validating = true;
-    let hadCache = store.getState().snapmakerSessions.some(p => samePrusaScope(p, credentials) && p.cloud_account === credentials.cloud_account);
     let socket: WebSocket | undefined;
     let objects: SnapmakerObjects = Object.create(null);
     let ready = false;
@@ -173,17 +130,13 @@ export class SnapmakerCloudApi implements PrinterApi {
       const state = store.getState();
       const saved = state.printers.find(p => p.id === credentials.id);
       if (state.selectedPrinterId !== selected || (saved &&
-        (!samePrusaScope(saved, credentials) || saved.cloud_account !== credentials.cloud_account || saved.cloud_device_id !== credentials.cloud_device_id))) {
+        (cloudScope(saved) !== cloudScope(credentials) || saved.cloud_account !== credentials.cloud_account || saved.cloud_device_id !== credentials.cloud_device_id))) {
         stop();
         return false;
       }
-      if (!validating) {
-        const cached = state.snapmakerSessions.find(p => samePrusaScope(p, credentials) && p.cloud_account === credentials.cloud_account);
-        if ((hadCache && !cached) || [cached, saved].some(p => p &&
-          (p.printhost_apikey !== credentials.printhost_apikey || p.cloud_refresh_token !== credentials.cloud_refresh_token))) {
-          fail(new Error('Snapmaker session changed. Connect again to read live status.'));
-          return false;
-        }
+      if (!validating && saved && !sameSignIn(saved, credentials)) {
+        fail(new Error('Snapmaker session changed. Connect again to read live status.'));
+        return false;
       }
       return true;
     };
@@ -196,15 +149,11 @@ export class SnapmakerCloudApi implements PrinterApi {
     const start = async () => {
       try {
         if (!text(credentials.printhost_apikey)) throw new Error(SNAPMAKER_MONITOR_ERRORS.auth);
-        const session = await readSnapmakerSession(credentials, controller.signal, tokens => {
-          this.printer = { ...this.printer, printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token };
-        });
-        if (!current()) return;
-        this.printer = credentials = session.credentials;
+        const session = await readSnapmakerSession(credentials, controller.signal);
+        this.printer = credentials;
         validating = false;
-        hadCache = store.getState().snapmakerSessions.some(p => samePrusaScope(p, credentials) && p.cloud_account === credentials.cloud_account);
         if (!current()) return;
-        if (!session.data.devices.some(d => d.deviceId === credentials.cloud_device_id))
+        if (!session.devices.some(d => d.deviceId === credentials.cloud_device_id))
           throw new Error('Selected Snapmaker printer is no longer in the account. Select a bound printer again.');
         // Monitoring is always same-origin; account requests may still use the configured gateway.
         const url = new URL('/_printer/snapmaker-cloud/monitor', window.location.href);
@@ -249,11 +198,9 @@ export class SnapmakerCloudApi implements PrinterApi {
     return stop;
   }
   async test(): Promise<string> {
-    const session = await readSnapmakerSession(this.printer, AbortSignal.timeout(15_000), tokens => {
-      this.printer = { ...this.printer, printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token };
-    });
-    this.printer = session.credentials;
-    if (!session.data.devices.some(d => d.deviceId === this.printer.cloud_device_id)) throw new Error('Choose a printer bound to the cloud account.');
+    this.printer = { ...this.printer };
+    const session = await readSnapmakerSession(this.printer, AbortSignal.timeout(15_000));
+    if (!session.devices.some(d => d.deviceId === this.printer.cloud_device_id)) throw new Error('Choose a printer bound to the cloud account.');
     return translate('Snapmaker account and selected printer verified. Connect to read live status.');
   }
   async upload(_options: UploadOptions): Promise<void> { throw new Error('Snapmaker Cloud is monitor-only. Upload and printing are unavailable.'); }

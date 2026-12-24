@@ -16,6 +16,7 @@
  * @property {Function} [moduleFactory] - The createOrcaEngine factory function
  * @property {Function} [locateFile] - Custom locateFile handler for Emscripten
  * @property {number} [threads] - Requested slicing concurrency; the generated loader controls worker preloading
+ * @property {(reason: unknown) => void} [onAbort] - Called when the module aborts, on any of its threads
  */
 
 /**
@@ -26,12 +27,22 @@
  */
 
 /**
+ * Slicing threads when the caller asks for no number: the rule of the app's Auto
+ * (wasm/app/src/prefs/slicingThreads.ts).
+ * @returns {number}
+ */
+export function autoThreads() {
+  const hardware = globalThis.navigator?.hardwareConcurrency || 4;
+  return hardware < 12 ? Math.min(hardware, 8) : 12;
+}
+
+/**
  * Creates and initializes an EngineCore instance.
  * @param {EngineCoreOptions} [options={}]
  * @returns {Promise<EngineCore>}
  */
 export async function createEngineCore(options = {}) {
-  const { moduleFactory, locateFile, threads } = options;
+  const { moduleFactory, locateFile, threads, onAbort } = options;
 
   let factory = moduleFactory;
   if (!factory) {
@@ -49,6 +60,9 @@ export async function createEngineCore(options = {}) {
   if (typeof threads === 'number') {
     // Custom module factories may honor this hint. The bundled loader uses its link-time pool sizing expression.
     moduleOverrides.PTHREAD_POOL_SIZE = threads + 2;
+  }
+  if (typeof onAbort === 'function') {
+    moduleOverrides.onAbort = onAbort;
   }
 
   const Module = await factory(moduleOverrides);
@@ -187,16 +201,12 @@ export async function createEngineCore(options = {}) {
 
     let effectiveArgs = args;
     if (op === 'slice') {
-      const defaultThreads = Math.min(
-        typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4,
-        8
-      );
       if (typeof args === 'object' && args !== null) {
         const configuredThreads = (typeof args.threads === 'number' && args.threads > 0)
           ? args.threads
           : (typeof threads === 'number' && threads > 0)
             ? threads
-            : defaultThreads;
+            : autoThreads();
         effectiveArgs = { ...args, threads: Math.max(1, Math.floor(configuredThreads)) };
       }
     }
@@ -285,15 +295,11 @@ export async function createEngineCore(options = {}) {
   }
 
   async function runSlice(sliceOptions) {
-    const defaultThreads = Math.min(
-      typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4,
-      8
-    );
     const configuredThreads = (typeof sliceOptions.threads === 'number' && sliceOptions.threads > 0)
       ? sliceOptions.threads
       : (typeof threads === 'number' && threads > 0)
         ? threads
-        : defaultThreads;
+        : autoThreads();
     const resolvedThreads = Math.max(1, Math.floor(configuredThreads));
     const { onProgress, signal, outPath = '/out/plate_1.gcode' } = sliceOptions;
     const result = await runCall('slice', { ...sliceOptions, threads: resolvedThreads, outPath }, { onProgress, signal });

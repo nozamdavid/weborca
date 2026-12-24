@@ -1,7 +1,6 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useMemo } from 'react';
 import { useObjectListStore } from './objectListStore';
 import { usePlateStore } from '../plate/plateStore';
-import { useAppStore } from '../store/appStore';
 import { usePlatesStore } from '../plates/platesStore';
 import { ObjectTreeItem } from './ObjectTreeItem';
 import { instancesInGroup } from './plateGroups';
@@ -15,11 +14,9 @@ export interface ObjectListPanelProps {
 
 export const ObjectListPanel: React.FC<ObjectListPanelProps> = ({ hideHeader = false }) => {
   const { t } = useTranslation();
-  const { objects, selectedObjectId, isLoading, error, refreshTree } = useObjectListStore();
+  const { objects, selectedObjectId, isLoading, error } = useObjectListStore();
   const hasSelection = objects.some((object) => object.id === selectedObjectId);
   const plateObjects = usePlateStore((state) => state.objects);
-  const modelObjects = useAppStore((state) => state.modelObjects);
-  const isEngineReady = useAppStore((state) => state.isEngineReady);
 
   const plates = usePlatesStore((state) => state.plates);
   const activePlateIndex = usePlatesStore((state) => state.activePlateIndex);
@@ -33,12 +30,6 @@ export const ObjectListPanel: React.FC<ObjectListPanelProps> = ({ hideHeader = f
     });
     return result.filter((g) => g.objects.length > 0 || g.plateIndex === activePlateIndex);
   }, [plates, plateObjects, objects, activePlateIndex, t]);
-
-  useEffect(() => {
-    if (isEngineReady) {
-      refreshTree();
-    }
-  }, [isEngineReady, plateObjects, modelObjects, refreshTree]);
 
   return (
     <aside

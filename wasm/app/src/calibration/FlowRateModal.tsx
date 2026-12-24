@@ -6,6 +6,8 @@ import './FlowRateModal.css';
 
 import React from 'react';
 import { useCalibrationStore } from './calibrationStore';
+import { CalibrationFilament } from './CalibrationDialogWrapper';
+import { useAppStore } from '../store/appStore';
 import type { InfillPattern } from './types';
 import { Dialog } from "../components/Dialog";
 import { useTranslation } from "../i18n";
@@ -25,6 +27,9 @@ export const FlowRateModal: React.FC = () => {
     isCalibrating,
     statusMessage,
     errorMessage,
+    calculatorSlot,
+    isSlotTested,
+    chooseSlot,
     calculatorModifier,
     setCalculatorModifier,
     customOldFlow,
@@ -36,6 +41,7 @@ export const FlowRateModal: React.FC = () => {
     confirmReplaceAndStart,
     cancelConfirmReplace
   } = useCalibrationStore();
+  const activeSlot = useAppStore((s) => s.activeFilamentSlot);
 
   if (!isOpen) return null;
 
@@ -100,6 +106,8 @@ export const FlowRateModal: React.FC = () => {
 
           {activeTab === 'generator' && (
             <div>
+              <CalibrationFilament slot={activeSlot} onChange={chooseSlot} disabled={isCalibrating} />
+
               {/* Test Type Selection */}
               <div className="flowrate-modal__div-23">
                 <label className="flowrate-modal__label-33">
@@ -183,6 +191,9 @@ export const FlowRateModal: React.FC = () => {
             <div>
               <p className="flowrate-modal__p-15">
                 {t("Print the calibration plate and inspect the top surface of the chips with your finger.\n                Select the chip with the smoothest surface without gaps or rough over-extrusion ridges.")}</p>
+
+              {/* The result of a test belongs to the filament it was printed with */}
+              <CalibrationFilament slot={calculatorSlot} onChange={chooseSlot} disabled={isSlotTested} />
 
               {/* Current flow ratio */}
               <div className="flowrate-modal__div-14">

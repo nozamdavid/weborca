@@ -10,7 +10,7 @@ temperatures and fresh nonretained heater deltas passed on 2026-11-05. Restart c
 browser presets remain.
 Select Snapmaker Cloud as Host type; `id.snapmaker.com` and global scope are fixed, and the
 same-origin gateway is required. Agree to the terms before login or explicitly sending a code;
-changing sign-in method sends no email. Cancel discards unsaved device fields; cached accounts and
+changing sign-in method sends no email. Cancel discards unsaved device fields and a new login;
 explicitly saved printers can restore. Durable access/refresh tokens stay in browser storage;
 passwords/codes are transient. Monitoring uses connection-only Node TLS credential memory without
 persistence and a bounded connector with authenticated API broker/topic provenance. Official Control
@@ -58,7 +58,7 @@ without deleting printers, account tokens, or filament settings.
 
 | Route | What it does |
 | --- | --- |
-| `GET /_printer/status` | `{ enabled, mode, readOnly }`, used by the dialog to explain what is wrong |
+| `GET /_printer/status` | `{ enabled, mode, readOnly }`, used by the dialog to explain what is wrong. The hosted server adds `bambuMonitoring: false`: it offers the Bambu account and models, and no live printer data |
 | `/_printer/<http\|https>/<host[:port]>/<path>` | Streaming reverse proxy (uploads, MJPEG cameras). Strips `Origin`, `Cookie` |
 | `WS /_printer/<ws\|wss>/<host[:port]>/<path>` | Websocket relay (Moonraker `/websocket`). Frames sent before the upstream is open are queued |
 | `WS /_printer/bambu/mqtt/<host>` | MQTT bridge. First frame `{type:"connect", serial, accessCode}`; then `{type:"publish", payload}` goes to `device/<serial>/request` only |
@@ -86,6 +86,21 @@ Anyone who can reach the app server can use the gateway, so it is restricted:
   100.64/10, 127/8, 169.254/16, fc00::/7, fe80::/10, ::1). A host name must resolve to private addresses
   only, and the gateway connects to the address it checked, so DNS rebinding cannot swap it afterwards.
 - A comma list restricts the gateway to exactly those hosts.
+- Only this app and your own scripts may call the gateway. A browser shows which website sent a request in `Origin`,
+  `Referer` or `Sec-Fetch-Site`; at least one must name this app and none another website, or the request or websocket
+  gets 403. An address opened directly (`Sec-Fetch-Site: none`) does not count. A script sends `X-Orca-Gateway: 1` instead:
+  `curl -H 'X-Orca-Gateway: 1' http://127.0.0.1:5070/_printer/status`. The app's own requests carry this header too.
+- A reverse proxy must pass the original `Host` on, with its port. Caddy and Tailscale do. nginx needs
+  `proxy_set_header Host $http_host;` (`$host` drops the port). Home Assistant ingress replaces `Host` with the address of
+  the add-on, so printers do not work through it: open the app at its own address.
+- The gateway answers only to names that no website can point at your network: IP addresses, names without a dot,
+  `localhost`, `*.localhost`, `*.local`, `*.lan`, `*.home.arpa`, `*.internal`, the host of `ORCA_PUBLIC_ORIGIN` and
+  the `allowedHosts` in `vite.config.ts`. Add others with `ORCA_GATEWAY_HOSTS=slicer.example.com,.example.net`; a
+  leading dot includes subdomains. Any other `Host` gets 403.
+- A `GET`, `HEAD`, `OPTIONS` or `TRACE` that carries a body gets 400, as does a `Transfer-Encoding` other than `chunked`.
+  The cloud routes refuse a body on `GET` too.
+- When the browser leaves while the gateway still waits, for a name lookup, a sign-in or an earlier answer, the next
+  request to the printer or cloud is not sent. Only an Orca Cloud sign-in or sign-out is still finished.
 - `ORCA_PRINTER_PROXY_READONLY=1` refuses everything that could change a printer: any HTTP method but
   GET/HEAD/OPTIONS (plus the read-only Flashforge `POST /detail` query), the few Moonraker paths that act on a GET (`/printer/gcode/script`, `/printer/print/*`,
   `/printer/emergency_stop`, restarts, ...), and every websocket JSON-RPC request outside a read-only
@@ -122,6 +137,34 @@ user's LAN through a remote deployment; enter the printer address manually.
 After slicing, **Send to printer** (Preview) uploads the G-code. "Upload and print" needs a second click to
 confirm, because it starts a real machine. Moonraker uses `POST /server/files/upload`, PrusaLink
 `PUT /api/v1/files/<storage>/<name>` with `Print-After-Upload`, OctoPrint `POST /api/files/local`.
+
+One file goes to a machine at a time, also when two saved printers lead to it: they count as the same machine when the cloud
+device, the serial number, the address that receives the file, or the OctoEverywhere address or printer page is the same.
+Every OctoEverywhere link has an address of its own, so two links to one printer are only recognised when OctoEverywhere gave
+the printer's page, and a link and a local printer only when both have the local address or serial number.
+The dialog keeps showing a running transfer and its result when the layout changes or its printer is removed, and on https or
+localhost another tab is told that one is running. The file goes only to a printer set to the profile it was sliced for, as
+that profile is now: the G-code keeps the profile it was sliced with, so a change of the saved one in the meantime counts, also
+under the same name. Two profiles with the same parent count as the same when their values match, apart from connection data
+and notes. An unsaved change of nozzle, bed or height has to be saved with the profile first. Right before the
+upload, and again before the print is started or queued, the app checks that the printer is still saved and unchanged. Sending
+also needs the slicing engine: after it has stopped, restart it first.
+
+A file that is already on the printer can be started through OctoEverywhere. From the question until the answer, no tab sends
+another file to that printer. An upload to the path of a chosen file takes the choice back, also in other tabs, and ends an open
+question where the browser has no locks across tabs (plain http). Because others can replace a file too, the app compares its
+size and date, as far as the printer tells them, with what was shown before the question and with what the printer said then.
+
+Moonraker's answer (`print_started`, `print_queued`) decides what the dialog says about a print: started, waiting in the queue
+of the printer, only stored, or unknown when the answer does not say.
+
+A question about a control closes by itself when the printer is lost, another job runs or the print has ended. A Bambu printer
+that has been quiet for 25 seconds is asked for its state before a control is sent, a printer on OctoEverywhere before every
+control, and the control has to fit the answer. Another job is told by its file and, on PrusaLink, Prusa Connect and
+OctoEverywhere, by its number; PrusaLink commands go to that number.
+The controls send one command at a time: further clicks are ignored until the printer has answered. **Cancel print** goes
+ahead: a command that still waits is dropped. While a cancel is on its way, further clicks on it do nothing. A command stays
+on its way when the view changes, and its error shows on return.
 
 ## OctoEverywhere optional remote connection
 
@@ -212,7 +255,8 @@ ORCA_PRINTER_CLOUD=prusa-connect npx vite preview          # server gateway
 ```
 
 The gateway enforces trusted-host rules (HTTPS on `prusa3d.com` or `*.prusa3d.com` only, SSRF-safe), path and
-command allowlists, payload size limits, upstream timeouts, and transparent rotating refresh token rotation on 401s.
+command allowlists, payload size limits and upstream timeouts. It passes each request on with the token it came with; the app
+renews expired sign-ins, see [Saved cloud sessions](#saved-cloud-sessions).
 
 ### Authentication & Setup Flow
 
@@ -231,7 +275,7 @@ shows the callback, record that tab's DevTools Network requests before navigatin
 URL including `code` and `state` into the same pending attempt. Bare codes are rejected; do not
 share callback URLs in chat or reports. See [manual capture details](../../docs/prusa-connect-redirect-capture.md).
 
-The default and current [5070 deployment](../deploy/README.md#tailscale-access) use Connect's
+The app uses Connect's
 public client ID `MRHTlZhZqkNrrQ6FUPtjyusAz8nc59ErHXP8XkS4` and registered callback
 `https://connect.prusa3d.com/login/auth-callback`. The gateway validates a full callback URL matching the
 active unexpired pending attempt's callback and state, rejects conflicting verifiers, and uses
@@ -254,15 +298,24 @@ sign-in; local presets are retained.
 - **Device Status & Monitoring**: Real-time polling of printer state, nozzle, bed, and chamber temperatures, active print
   file name, progress percentage, time elapsed, and estimated time remaining.
 - **Camera Snapshot**: If a camera is connected to the printer in Prusa Connect, the Device tab displays live camera snapshots
-  refreshed via the gateway camera snapshot proxy.
+  refreshed via the gateway camera snapshot proxy. A picture above 8 MiB, or one that takes longer than 30 seconds, gets 502.
 - **Print Job Controls**: Direct job control buttons on the Device tab for **Pause** (`PAUSE_PRINT`), **Resume**
   (`RESUME_PRINT`), and **Cancel** (`STOP_PRINT` with confirmation dialog). Note that manual axis jog, homing, and target
   heating are not exposed by the Prusa Connect commands API and are disabled.
+  These commands go to the printer, whatever it prints. When Prusa asks for a new sign-in first, the app checks the printer and
+  its job again before it repeats one; press the button again if it says that nothing was sent.
 - **Web UI Shortcut**: An `Open in Prusa Connect` link opens the printer's dashboard on Connect in a new tab.
 - **Upload and Queue / Print**: G-code uploads follow the Connect 3-step sequence:
   1. `POST /app/users/teams/{team}/uploads` to reserve the upload slot and obtain a hash.
   2. `PUT /app/teams/{team}/files/raw?upload_id={id}` to stream the raw G-code.
   3. `POST /app/printers/{uuid}/queue` to add to queue, or immediately start printing if "Upload and print" was selected.
+
+  The gateway passes the file on as it arrives and keeps none of it on disk or in memory. Before reading it, the gateway
+  answers 401 without an access token, 411 without `Content-Length`, 400 when `Upload-Size` differs from it and 413 above
+  the size limit: 512 MiB on the hosted server and 1 GiB on the Vite gateway, or `ORCA_PRINTER_PROXY_UPLOAD_MAX_BYTES`
+  for both. When Prusa answers 401, the app renews the sign-in and sends the file once more.
+  An upload that stalls for a minute, or that Prusa accepts before it is complete, gets 502. The app never repeats an upload
+  or a queue request whose answer was lost: the print may already have started.
 - **Legacy Fallback**: If a printer profile was configured using the legacy API-key style without OAuth credentials,
   the driver falls back to the PrusaLink-compatible `PUT` / multipart `POST` upload flow.
 
@@ -270,8 +323,11 @@ sign-in; local presets are retained.
 - **Token Scope**: Tokens obtained via the Connect web client ID carry full account permissions within Prusa Connect.
 - **Token Custody**: All access and refresh tokens are stored purely client-side in the browser's local storage
   (managed by zustand). The gateway never stores, persists, or logs tokens.
-- **Signing Out & Revocation**: Removing the printer from OrcaSlicer clears the tokens from browser storage. To fully
-  revoke access, sign out of your sessions or change your password at [account.prusa3d.com](https://account.prusa3d.com).
+- **Camera Snapshots**: The app sends the token in the request header when it fetches a snapshot, so no address holds it.
+- **Signing Out & Revocation**: Deleting a printer removes its sign-in from this browser. Other printers of the account keep
+  theirs. A sign-in made without saving a printer is forgotten when the form closes.
+  Deleting does not end the session at Prusa: to revoke access, sign out of your sessions or
+  change your password at [account.prusa3d.com](https://account.prusa3d.com).
 
 ### Disclaimer
 Prusa Connect does not provide a documented or supported third-party API. This integration relies on the reverse-engineered
@@ -301,7 +357,7 @@ status mapping follow the community-documented MQTT messages and are tested agai
 
 ## Filament inventory and Flashforge
 
-Prepare's filament sync dialog reads material/color inventory and lets you map each loaded slot to a compatible local preset before applying it. Bambu LAN reports support AMS trays and the external spool. Moonraker supports Snapmaker U1's `print_task_config` assignments (including manually configured non-RFID spools), with `filament_detect` metadata as a fallback and feeder presence checks, Happy Hare MMU gate metadata, and the active spool from Moonraker's Spoolman integration. U1 and Happy Hare tool numbers are preserved even when some tools have no filament. Loaded U1 slots without material metadata require a manual preset choice; their existing colors are preserved. Standard Spoolman exposes one active spool, which maps to the first slicer slot, rather than a per-tool inventory. Spoolman changes update the available inventory; clicking Sync applies it to the project.
+Prepare's filament sync dialog reads material/color inventory and lets you map each loaded slot to a compatible local preset before applying it. Bambu LAN reports support AMS trays and the external spool. Moonraker supports Snapmaker U1's `print_task_config` assignments (including manually configured non-RFID spools), with `filament_detect` metadata as a fallback and feeder presence checks, Happy Hare MMU gate metadata, and the active spool from Moonraker's Spoolman integration. U1 and Happy Hare tool numbers are preserved even when some tools have no filament. Loaded U1 slots without material metadata require a manual preset choice; their existing colors are preserved. Standard Spoolman exposes one active spool, which maps to the first slicer slot, rather than a per-tool inventory. The dialog reads the printer when it opens, also while the Device page is closed; clicking Sync applies this reading to the project. When the saved printer gets another address or account meanwhile, or another one is chosen, the dialog reads that one and starts anew.
 
 Generic extruder temperatures and tool counts do not identify loaded materials. PrusaLink/OctoPrint inventory sync is not available without a supported metadata source. Filament presets and colors chosen in Prepare are remembered on the selected saved device. Inventory sync only reads the printer and updates the slicer; it does not load filament or send G-code. The read-only gateway permits the Spoolman active-spool query and proxy GET requests for individual spool records, but refuses proxy writes and unrelated routes.
 
@@ -312,13 +368,25 @@ Flashforge connections use the modern HTTP API (default port 8898), a serial num
 Switching host type or opening an existing connection checks browser-saved tokens for Prusa,
 Bambu Global and Creality, matched to provider, region, gateway and specified account. Valid
 tokens restore the account/device; rejected tokens offer login; network failures retain the
-tokens and offer Retry. Successful Prusa login immediately caches browser tokens before
-printer selection or Save, so reload restores the account/device list. Received token rotations
-persist immediately, including while the printer list is pending, and survive a later timeout.
-Unsaved device selection survives switching away and back. Sign in once if the prior session
-was already lost. Creality
+tokens and offer Retry. So does a missing permission (403), which also offers another sign-in.
+A new login belongs to the open form until you save the printer: Cancel
+forgets it, and it does not change other printers of the account. Unsaved device selection survives
+switching away and back. Creality
 device selection uses bounded complete pagination. Tokens stay in browser storage with no
 server persistence. Bambu China reuse remains safely unsupported pending regional routing.
+
+The app renews a sign-in itself, once, when the cloud answers 401, and sends that request once more. Every printer
+that has the old sign-in gets the new one, and so does the open form. Tabs take turns on https and localhost, because a refresh
+token works once. An outage at the provider never signs you out; only a refused refresh token does, or at Creality, which has
+none, a refused token. The app then forgets the sign-in and asks for a new one. A printer that was deleted or signed out
+meanwhile gets neither a renewal nor a second try.
+A saved printer is only ever reached with its own sign-in. The one of another printer of the account is used in the open form.
+Deleting a printer removes its sign-in from this browser; other printers of the account keep theirs. The
+separate Bambu account used for model downloads has its own Sign out. Open tabs share the saved printers, and each one reads
+the others' changes before it saves. Service, account, address and device of a printer are saved as one change: when two tabs
+edit them, the last one saved counts as a whole. A new name or preset does not touch them. When the browser's storage refuses a
+change, the form stays open and says so; this tab keeps the change and stores it with the next one. On plain
+http, two tabs that save in the same instant can lose one of the changes.
 Real account compatibility remains unverified; behavior was checked with synthetic accounts.
 The green sidebar connection button opens the selected physical printer's saved host, credentials and preset;
 explicit Add opens a blank/default connection. Prior98/97/96 are retained.
@@ -332,15 +400,12 @@ Restart clears OrcaCloud RAM sign-in; local presets are retained.
 
 The cloud account driver connects to Bambu Cloud to monitor bound devices. Cloud uploading and printing are unsupported (read-only). To enable the cloud endpoints, you must opt-in by setting `ORCA_PRINTER_CLOUD=bambu-cloud` on the app server gateway.
 
-The [current 5070 deployment](../deploy/README.md#tailscale-access) has repaired the hosted login
-route's 404 and explicitly enables `prusa-connect,creality-cloud,bambu-cloud` through
-`96-prusa-automatic-bambu.conf`. The exact login POST passed synthetic Chromium fixture QA;
-public checks proved dispatch and Host/Origin/allowlist guards without upstream authentication.
-Real Bambu account authentication remains unverified.
-
 ```bash
 ORCA_PRINTER_CLOUD=bambu-cloud npx vite preview          # server gateway
 ```
+
+The hosted server (`deploy/server.mjs`) offers the account and its models only. The connection form and the Device tab say so,
+and the app does not open the MQTT connection there.
 
 The connection picker offers "Bambu Cloud" and explains whether its gateway is enabled. You log in with your account and password or verification code. The credentials are exchanged for an access token stored locally and never sent to the printer. The token allows fetching your user ID and bound devices. Once a device is chosen, the gateway connects to the cloud MQTT broker to receive live status and filament inventory.
 

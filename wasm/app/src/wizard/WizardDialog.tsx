@@ -3,7 +3,10 @@ import { MobileSelect } from '../mobile/MobileSelect';
 import React, { useEffect, useMemo, useState } from 'react';
 import { getCompatiblePresets, listPresets, loadVendors } from '../engine/orcaEngine';
 import type { PresetItem } from '../engine/types';
-import { useAppStore } from '../store/appStore';
+import { cancelPrinterPick, useAppStore, withPrinterProfileSelection } from '../store/appStore';
+import { standalonePreset } from '../presets/effectivePreset';
+import { saveUserPreset } from '../presets/presetStorage';
+import type { UserPreset } from '../presets/types';
 import './wizard.css';
 import { useWizardStore } from './wizardStore';
 import { Dialog } from '../components/Dialog';
@@ -72,6 +75,7 @@ export const WizardDialog: React.FC<{ autoOpen?: boolean }> = ({ autoOpen = true
   const selectedVendor = useWizardStore((s) => s.selectedVendor);
   const setSelectedVendor = useWizardStore((s) => s.setSelectedVendor);
   const selectedPrinters = useWizardStore((s) => s.selectedPrinters);
+  const addedPrinters = useWizardStore((s) => s.addedPrinters);
   const togglePrinter = useWizardStore((s) => s.togglePrinter);
   const selectedFilaments = useWizardStore((s) => s.selectedFilaments);
   const toggleFilament = useWizardStore((s) => s.toggleFilament);
@@ -94,6 +98,9 @@ export const WizardDialog: React.FC<{ autoOpen?: boolean }> = ({ autoOpen = true
   const [customFlavor, setCustomFlavor] = useState('klipper');
   const [finishError, setFinishError] = useState('');
   const [isFinishing, setIsFinishing] = useState(false);
+  // The printer ticked in this run is the one to use; without one the current printer stays.
+  const newPrinter = selectedPrinters.find((name) => !addedPrinters.includes(name));
+  const printerToSelect = customPrinter ? newPrinter ?? selectedPrinters[0] : newPrinter;
 
   useEffect(() => { if (open && !filamentsOnly) void loadPrinterCatalog().catch(() => {}); }, [open, filamentsOnly]);
 
@@ -107,6 +114,12 @@ export const WizardDialog: React.FC<{ autoOpen?: boolean }> = ({ autoOpen = true
     setCustomPolygon('0x0,220x0,220x220,0x220');
     recordDismissal();
     setOpen(false);
+  };
+
+  /** Closing also ends a switch of the printer that Finish started. */
+  const handleCancel = () => {
+    cancelPrinterPick();
+    handleClose();
   };
 
   // Auto-open on first run (no 'orca.wizard' key and no saved prefs)
@@ -135,15 +148,7 @@ export const WizardDialog: React.FC<{ autoOpen?: boolean }> = ({ autoOpen = true
         await loadVendors([selectedVendor]);
         const list = await listPresets('printer', { compatibleOnly: false });
         if (cancelled) return;
-        const filtered = list.filter(
-          (p) =>
-            !p.vendor ||
-            p.vendor === selectedVendor ||
-            (selectedVendor === 'Voron' && p.name.includes('Voron')) ||
-            (selectedVendor === 'BBL' && (p.name.includes('Bambu') || p.name.includes('BBL'))) ||
-            (selectedVendor === 'Prusa' && p.name.includes('Prusa'))
-        );
-        setVendorPrinters(filtered.length > 0 ? filtered : list);
+        setVendorPrinters(list.filter((p) => p.bundle === selectedVendor));
       } catch (err) {
         console.error('Failed to load vendor printers:', err);
       }
@@ -160,7 +165,7 @@ export const WizardDialog: React.FC<{ autoOpen?: boolean }> = ({ autoOpen = true
     (async () => {
       try {
         const currentPrinter = useAppStore.getState().selectedPrinter;
-        const printer = filamentsOnly ? currentPrinter : selectedPrinters[0] || currentPrinter;
+        const printer = filamentsOnly ? currentPrinter : printerToSelect || currentPrinter;
         let compNames: string[] = [];
         if (printer) {
           try {
@@ -191,7 +196,7 @@ export const WizardDialog: React.FC<{ autoOpen?: boolean }> = ({ autoOpen = true
     return () => {
       cancelled = true;
     };
-  }, [open, step, filamentsOnly, selectedPrinters, selectAllFilaments, isEngineReady]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, step, filamentsOnly, printerToSelect, selectAllFilaments, isEngineReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Group printers by Model
   const printerModels = useMemo(() => {
@@ -286,58 +291,26 @@ export const WizardDialog: React.FC<{ autoOpen?: boolean }> = ({ autoOpen = true
         }
       }
 
-      if (!customPrinter) {
-        const firstPrinter = selectedPrinters[0];
-        if (firstPrinter) {
-          let vendorToUse = selectedVendor;
-          const found = vendorPrinters.find((p) => p.name === firstPrinter);
-          if (found?.vendor) {
-            vendorToUse = found.vendor;
-          } else if (firstPrinter.includes('Voron')) {
-            vendorToUse = 'Voron';
-          } else if (firstPrinter.includes('Bambu') || firstPrinter.includes('BBL')) {
-            vendorToUse = 'BBL';
-          } else if (firstPrinter.includes('Prusa')) {
-            vendorToUse = 'Prusa';
-          }
-
-          if (vendorToUse && useAppStore.getState().selectedVendor !== vendorToUse) {
-            await useAppStore.getState().chooseVendor(vendorToUse);
-          }
-          await useAppStore.getState().choosePrinter(firstPrinter);
-        }
-      } else if (selectedPrinters.length > 0) {
-        const basePrinter = selectedPrinters[0];
-        let vendorToUse = selectedVendor;
-        const found = vendorPrinters.find((p) => p.name === basePrinter);
-        if (found?.vendor) {
-          vendorToUse = found.vendor;
-        } else if (basePrinter.includes('Voron')) {
-          vendorToUse = 'Voron';
-        } else if (basePrinter.includes('Bambu') || basePrinter.includes('BBL')) {
-          vendorToUse = 'BBL';
-        } else if (basePrinter.includes('Prusa')) {
-          vendorToUse = 'Prusa';
-        }
-
-        if (vendorToUse && useAppStore.getState().selectedVendor !== vendorToUse) {
-          await useAppStore.getState().chooseVendor(vendorToUse);
-        }
-        await useAppStore.getState().choosePrinter(basePrinter);
-      }
-
+      const app = useAppStore.getState();
+      const [current, ...others] = app.selectedFilaments;
+      // The first run chooses the filament to start with; later ones only add to the list.
+      const ticked = addedPrinters.length ? [] : selectedFilaments.filter((name) => compatibleFilaments.some((f) => f.name === name));
+      const first = !ticked.length || ticked.includes(current) ? current : ticked[0];
+      const filaments = first === current ? undefined : [first, ...others];
       if (customPrinter) {
-        const app = useAppStore.getState();
-        await app.applyOptionChange('printable_area', areaStr, 'printer');
-        await app.applyOptionChange('printable_height', String(customSize.z), 'printer');
-        await app.applyOptionChange('nozzle_diameter', String(customSize.nozzle), 'printer');
-        await app.applyOptionChange('gcode_flavor', customFlavor, 'printer');
-        if (useAppStore.getState().engineError) throw new Error(useAppStore.getState().engineError || 'Could not configure printer');
-        await app.saveCurrentUserPreset('printer', customName.trim());
-        if (useAppStore.getState().engineError) throw new Error(useAppStore.getState().engineError!);
-      }
-      if (selectedFilaments.length > 0) {
-        await useAppStore.getState().chooseFilament(selectedFilaments[0], 0);
+        const name = customName.trim();
+        if (app.printers.concat(vendorPrinters).some((p) => p.name === name) || app.userPresets.some((p) => p.kind === 'printer' && p.name === name)) {
+          throw new Error(t('Preset "%1%" already exists.').replace('%1%', name));
+        }
+        const { inherits, values } = standalonePreset('printer', printerToSelect ?? app.selectedPrinter, app.userPresets);
+        const preset: UserPreset = { kind: 'printer', name, inherits, values: {
+          ...values, printable_area: areaStr, printable_height: String(customSize.z), nozzle_diameter: String(customSize.nozzle), gcode_flavor: customFlavor
+        } };
+        if (!await withPrinterProfileSelection({ printer: name, filaments, presets: { list: now => [...now, preset], store: () => saveUserPreset(preset) } })) return;
+      } else if (printerToSelect && printerToSelect !== app.selectedPrinter) {
+        if (!await withPrinterProfileSelection({ printer: printerToSelect, filaments })) return;
+      } else if (filaments) {
+        await app.chooseFilament(first, 0);
       }
 
       saveChoices(selectedPrinters);
@@ -352,7 +325,7 @@ export const WizardDialog: React.FC<{ autoOpen?: boolean }> = ({ autoOpen = true
   if (!open) return null;
 
   return (
-    <Dialog className="ds-scrim" onClose={handleClose} id="wizard-dialog" role="dialog" aria-modal="true" aria-label={t(filamentsOnly ? "Filaments" : "Configuration wizard")}>
+    <Dialog className="ds-scrim" onClose={handleCancel} id="wizard-dialog" role="dialog" aria-modal="true" aria-label={t(filamentsOnly ? "Filaments" : "Configuration wizard")}>
       <div className="wizard-modal ds-dialog ds-dialog--lg">
         {/* Header */}
         <div className="wizard-header ds-dialog__head">
@@ -360,7 +333,7 @@ export const WizardDialog: React.FC<{ autoOpen?: boolean }> = ({ autoOpen = true
           <button
             id="wizard-close-x"
             className="ds-btn ds-btn--icon"
-            onClick={handleClose}
+            onClick={handleCancel}
             aria-label={t("Close")}
           >
             ✕
@@ -652,7 +625,7 @@ export const WizardDialog: React.FC<{ autoOpen?: boolean }> = ({ autoOpen = true
             id="wizard-cancel-btn"
             type="button"
             className="ds-btn"
-            onClick={handleClose}
+            onClick={handleCancel}
           >
             {t("Cancel")}</button>
           <div className="wizard-footer-right">

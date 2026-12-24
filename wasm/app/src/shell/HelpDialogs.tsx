@@ -51,7 +51,7 @@ export const HelpDialogs: React.FC = () => {
       <div className="modal-content ds-dialog" onClick={(e) => e.stopPropagation()}>
         {dialog === 'about' ? (
           <>
-            <h3 style={{ marginBottom: 8 }}>{t("OrcaSlicer Web")}</h3>
+            <h3 style={{ marginBottom: 8 }}>WebOrca</h3>
             <p>{t("A browser port of OrcaSlicer. Slicing runs on this computer: the OrcaSlicer engine is compiled to WebAssembly and nothing is uploaded.")}</p>
             <div style={{ marginTop: 12, padding: '8px 12px', background: 'var(--control-bg)', borderRadius: 6, fontSize: '0.85rem' }}>
               <div><strong>{t("App Version:")}</strong> 0.1.0</div>

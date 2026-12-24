@@ -46,7 +46,8 @@ function MobilePreviewControls({ resetCamera }: { resetCamera: () => void }) {
     </select></label>
     <section><h2>{t(p.legend.title)}</h2>
       {p.legend.items?.map(item => {
-        const name = p.legend.type === 'tool' && !raw && filaments[item.id] ? filaments[item.id] : item.name;
+        const names = raw ? p.stats?.fileFilaments?.names : filaments;
+        const name = p.legend.type === 'tool' && names?.[item.id] ? names[item.id] : item.name;
         return <label className="mp-legend-row" key={item.id}>
           {p.legend.type === 'features' && <input className="ds-switch" type="checkbox" checked={item.visible} onChange={() => p.toggleExtrusionRoleAction(item.id)} />}
           <span className="mp-swatch" style={{ background: item.color }} aria-hidden="true" />
@@ -102,7 +103,7 @@ export function MobilePreview({ canvas, active, loading, error, resetCamera }: {
         {loading || p.isLoading || slicing ? <p>{t(slicing ? 'Slicing…' : 'Loading WebGL2 Preview Engine...')}</p> : error ? <><h2>{t('Preview Initialization Error')}</h2><p>{error}</p></> : <>
           <h2>{t('No G-code toolpaths loaded')}</h2>
           <p>{t('Slice a plate or open a G-code file to inspect the toolpath.')}</p>
-          {engineError && <p>{engineError}</p>}
+          {engineError && <p style={{ whiteSpace: 'pre-line' }}>{engineError}</p>}
           <button className="mp-primary" onClick={() => { window.history.pushState(null, '', /^\/slicer(?:\/|$)/.test(window.location.pathname) ? '/slicer/prepare' : '/prepare'); window.dispatchEvent(new PopStateEvent('popstate')); }}>{t('Go to Prepare')}</button>
         </>}
       </div>}

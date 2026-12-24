@@ -11,6 +11,7 @@
  */
 
 import type { UserPreset, PresetKind, PresetBundle, ConflictStrategy, ImportBundleResult } from './types';
+import { listItems, listText } from '../orcaCloud/codec';
 
 export const BUNDLE_FORMAT = 'orcaslicer-web-preset-bundle' as const;
 export const BUNDLE_VERSION = 1 as const;
@@ -291,12 +292,17 @@ export function resolvePresetBundleImport(
     }
   }
 
-  // Remap inheritance references for imported presets if their parent preset in the bundle was renamed
+  // Remap the references of imported presets to presets of the bundle that were renamed
   if (bundleRenames.size > 0) {
     for (const item of importedPresets) {
-      const key = `${item.kind}:${item.inherits}`;
-      if (bundleRenames.has(key)) {
-        item.inherits = bundleRenames.get(key)!;
+      const parent = bundleRenames.get(`${item.kind}:${item.inherits}`);
+      // A preset that had the name of its system preset keeps that one as its parent.
+      if (parent && parent !== item.name) item.inherits = parent;
+      for (const [key, listed] of [['compatible_printers', 'printer'], ['compatible_prints', 'process']] as const) {
+        const names = listItems(item.values[key] ?? '');
+        if (names.some((name) => bundleRenames.has(`${listed}:${name}`))) {
+          item.values = { ...item.values, [key]: listText(names.map((name) => bundleRenames.get(`${listed}:${name}`) ?? name), 'strings') };
+        }
       }
     }
   }

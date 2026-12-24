@@ -3,7 +3,9 @@
  * Engine client module wrapping OrcaEngine.create() for the web application.
  */
 
+import { create } from 'zustand';
 import { OrcaEngine } from '../../../web/orca-engine.js';
+import { translate } from '../i18n';
 import { usePrefsStore } from '../prefs/prefsStore';
 import { resolveSlicingThreads } from '../prefs/slicingThreads';
 import { isStepFileName, tessellateStep } from './stepModule';
@@ -37,6 +39,9 @@ export type {
   ClearLayerEventsParams,
   ClearLayerEventsResult
 };
+
+/** `stopped` once the worker of the running engine has died. Its calls all fail from then on. */
+export const useEngineStatus = create<{ stopped: boolean }>(() => ({ stopped: false }));
 
 let engineInstance: OrcaEngine | null = null;
 let initPromise: Promise<OrcaEngine> | null = null;
@@ -79,6 +84,7 @@ export async function getEngine(): Promise<OrcaEngine> {
         profilesUrl: '/profiles/',
         threads,
         signal: controller.signal,
+        onStopped: () => { if (current === generation) useEngineStatus.setState({ stopped: true }); },
         onProgress: progress => {
           if (current !== generation) return;
           if (progress.phase !== lastPhase) { mark(progress.phase); lastPhase = progress.phase; }
@@ -93,8 +99,19 @@ export async function getEngine(): Promise<OrcaEngine> {
       }
       return engine;
     } catch (err) {
-      if (current === generation) initPromise = null;
-      throw err;
+      if (current !== generation) throw err;
+      initPromise = null;
+      // The raw text is an abort message of the WebAssembly loader, of no use to the reader.
+      console.error('[engine] start failed:', err);
+      // The engine reserves its memory before the download, and a download that was cut short only shows when
+      // the browser compiles it, so the phase alone does not tell the two apart.
+      const text = String((err as { cause?: unknown }).cause ?? err);
+      if (/did not start/.test(text)) throw new Error(translate('The slicing engine did not start in time. Check your connection and try again.'));
+      const downloadFailed = !/RangeError|allocate|out of memory/i.test(text) &&
+        (lastPhase !== 'initializing' || /CompileError|NetworkError/.test(text));
+      throw new Error(translate(downloadFailed
+        ? 'The engine download failed. Check your connection and retry.'
+        : 'The engine could not start. Close other tabs or programs to free memory, then retry.'));
     }
   })();
 
@@ -119,6 +136,9 @@ export async function getCompatiblePresets(params: {
   printer: string;
   printerName?: string;
   printerOverrides?: Record<string, string>;
+  process?: string;
+  processName?: string;
+  processOverrides?: Record<string, string>;
   userPresets?: Array<{
     name: string;
     kind: 'process' | 'filament';
@@ -399,16 +419,10 @@ export async function saveProject(path: string = '/out/saved_project.3mf'): Prom
   return await engine.readFile(path);
 }
 
-export async function openProject(fileName: string, bytes: Uint8Array | ArrayBuffer): Promise<any> {
-  const engine = await getEngine();
-  const path = "/models/" + fileName;
-  await engine.writeFile(path, bytes);
-  return await engine.call('openProject', { path });
-}
-
 export function disposeEngine(): void {
   generation++;
   suspended = true;
+  useEngineStatus.setState({ stopped: false });
   initController?.abort();
   initController = null;
   initPromise = null;

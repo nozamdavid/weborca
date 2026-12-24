@@ -151,7 +151,7 @@ export const SettingInput: React.FC<SettingInputProps> = ({
     : pendingValue;
 
   const isModified = Boolean(
-    baselineValue !== '' &&
+    (rawPresetVal !== undefined || baselineValue !== '') &&
     (serverValue !== baselineValue || displayValue !== baselineValue)
   );
   const isEnabled = isEngineReady && !isSelectingPreset && fieldState?.enabled !== false;

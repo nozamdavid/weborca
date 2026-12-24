@@ -3,8 +3,9 @@ import { create } from 'zustand';
 import { usePrefsStore } from '../prefs/prefsStore';
 import { useTranslation } from '../i18n';
 
-export const useAutosaveStatus = create<{ saving: boolean; startedAt: number; savedAt: number | null }>(() => ({
-  saving: false, startedAt: 0, savedAt: null
+/** `failed` stays set until a backup works again. */
+export const useAutosaveStatus = create<{ saving: boolean; startedAt: number; savedAt: number | null; failed: boolean }>(() => ({
+  saving: false, startedAt: 0, savedAt: null, failed: false
 }));
 
 export const AutosaveStatus: React.FC = () => {

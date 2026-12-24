@@ -10,6 +10,7 @@ import { usePlateStore } from '../plate/plateStore';
 import { useHistoryStore } from '../history/historyStore';
 import { useObjectListStore } from '../objectlist/objectListStore';
 import { usePrefsStore } from '../prefs/prefsStore';
+import { useChanges } from '../store/changes';
 import type {
   PlanarFacetCluster,
   MeshBooleanMode,
@@ -128,37 +129,66 @@ export async function stopConflictingTools(): Promise<void> {
   } catch (_) {}
 }
 
-export async function refreshAndCommit(
-  description: string,
-  invalidatedIds: number[] = [],
-  reselectId?: number | null
-): Promise<void> {
+/** Reads the plate again with the meshes of `changedIds`, or with every mesh when there are none, and selects an object. */
+export async function refreshMeshes(changedIds: number[], selectId: number | null): Promise<void> {
   const plateStore = usePlateStore.getState();
-
-  if (invalidatedIds.length > 0) {
-    for (const id of invalidatedIds) {
-      plateStore.meshCache.delete(id);
-    }
+  if (changedIds.length > 0) {
+    for (const id of changedIds) plateStore.meshCache.delete(id);
   } else {
     plateStore.meshCache.clear();
   }
   usePlateStore.setState({ meshCache: new Map(plateStore.meshCache) });
 
-  const refreshedObjs = await plateStore.refreshObjects();
-
-  if (reselectId !== undefined) {
-    if (reselectId !== null) {
-      const match = refreshedObjs.find((o) => o.id === reselectId);
-      plateStore.selectObject(reselectId, match?.instances?.[0]?.id ?? null);
-    } else {
-      plateStore.selectObject(null, null);
-    }
-  }
-
+  await plateStore.refreshObjects();
+  plateStore.selectObject(selectId);
   await useObjectListStore.getState().refreshTree();
+}
 
-  if (!useHistoryStore.getState().isRestoring) {
-    await useHistoryStore.getState().commitTransaction(description);
+/**
+ * Runs a mesh operation as one undo step and shows its result, see `refreshMeshes`. A failed one leaves no step, and its
+ * message goes to `error`. Returns whether it succeeded.
+ */
+async function operate<T extends { success?: boolean; error?: string }>(
+  description: string,
+  operation: () => Promise<T>,
+  changedIds: number[],
+  select: (result: T) => number | null
+): Promise<boolean> {
+  useEditOpsStore.setState({ isOperating: true, error: null });
+  try {
+    await useHistoryStore.getState().edit(description, async () => {
+      const result = await operation();
+      if (result.success === false) throw new Error(result.error);
+      await refreshMeshes(changedIds, select(result));
+    });
+    useEditOpsStore.setState({ isOperating: false });
+    return true;
+  } catch (err: any) {
+    useEditOpsStore.setState({ isOperating: false, error: err?.message || `${description} failed` });
+    return false;
+  }
+}
+
+/** Changes the brim ears of the open object as one undo step. Quick clicks each build on the one before. */
+async function changeBrimEars(description: string, points: BrimEarPoint[]): Promise<boolean> {
+  const { brimEarsObjectId: objectId, brimPoints: before } = useEditOpsStore.getState();
+  if (objectId === null) return false;
+  const show = (brimPoints: BrimEarPoint[]) => {
+    useEditOpsStore.setState({ brimPoints });
+    if (typeof window !== 'undefined') (window as any).__plateScene?.showBrimEars?.(brimPoints);
+  };
+
+  show(points);
+  try {
+    await useHistoryStore.getState().edit(description, async () => {
+      const result = await api.setBrimEars({ objectId, points });
+      if (!result.success) throw new Error(result.error);
+    });
+    return true;
+  } catch (err: any) {
+    if (useEditOpsStore.getState().brimEarsObjectId === objectId) show(before);
+    useEditOpsStore.setState({ error: err?.message || 'Failed to update brim ears' });
+    return false;
   }
 }
 
@@ -222,22 +252,7 @@ export const useEditOpsStore = create<EditOpsState>((set, get) => ({
     }
 
     await stopConflictingTools();
-    set({ isOperating: true, error: null });
-
-    try {
-      const res = await api.autoOrient(targetIds);
-      if (!res.success) {
-        set({ isOperating: false, error: res.error ?? 'Auto-orient failed' });
-        return false;
-      }
-
-      await refreshAndCommit('Auto-orient', targetIds, targetIds[0]);
-      set({ isOperating: false });
-      return true;
-    } catch (err: any) {
-      set({ isOperating: false, error: err?.message || 'Auto-orient failed' });
-      return false;
-    }
+    return operate('Auto-orient', () => api.autoOrient(targetIds), targetIds, () => targetIds[0]);
   },
 
   startFlatten: async (objectId?: number, instanceId?: number) => {
@@ -283,28 +298,10 @@ export const useEditOpsStore = create<EditOpsState>((set, get) => ({
     const { flattenObjectId } = get();
     if (flattenObjectId === null) return false;
 
-    set({ isOperating: true, error: null });
-
-    try {
-      const res = await api.placeOnFace({
-        objectId: flattenObjectId,
-        facetIndex
-      });
-
-      if (!res.success) {
-        set({ isOperating: false, error: res.error ?? 'Place on face failed' });
-        return false;
-      }
-
-      await refreshAndCommit('Place on face', [flattenObjectId], flattenObjectId);
-
-      get().stopFlatten();
-      set({ isOperating: false });
-      return true;
-    } catch (err: any) {
-      set({ isOperating: false, error: err?.message || 'Place on face failed' });
-      return false;
-    }
+    const placed = await operate('Place on face', () => api.placeOnFace({ objectId: flattenObjectId, facetIndex }),
+      [flattenObjectId], () => flattenObjectId);
+    if (placed) get().stopFlatten();
+    return placed;
   },
 
   stopFlatten: () => {
@@ -372,30 +369,14 @@ export const useEditOpsStore = create<EditOpsState>((set, get) => ({
     }
 
     await stopConflictingTools();
-    set({ isOperating: true, error: null });
-
-    try {
-      const res = await api.meshBoolean({
-        mode: booleanMode,
-        targetObjectId: booleanTargetObjectId,
-        toolObjectIds: validTools,
-        keepTools: booleanKeepTools
-      });
-
-      if (!res.success) {
-        set({ isOperating: false, error: res.error ?? 'Mesh boolean failed' });
-        return false;
-      }
-
-      const affectedIds = [booleanTargetObjectId, ...validTools];
-      await refreshAndCommit('Mesh boolean', affectedIds, booleanTargetObjectId);
-
-      set({ isOperating: false, activeDialog: null });
-      return true;
-    } catch (err: any) {
-      set({ isOperating: false, error: err?.message || 'Mesh boolean failed' });
-      return false;
-    }
+    const merged = await operate('Mesh boolean', () => api.meshBoolean({
+      mode: booleanMode,
+      targetObjectId: booleanTargetObjectId,
+      toolObjectIds: validTools,
+      keepTools: booleanKeepTools
+    }), [booleanTargetObjectId, ...validTools], () => booleanTargetObjectId);
+    if (merged) set({ activeDialog: null });
+    return merged;
   },
 
   openSimplifyDialog: async (objectId?: number, volumeId?: number) => {
@@ -523,35 +504,14 @@ export const useEditOpsStore = create<EditOpsState>((set, get) => ({
     }
 
     await stopConflictingTools();
-    set({ isOperating: true, error: null });
-
-    try {
-      const params: any = {
-        objectId: simplifyObjectId,
-        volumeId: simplifyVolumeId,
-        keepPainting: simplifyKeepPainting
-      };
-
-      if (simplifyMethod === 'ratio') {
-        params.ratio = simplifyRatio;
-      } else {
-        params.targetTriangleCount = simplifyTargetCount;
-      }
-
-      const res = await api.simplifyVolume(params);
-      if (!res.success) {
-        set({ isOperating: false, error: res.error ?? 'Simplification failed' });
-        return false;
-      }
-
-      await refreshAndCommit('Simplify mesh', [simplifyObjectId], simplifyObjectId);
-      set({ isOperating: false });
-      get().keepImportedMesh();
-      return true;
-    } catch (err: any) {
-      set({ isOperating: false, error: err?.message || 'Simplification failed' });
-      return false;
-    }
+    const simplified = await operate('Simplify mesh', () => api.simplifyVolume({
+      objectId: simplifyObjectId,
+      volumeId: simplifyVolumeId,
+      keepPainting: simplifyKeepPainting,
+      ...(simplifyMethod === 'ratio' ? { ratio: simplifyRatio } : { targetTriangleCount: simplifyTargetCount })
+    }), [simplifyObjectId], () => simplifyObjectId);
+    if (simplified) get().keepImportedMesh();
+    return simplified;
   },
 
   splitSelectedObject: async (objectId?: number) => {
@@ -563,23 +523,7 @@ export const useEditOpsStore = create<EditOpsState>((set, get) => ({
     }
 
     await stopConflictingTools();
-    set({ isOperating: true, error: null });
-
-    try {
-      const res = await api.splitObject(targetId);
-      if (!res.success) {
-        set({ isOperating: false, error: res.error ?? 'Object could not be split' });
-        return false;
-      }
-
-      const firstNewId = res.newObjectIds?.[0] ?? null;
-      await refreshAndCommit('Split to objects', [targetId], firstNewId);
-      set({ isOperating: false });
-      return true;
-    } catch (err: any) {
-      set({ isOperating: false, error: err?.message || 'Failed to split object' });
-      return false;
-    }
+    return operate('Split to objects', () => api.splitObject(targetId), [targetId], (result) => result.newObjectIds?.[0] ?? null);
   },
 
   splitSelectedVolume: async (objectId?: number, volumeId?: number) => {
@@ -614,22 +558,8 @@ export const useEditOpsStore = create<EditOpsState>((set, get) => ({
     }
 
     await stopConflictingTools();
-    set({ isOperating: true, error: null });
-
-    try {
-      const res = await api.splitVolume(targetObjId, targetVolId);
-      if (!res.success) {
-        set({ isOperating: false, error: res.error ?? 'Volume could not be split' });
-        return false;
-      }
-
-      await refreshAndCommit('Split to parts', [targetObjId], targetObjId);
-      set({ isOperating: false });
-      return true;
-    } catch (err: any) {
-      set({ isOperating: false, error: err?.message || 'Failed to split volume' });
-      return false;
-    }
+    const volumeToSplit = targetVolId;
+    return operate('Split to parts', () => api.splitVolume(targetObjId, volumeToSplit), [targetObjId], () => targetObjId);
   },
 
   startBrimEars: async (objectId?: number) => {
@@ -660,87 +590,13 @@ export const useEditOpsStore = create<EditOpsState>((set, get) => ({
   setBrimRadius: (radius: number) => set({ brimRadius: radius }),
 
   addBrimEar: async (position: [number, number, number], radius?: number) => {
-    const { brimEarsObjectId, brimPoints, brimRadius } = get();
-    if (brimEarsObjectId === null) return false;
-
-    const r = radius ?? brimRadius;
-    const newPoints = [...brimPoints, { position, radius: r }];
-
-    try {
-      const res = await api.setBrimEars({ objectId: brimEarsObjectId, points: newPoints });
-      if (!res.success) {
-        set({ error: res.error ?? 'Failed to update brim ears' });
-        return false;
-      }
-
-      set({ brimPoints: newPoints });
-      if (typeof window !== 'undefined' && (window as any).__plateScene?.showBrimEars) {
-        (window as any).__plateScene.showBrimEars(newPoints);
-      }
-
-      if (!useHistoryStore.getState().isRestoring) {
-        await useHistoryStore.getState().commitTransaction('Add brim ear');
-      }
-      return true;
-    } catch (err: any) {
-      set({ error: err?.message || 'Failed to add brim ear' });
-      return false;
-    }
+    const { brimPoints, brimRadius } = get();
+    return changeBrimEars('Add brim ear', [...brimPoints, { position, radius: radius ?? brimRadius }]);
   },
 
-  removeBrimEar: async (index: number) => {
-    const { brimEarsObjectId, brimPoints } = get();
-    if (brimEarsObjectId === null) return false;
+  removeBrimEar: async (index: number) => changeBrimEars('Remove brim ear', get().brimPoints.filter((_, i) => i !== index)),
 
-    const newPoints = brimPoints.filter((_, i) => i !== index);
-
-    try {
-      const res = await api.setBrimEars({ objectId: brimEarsObjectId, points: newPoints });
-      if (!res.success) {
-        set({ error: res.error ?? 'Failed to update brim ears' });
-        return false;
-      }
-
-      set({ brimPoints: newPoints });
-      if (typeof window !== 'undefined' && (window as any).__plateScene?.showBrimEars) {
-        (window as any).__plateScene.showBrimEars(newPoints);
-      }
-
-      if (!useHistoryStore.getState().isRestoring) {
-        await useHistoryStore.getState().commitTransaction('Remove brim ear');
-      }
-      return true;
-    } catch (err: any) {
-      set({ error: err?.message || 'Failed to remove brim ear' });
-      return false;
-    }
-  },
-
-  clearBrimEars: async () => {
-    const { brimEarsObjectId } = get();
-    if (brimEarsObjectId === null) return false;
-
-    try {
-      const res = await api.clearBrimEars(brimEarsObjectId);
-      if (!res.success) {
-        set({ error: res.error ?? 'Failed to clear brim ears' });
-        return false;
-      }
-
-      set({ brimPoints: [] });
-      if (typeof window !== 'undefined' && (window as any).__plateScene?.showBrimEars) {
-        (window as any).__plateScene.showBrimEars([]);
-      }
-
-      if (!useHistoryStore.getState().isRestoring) {
-        await useHistoryStore.getState().commitTransaction('Clear brim ears');
-      }
-      return true;
-    } catch (err: any) {
-      set({ error: err?.message || 'Failed to clear brim ears' });
-      return false;
-    }
-  },
+  clearBrimEars: async () => changeBrimEars('Clear brim ears', []),
 
   stopBrimEars: () => {
     if (typeof window !== 'undefined' && (window as any).__plateScene?.clearBrimEarsOverlay) {
@@ -784,34 +640,21 @@ export const useEditOpsStore = create<EditOpsState>((set, get) => ({
     }
 
     await stopConflictingTools();
-    set({ isOperating: true, error: null });
-
-    try {
-      const params: any = {
-        svgText: text,
-        depth: depth,
-        useSurface: false
-      };
-      if (targetObj !== null && targetObj !== undefined) {
-        params.objectId = targetObj;
-        params.volumeType = 'part';
-      }
-
-      const res = await api.addSvg(params);
-      if (res.objectId === undefined) {
-        set({ isOperating: false, error: res.error ?? 'Failed to add SVG' });
-        return false;
-      }
-
-      await refreshAndCommit('Add SVG', [], res.objectId);
-      set({ isOperating: false, activeDialog: null });
-      return true;
-    } catch (err: any) {
-      set({ isOperating: false, error: err?.message || 'Failed to add SVG' });
-      return false;
-    }
+    const added = await operate('Add SVG', () => api.addSvg({
+      svgText: text,
+      depth,
+      useSurface: false,
+      ...(targetObj !== null && { objectId: targetObj, volumeType: 'part' })
+    }), [], (result) => result.objectId ?? null);
+    if (added) set({ activeDialog: null });
+    return added;
   }
 }));
+
+// An open dialog is about the project it was opened in: its objects, or a file that was to go into it.
+useChanges.subscribe(({ project }, previous) => {
+  if (project !== previous.project) useEditOpsStore.setState({ activeDialog: null, importedMeshes: [], svgText: '', svgFileName: '' });
+});
 
 if (typeof window !== 'undefined') {
   (window as any).__editOpsStore = useEditOpsStore;

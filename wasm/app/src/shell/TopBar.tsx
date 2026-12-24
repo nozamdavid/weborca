@@ -305,8 +305,8 @@ export const TopBar: React.FC<{ activeTab: TabId; setActiveTab: (t: TabId) => vo
         return;
       }
 
-      // Sidebar toggle: Shift+Tab
-      if (e.shiftKey && e.key === 'Tab') {
+      // Sidebar toggle: Shift+Tab. With a control focused it moves focus back as usual.
+      if (e.shiftKey && e.key === 'Tab' && (e.target === document.body || (e.target as HTMLElement).tagName === 'CANVAS')) {
         e.preventDefault();
         toggleSidebar();
         return;
@@ -385,7 +385,7 @@ export const TopBar: React.FC<{ activeTab: TabId; setActiveTab: (t: TabId) => vo
         { label: t("Export Generic 3MF..."), disabled: isBusy || !hasObjects, onClick: () => void exportModels('3mf') },
         { label: t("Export G-code"), keys: 'Ctrl+G', disabled: !hasGcode || isBusy, onClick: exportGcode },
         { label: t("Export G-code to drive..."), disabled: !hasGcode || isBusy, onClick: () => void exportGcodeToFile() },
-        { label: t("Export plate sliced file"), disabled: !hasGcode || isBusy || useAppStore.getState().sliceResult?.plateIndex !== usePlatesStore.getState().activePlateIndex, onClick: () => void exportPlateSlicedFile() },
+        { label: t("Export plate sliced file"), disabled: !hasGcode || !hasPlateObjects || isBusy || useAppStore.getState().sliceResult?.plateIndex !== usePlatesStore.getState().activePlateIndex, onClick: () => void exportPlateSlicedFile() },
         { label: t("Export all plates sliced file..."), disabled: isBusy || !hasObjects, onClick: () => void exportAllPlateSlicedFiles() },
         'sep',
         { label: t("Printer presets..."), onClick: () => openManagePresetsDialog('printer') },
@@ -603,7 +603,7 @@ export const TopBar: React.FC<{ activeTab: TabId; setActiveTab: (t: TabId) => vo
         },
         'sep',
         { label: t("Keyboard shortcuts"), onClick: () => useHelpStore.getState().open('shortcuts') },
-        { label: t("About OrcaSlicer Web"), onClick: () => useHelpStore.getState().open('about') }
+        { label: t("About %s").replace('%s', 'WebOrca'), onClick: () => useHelpStore.getState().open('about') }
       ]
     ]
   ];
@@ -611,9 +611,9 @@ export const TopBar: React.FC<{ activeTab: TabId; setActiveTab: (t: TabId) => vo
   return (
     <header className="topbar" ref={barRef}>
       <div className="topbar-left">
-        <div className="topbar-logo" title={t("OrcaSlicer Web")}>
+        <div className="topbar-logo" title="WebOrca">
           <img src="/icons/OrcaSlicer.svg" alt="" />
-          <span>{t("OrcaSlicer Web")}</span></div>
+          <span>WebOrca</span></div>
         <details ref={menusRef} className="topbar-menus" onToggle={(event) => {
           if (!event.currentTarget.open) setOpenMenu(null);
         }} onBlur={(event) => {
@@ -634,7 +634,7 @@ export const TopBar: React.FC<{ activeTab: TabId; setActiveTab: (t: TabId) => vo
         </details>
       </div>
 
-      <nav className="tabs ds-tabs" role="tablist" aria-label={t('OrcaSlicer Web')}>
+      <nav className="tabs ds-tabs" role="tablist" aria-label="WebOrca">
         {TABS.map((tab) => (
           <button
             key={tab.id}

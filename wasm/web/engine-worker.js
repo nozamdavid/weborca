@@ -13,6 +13,29 @@ let resourcesLoaded = false;
 const loadedVendors = new Set();
 const activeControllers = new Map();
 
+// The browser frees this lock when the worker dies. That is how the page finds out, see orca-engine.js.
+const lifeLock = `orca-engine-${Date.now()}-${Math.random()}`;
+const holdLifeLock = async () => self.navigator.locks.request(lifeLock, () => {
+  postMessage({ lifeLock });
+  return new Promise(() => {});
+});
+holdLifeLock().catch(err => {
+  // The engine works all the same. The page waits for this first message.
+  console.warn('[engine] the page cannot notice when this worker dies:', err);
+  postMessage({ lifeLock: null });
+});
+
+/** Tells the page that the module crashed. A crash while it starts already rejects `init`. */
+function reportCrash(reason) {
+  if (core) postMessage({ crashed: String(reason || 'The WebAssembly module crashed') });
+}
+
+// A slicing thread that crashes never finishes its job. The generated loader then throws the ErrorEvent of that
+// thread's worker here. Other uncaught errors do not touch the module.
+self.addEventListener?.('error', ({ error }) => {
+  if (error instanceof WebAssembly.RuntimeError || error instanceof ErrorEvent) reportCrash(error.message);
+});
+
 /**
  * Handles incoming RPC messages from the main thread.
  */
@@ -63,7 +86,8 @@ self.onmessage = async (event) => {
             }
             return (prefix || '') + path;
           },
-          threads
+          threads,
+          onAbort: reportCrash
         });
         await assets.finish();
         } finally { globalThis.fetch = originalFetch; }
@@ -235,14 +259,8 @@ self.onmessage = async (event) => {
         const objectId = typeof args === "number" ? args : (args?.objectId ?? args?.id);
         const meshArgs = args?.forViewer === true ? { objectId, forViewer: true } : { objectId };
         const result = await core.call('getMesh', meshArgs);
-        let meshBytes;
-        try {
-          meshBytes = core.readFile(result.path);
-        } catch (_) {
-          meshBytes = new Uint8Array(0);
-        }
-        result.buffer = meshBytes;
-        postMessage({ id, ok: true, result }, [meshBytes.buffer]);
+        result.buffer = core.readFile(result.path);
+        postMessage({ id, ok: true, result }, [result.buffer.buffer]);
         break;
       }
 
@@ -512,6 +530,7 @@ self.onmessage = async (event) => {
       }
     }
   } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError) reportCrash(err.message);
     postMessage({
       id,
       ok: false,

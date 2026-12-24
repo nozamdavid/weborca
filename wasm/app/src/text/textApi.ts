@@ -7,6 +7,8 @@
 import { getEngine } from '../engine/orcaEngine';
 import type { AddTextParams, UpdateTextParams, GetTextParams, TextResult, GetTextResult, FontItem } from './types';
 
+const FONT_TIMEOUT_MS = 20_000;
+
 /**
  * In-memory font bytes cache indexed by font ID, fileName, and fontName.
  */
@@ -40,6 +42,13 @@ export function resolveAssetUrl(relOrAbsUrl: string): string {
   const cleanBase = base.endsWith('/') ? base.slice(0, -1) : base;
   const cleanPath = relOrAbsUrl.startsWith('/') ? relOrAbsUrl : `/${relOrAbsUrl}`;
   return `${cleanBase}${cleanPath}`;
+}
+
+/** Fetches a font or the list of them. It fails after a while, because a save can wait for the text that needs the font. */
+export async function fetchFont(url: string): Promise<Response> {
+  const resp = await fetch(resolveAssetUrl(url), { signal: AbortSignal.timeout(FONT_TIMEOUT_MS) });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return resp;
 }
 
 /**
@@ -113,20 +122,10 @@ export async function ensureFontLoaded(
 
   if (!bytes && !isFakePath) {
     try {
-      const targetUrl = resolveAssetUrl(font.url);
-      const resp = await fetch(targetUrl);
-      if (resp.ok) {
-        const buf = await resp.arrayBuffer();
-        bytes = new Uint8Array(buf);
-        font.bytes = bytes;
-        setCachedFont(font.id, bytes);
-        setCachedFont(font.fileName, bytes);
-        setCachedFont(font.name, bytes);
-      } else {
-        console.warn(`Failed to fetch font at ${targetUrl}: ${resp.statusText}`);
-      }
+      bytes = new Uint8Array(await (await fetchFont(font.url)).arrayBuffer());
     } catch (fetchErr) {
-      console.warn(`Network error fetching font at ${font.url}:`, fetchErr);
+      console.warn(`Could not fetch the font at ${font.url}:`, fetchErr);
+      throw new Error('The font could not be loaded. Check your connection and try again.');
     }
   }
 

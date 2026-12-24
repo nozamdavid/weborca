@@ -10,12 +10,15 @@ import {
   getObjectTree,
   setObjectConfig,
   setOptions,
-  getConfig,
   setInstanceTransform,
+  getEngine,
 } from '../engine/orcaEngine';
 import { usePlateStore } from '../plate/plateStore';
+import { usePlatesStore } from '../plates/platesStore';
+import { useObjectListStore } from '../objectlist/objectListStore';
 import { useAppStore } from '../store/appStore';
-import { withCalibrationProjectSafety } from './calibrationRunner';
+import { slotNozzle, slotSetting } from '../store/filamentSlots';
+import { printWithSlot, withCalibrationProjectSafety } from './calibrationRunner';
 import type {
   FlowRatePass,
   InfillPattern,
@@ -107,12 +110,14 @@ export function calculateFlowRateScaling(
  * - Flow::mm3_per_mm() = layer_height * (line_width - layer_height * (1 - 0.25 * PI))
  * - max_speed = filament_max_volumetric_speed / (flow.mm3_per_mm() * (pass == 1 ? 1.2 : 1.0))
  * - speed_value = floor(min(configured_speed, max_speed))
+ * `slot`: the filament slot that is tested.
  */
 export function calculateFlowRateSpeeds(
   config: Record<string, string>,
   pass: FlowRatePass,
   nozzleDiameter: number = 0.4,
-  layerHeight: number = 0.2
+  layerHeight: number = 0.2,
+  slot: number = 0
 ): FlowRateSpeedsResult {
   let lineWidth = 1.125 * nozzleDiameter;
   const lwVal = config['line_width'];
@@ -131,12 +136,17 @@ export function calculateFlowRateSpeeds(
   }
 
   const volumetricFlowPerMm = layerHeight * (lineWidth - layerHeight * (1.0 - 0.25 * Math.PI));
-  const maxVolSpeed = parseFloat(config['filament_max_volumetric_speed'] || '15') || 15;
+  const maxVolSpeed = slotSetting(config, 'filament_max_volumetric_speed', slot) || 15;
   const flowMultiplier = pass === 1 ? 1.2 : 1.0;
   const maxSpeed = volumetricFlowPerMm > 0 ? maxVolSpeed / (volumetricFlowPerMm * flowMultiplier) : 1e9;
 
-  const configuredInternalSpeed = parseFloat(config['internal_solid_infill_speed'] || '200') || 200;
-  const configuredTopSpeed = parseFloat(config['top_surface_speed'] || '150') || 150;
+  // Some printers have a speed for each nozzle.
+  const speed = (key: string) => {
+    const speeds = (config[key] ?? '').split(',');
+    return parseFloat(speeds[slotNozzle(config, slot)] ?? speeds[0]);
+  };
+  const configuredInternalSpeed = speed('internal_solid_infill_speed') || 200;
+  const configuredTopSpeed = speed('top_surface_speed') || 150;
 
   const internalSolidInfillSpeed = Math.floor(Math.min(configuredInternalSpeed, maxSpeed));
   const topSurfaceSpeed = Math.floor(Math.min(configuredTopSpeed, maxSpeed));
@@ -256,8 +266,9 @@ export async function loadCalibrationAsset(
  * 4. Applies native scaling (enlarging XY for large nozzles, Z to firstLayer+9*layerHeight).
  * 5. Applies native per-object modifiers, configs, and computed speed overrides.
  * 6. Applies print/printer config adjustments and updates appStore currentConfig.
- * 7. Commits calibration snapshot to history store.
- * 8. On ANY failure during or after loadModel, performs complete rollback to pre-calibration state.
+ * 7. Has all chips print with the active filament slot.
+ * 8. Commits calibration snapshot to history store.
+ * 9. On ANY failure during or after loadModel, performs complete rollback to pre-calibration state.
  */
 export async function runFlowRateCalibration(
   pass: FlowRatePass,
@@ -285,28 +296,35 @@ export async function runFlowRateCalibration(
     const objects = tree.objects || [];
 
     // 6. Read current configuration
-    const currentConfig = useAppStore.getState().currentConfig;
-    const nozzleDiamStr = currentConfig['nozzle_diameter'] || '0.4';
-    const nozzleDiameter = parseFloat(nozzleDiamStr) || 0.4;
+    const { currentConfig, activeFilamentSlot: slot } = useAppStore.getState();
+    const nozzleDiameter = parseFloat(currentConfig['nozzle_diameter']?.split(',')[slotNozzle(currentConfig, slot)] ?? '') || 0.4;
     const currentFirstLayerStr = currentConfig['initial_layer_print_height'];
     const currentFirstLayer = currentFirstLayerStr ? parseFloat(currentFirstLayerStr) : undefined;
 
     // Compute scaling and speeds mirroring native desktop OrcaSlicer
     const scaling = calculateFlowRateScaling(nozzleDiameter, currentFirstLayer);
-    const speeds = calculateFlowRateSpeeds(currentConfig, pass, nozzleDiameter, scaling.layerHeight);
+    const speeds = calculateFlowRateSpeeds(currentConfig, pass, nozzleDiameter, scaling.layerHeight, slot);
 
-    // 7. Apply scaling to all chip instances
+    // 7. Scale the chips as desktop scales its selection: a larger nozzle also spreads them apart
     for (const obj of objects) {
       if (obj.instances && Array.isArray(obj.instances)) {
         for (const inst of obj.instances) {
           await setInstanceTransform({
             objectId: obj.id,
             instanceId: inst.id,
-            scale: [scaling.sx, scaling.sy, scaling.sz]
+            scale: [scaling.sx, scaling.sy, scaling.sz],
+            offset: [inst.offset[0] * scaling.sx, inst.offset[1] * scaling.sy, inst.offset[2]]
           });
         }
       }
     }
+
+    // Desktop centres the loaded 3MF on the plate (center_instances_around_point)
+    const engine = await getEngine();
+    await engine.call('placeObjects', {
+      objectIds: objects.map((obj) => obj.id),
+      plateIndex: usePlatesStore.getState().activePlateIndex
+    });
 
     // 8. Apply per-object calibration modifiers, settings, and speeds
     const modifierItems: FlowRateModifierItem[] = [];
@@ -326,24 +344,19 @@ export async function runFlowRateCalibration(
         });
       }
     }
+    await printWithSlot(slot);
 
     // 9. Apply print & printer overrides
     const printConfig = getFlowRatePrintConfig(nozzleDiameter, currentFirstLayer);
     await setOptions(printConfig);
 
-    // 10. Sync appStore currentConfig so it does NOT remain stale after direct setOptions
-    const effectiveConfig = await getConfig();
-    useAppStore.setState((s) => ({
-      currentConfig: effectiveConfig,
-      processOverrides: {
-        ...s.processOverrides,
-        ...printConfig
-      }
-    }));
+    // 10. The engine has no mode for this calibration. With the empty event it still tells when the last chip is gone.
+    await engine.call('setCalibration', { calibration: { mode: 0, objects: objects.map((_, index) => index), events: [{ printZ: 0, gcode: '' }] } });
 
     // 11. Refresh plateStore so objects, transforms & config overrides are updated on plate
     const plateStore = usePlateStore.getState();
     await plateStore.refreshObjects();
+    await useObjectListStore.getState().refreshTree();
 
     return modifierItems;
   });

@@ -12,10 +12,12 @@ import { useHistoryStore } from '../history';
 import { ObjectListPanel } from '../objectlist/ObjectListPanel';
 import { usePrinterConnectionStore } from '../printers/connectionStore';
 import { SavedPrinterSelector, bindDeviceProfile } from '../printers/SavedPrinterSelector';
+import { isMonitorOnly } from '../printers/types';
 import { SettingsPanel } from '../settings/SettingsPanel';
-import { useAppStore, resolveDeviceVendor, pendingOptionKey, minimumFilamentSlots } from '../store/appStore';
-import { MAX_FILAMENT_SLOTS } from '../store/importedFilaments';
+import { useAppStore, pendingOptionKey } from '../store/appStore';
+import { MAX_FILAMENT_SLOTS, maximumFilamentSlots, minimumFilamentSlots } from '../store/filamentSlots';
 import type { PresetKind } from '../presets/types';
+import { useOfferedUserPresets } from '../presets/useOfferedUserPresets';
 import { exportGcode } from './exportGcode';
 import { EditIcon, GearIcon, PlugIcon, SaveIcon, TrashIcon } from './glyphs';
 import { useTranslation } from "../i18n";
@@ -67,8 +69,8 @@ const PresetRow: React.FC<{
   canSave: boolean;
 }> = ({ kind, disabled, selectDisabled, placeholder, system, user, value, onSystem, onUser, extra, selectNode, canEdit, canSave }) => {
     const { t } = useTranslation();
-  const { openDialog, openSavePresetDialog, openManagePresetsDialog, deleteUserPresetAction, activeUserPreset } = useAppStore();
-  const activeUser = activeUserPreset[kind];
+  const { openDialog, openSavePresetDialog, openManagePresetsDialog, deleteUserPresetAction, selectedUserPresets, selectedPrinter, selectedProcess } = useAppStore();
+  const activeUser = kind === 'printer' ? selectedUserPresets.printer && selectedPrinter : kind === 'process' ? selectedUserPresets.process && selectedProcess : undefined;
   return (
     <div className="preset-row">
       {selectNode ?? (<select
@@ -152,10 +154,10 @@ export const PrepareSidebar: React.FC = () => {
     else usePrefsStore.setState(state => ({ display: { ...state.display, sidebarWidth: clamped } }));
   };
   const {
-    vendors, selectedVendor, chooseVendor, printers, selectedPrinter, choosePrinter,
+    selectedVendor, selectedPrinter,
     processes, selectedProcess, chooseProcess, filaments, selectedFilament, selectedFilaments, chooseFilament,
-    addFilamentSlot, removeFilamentSlot, setSlotColor, currentConfig, presetConfig, configDefs, applyOptionChange,
-    userPresets, activeUserPreset, isSlicing, isModelLoading, startSlice, cancelSlice, isEngineReady, modelFile, sliceResult, modelObjects,
+    addFilamentSlot, removeFilamentSlot, setSlotColor, currentConfig, minimumSlots, configDefs, applyOptionChange,
+    userPresets, selectedUserPresets, isSlicing, isModelLoading, startSlice, cancelSlice, isEngineReady, modelFile, sliceResult, modelObjects,
     selectUserPreset, openDialog, openSavePresetDialog, openManagePresetsDialog, deleteUserPresetAction
   } = useAppStore();
   const isRestoring = useHistoryStore((s) => s.isRestoring);
@@ -167,6 +169,7 @@ export const PrepareSidebar: React.FC = () => {
   const openSendDialog = usePrinterConnectionStore((s) => s.openSendDialog);
 
   const isSelectingPreset = useAppStore((s) => s.isSelectingPreset);
+  const pendingSettings = useAppStore((s) => s.pendingOptions);
   const slicePercent = useAppStore(s => s.slicePercent);
   const sliceStatusText = useAppStore(s => s.sliceStatusText);
   const changePreset = async (change: () => Promise<void>) => {
@@ -180,54 +183,65 @@ export const PrepareSidebar: React.FC = () => {
   const supportsBedTypes = selectedVendor === 'BBL' || currentConfig.support_multi_bed_types === '1' || currentConfig.support_multi_bed_types === 'true';
   const bedTypeDef = configDefs.curr_bed_type;
   const activeFilaments = selectedFilaments && selectedFilaments.length > 0 ? selectedFilaments : (selectedFilament ? [selectedFilament] : []);
-  // A finished slice with the selected printer connected is sent rather than sliced again.
+  // A finished slice for the chosen device is sent rather than sliced again, unless its connection takes no files. The send dialog checks the connection.
   const activePlateIndex = usePlatesStore((s) => s.activePlateIndex);
   const hasCurrentGcode = !!sliceResult?.gcode && sliceResult.plateIndex === activePlateIndex;
-  const readyToSend = hasCurrentGcode && !isBusy && printerStatus === 'online';
+  const device = devices.find(device => device.id === selectedDeviceId);
+  const readyToSend = hasCurrentGcode && !isBusy && !!selectedPrinter && device?.preset === selectedPrinter && !isMonitorOnly(device);
   const sliceDisabledReason = useSliceReadiness();
   const canSlice = !sliceDisabledReason;
 
-  const maxFilaments = MAX_FILAMENT_SLOTS;
+  // As on desktop, a printer without a filament changer has one filament for each nozzle.
+  const minFilaments = minimumFilamentSlots(currentConfig, minimumSlots);
+  const maxFilaments = maximumFilamentSlots(currentConfig);
+  const hasFilamentChanger = maxFilaments === MAX_FILAMENT_SLOTS;
+  const showsAdd = hasFilamentChanger || activeFilaments.length < maxFilaments;
+  const showsRemove = hasFilamentChanger || activeFilaments.length > minFilaments;
 
   const rawColors = (currentConfig['filament_colour'] || '').split(';');
 
-  const filamentHeaderActions = (
+  const filamentHeaderActions = (showsAdd || showsRemove) && (
     <Toolbar label={t('Filament')}>
-      {activeFilaments.length > 1 && <button type="button" id="flush-open" className="ds-btn filament-flush-btn"
+      {hasFilamentChanger && activeFilaments.length > 1 && <button type="button" id="flush-open" className="ds-btn filament-flush-btn"
         disabled={isBusy || !selectedProcess} onClick={() => setFlushOpen(true)}>{t("Flushing volumes...")}</button>}
-      <button
-        type="button"
-        id="add-filament-btn"
-        data-testid="add-filament-btn"
-        className="ds-icon-btn icon-btn btn-add-filament"
-        title={t("Add filament")}
-        aria-label={t("Add filament")}
-        disabled={isBusy || activeFilaments.length >= maxFilaments}
-        onClick={(e) => {
-          e.stopPropagation();
-          void changePreset(() => addFilamentSlot());
-        }}
-      >
-        +
-      </button>
-      <button
-        type="button"
-        id="remove-filament-btn"
-        data-testid="remove-filament-btn"
-        className="ds-icon-btn icon-btn btn-remove-filament"
-        title={t("Remove filament")}
-        aria-label={t("Remove filament")}
-        disabled={isBusy || activeFilaments.length <= minimumFilamentSlots(presetConfig)}
-        onClick={(e) => {
-          e.stopPropagation();
-          void changePreset(() => removeFilamentSlot());
-        }}
-      >
-        −
-      </button>
+      {showsAdd && (
+        <button
+          type="button"
+          id="add-filament-btn"
+          data-testid="add-filament-btn"
+          className="ds-icon-btn icon-btn btn-add-filament"
+          title={t("Add filament")}
+          aria-label={t("Add filament")}
+          disabled={isBusy || activeFilaments.length >= maxFilaments}
+          onClick={(e) => {
+            e.stopPropagation();
+            void changePreset(() => addFilamentSlot());
+          }}
+        >
+          +
+        </button>
+      )}
+      {showsRemove && (
+        <button
+          type="button"
+          id="remove-filament-btn"
+          data-testid="remove-filament-btn"
+          className="ds-icon-btn icon-btn btn-remove-filament"
+          title={t("Remove filament")}
+          aria-label={t("Remove filament")}
+          disabled={isBusy || activeFilaments.length <= minFilaments}
+          onClick={(e) => {
+            e.stopPropagation();
+            void changePreset(() => removeFilamentSlot());
+          }}
+        >
+          −
+        </button>
+      )}
     </Toolbar>
   );
-  const user = (kind: PresetKind) => userPresets.filter((p) => p.kind === kind);
+  const offeredUserPresets = useOfferedUserPresets();
+  const user = (kind: PresetKind) => offeredUserPresets.filter((p) => p.kind === kind);
   const current = (kind: PresetKind, name: string) =>
     userPresets.some(preset => preset.kind === kind && preset.name === name) ? `user:${name}` : name;
 
@@ -273,6 +287,7 @@ export const PrepareSidebar: React.FC = () => {
                 }
                 else selectDevice(e.target.value);
               }}>
+                {!selectedDeviceId && <option value="">{t('Select printer...')}</option>}
                 {devices.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
                 <option value="__add_printer__">{t('Add printer...')}</option>
               </select>
@@ -296,7 +311,7 @@ export const PrepareSidebar: React.FC = () => {
           )}
           {selectedDeviceId && selectedPrinter && devices.find(device => device.id === selectedDeviceId)?.preset !== selectedPrinter && (
             <button className="ds-btn" id="bind-device-profile" disabled={isBusy}
-              onClick={() => void changePreset(() => bindDeviceProfile(selectedPrinter, selectedDeviceId))}>
+              onClick={() => bindDeviceProfile(selectedPrinter, selectedDeviceId)}>
               {t("Use current profile for device")}
             </button>
           )}
@@ -308,9 +323,8 @@ export const PrepareSidebar: React.FC = () => {
             {activeFilaments.map((filamentName, idx) => {
               const slotNumber = idx + 1;
               const selectId = idx === 0 ? 'filament-select' : `filament-select-${slotNumber}`;
-              const slotColor = normalizeSlotColor(rawColors[idx], idx);
-              const activeUser = activeUserPreset['filament'];
-
+              // A picked colour shows at once; a late `change` would otherwise send the old one back.
+              const slotColor = normalizeSlotColor(pendingSettings[pendingOptionKey('filament', 'filament_colour', idx)]?.value ?? rawColors[idx], idx);
               return (
                 <div key={idx} className="preset-row filament-slot-row">
                   <span
@@ -407,7 +421,7 @@ export const PrepareSidebar: React.FC = () => {
                   >
                     <GearIcon />
                   </button>
-                  {activeUser && idx === 0 && (
+                  {selectedUserPresets.filaments[0] && idx === 0 && (
                     <button
                       className="ds-icon-btn icon-btn"
                       id="delete-filament-preset-btn"
@@ -415,7 +429,7 @@ export const PrepareSidebar: React.FC = () => {
                       title={t("Delete this user preset")}
                       aria-label={t("Delete filament preset")}
                       disabled={isBusy}
-                      onClick={() => deleteUserPresetAction('filament', activeUser)}
+                      onClick={() => deleteUserPresetAction('filament', filamentName)}
                     >
                       <TrashIcon />
                     </button>

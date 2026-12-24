@@ -1,4 +1,5 @@
 import './bootstrap.css';
+import { showStartFailure } from './startFailed';
 
 const SESSION = 'orca-alpha-session';
 const RETURN = 'orca-alpha-return';
@@ -25,7 +26,10 @@ let target = '/';
 let testerToken: string | null = null;
 let pendingLogout: string | null = null;
 let appStart: (() => Promise<unknown>) | undefined;
-let appStop: (() => void | Promise<void>) | undefined;
+type AppStop = () => void | Promise<string | void>;
+let appStop: AppStop | undefined;
+/** What the app had to say as it closed. The next page shows it. */
+let closingNotice: string | undefined;
 let appStarting: Promise<unknown> | undefined;
 let appClosing: Promise<void> | undefined;
 let stopGuard: (() => void) | undefined;
@@ -94,7 +98,7 @@ function closeApp(): Promise<void> {
   appClosing = (async () => {
     try { await appStarting; } catch { /* Startup failed before returning a mounted app. */ }
     while (appStop) {
-      try { await appStop(); appStop = undefined; }
+      try { closingNotice = await appStop() || undefined; appStop = undefined; }
       catch {
         heading.textContent = 'Recovery backup needs a retry';
         feedback.textContent = 'Your project is still held in this tab. Keep it open. Wait for any current edit to finish, then retry saving before continuing.';
@@ -122,6 +126,8 @@ async function page(title: string, intro: string, wide = false): Promise<HTMLEle
   main.append(brand);
   const heading = el('h1', title); heading.tabIndex = -1;
   main.append(heading, el('p', intro, 'alpha-lead')); root.append(main);
+  if (closingNotice) status(main).textContent = closingNotice;
+  closingNotice = undefined;
   heading.focus(); return main;
 }
 async function busy(form: HTMLFormElement, submit: HTMLButtonElement, work: () => Promise<void>) {
@@ -168,9 +174,13 @@ async function openApp(session: Session) {
     history.replaceState(null, '', target);
     root.className = ''; root.replaceChildren();
     appStarting = appStart().then(cleanup => {
-      if (typeof cleanup === 'function') appStop = cleanup as () => void | Promise<void>;
+      if (typeof cleanup === 'function') appStop = cleanup as AppStop;
     });
-    try { await appStarting; } finally { appStarting = undefined; }
+    try { await appStarting; }
+    // The session is good and only the app is missing. The callers would ask for an invite, or write into a form that
+    // is gone, so the failed start ends here.
+    catch (error) { if (current === generation) showStartFailure(error); return; }
+    finally { appStarting = undefined; }
     if (current !== generation) return;
     installGuard(session); return;
   }

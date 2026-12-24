@@ -1,5 +1,5 @@
 import { useTranslation } from "../i18n";
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { create } from 'zustand';
 import { Dialog } from './Dialog';
 
@@ -16,14 +16,25 @@ if (typeof window !== 'undefined') {
   });
 }
 
+type ConfirmOptions = { title: string; message: string; confirmLabel?: string; cancelLabel?: string };
+type ConfirmAnswer = boolean | 'alternative';
 interface ConfirmState {
-  request: { title: string; message: string; confirmLabel: string; cancelLabel: string; resolve: (ok: boolean) => void } | null;
+  request: Required<ConfirmOptions> & { alternativeLabel?: string; resolve: (answer: ConfirmAnswer) => void } | null;
 }
 const useConfirmStore = create<ConfirmState>(() => ({ request: null }));
 
+/** Whether ConfirmHost is there to show a question. It goes with the app after a crash, when saving waits for the answer. */
+let canAsk = true;
+
 /** Asks the user in an in-app modal (not a browser alert). Resolves true when they confirm. */
-export function confirmDialog(opts: { title: string; message: string; confirmLabel?: string; cancelLabel?: string }): Promise<boolean> {
-  return new Promise((resolve) => {
+export async function confirmDialog(opts: ConfirmOptions): Promise<boolean> {
+  return (await chooseDialog(opts)) === true;
+}
+
+/** confirmDialog with a second way to go ahead, which resolves 'alternative'. */
+export function chooseDialog(opts: ConfirmOptions & { alternativeLabel?: string }): Promise<ConfirmAnswer> {
+  if (!canAsk) return Promise.resolve(false);
+  return new Promise<ConfirmAnswer>((resolve) => {
     useConfirmStore.getState().request?.resolve(false);
     useConfirmStore.setState({
       request: { confirmLabel: 'Discard', cancelLabel: 'Keep editing', ...opts, resolve }
@@ -83,10 +94,18 @@ export const ModalBackdrop: React.FC<
 export const ConfirmHost: React.FC = () => {
   const { t } = useTranslation();
   const request = useConfirmStore((s) => s.request);
+  useLayoutEffect(() => {
+    canAsk = true;
+    return () => {
+      canAsk = false;
+      useConfirmStore.getState().request?.resolve(false);
+      useConfirmStore.setState({ request: null });
+    };
+  }, []);
   if (!request) return null;
-  const answer = (ok: boolean) => {
+  const answer = (choice: ConfirmAnswer) => {
     useConfirmStore.setState({ request: null });
-    request.resolve(ok);
+    request.resolve(choice);
   };
   return (
     <Dialog onClose={() => answer(false)} role="alertdialog" aria-label={t(request.title)} data-testid="confirm-dialog" className="ds-scrim--confirm">
@@ -95,6 +114,7 @@ export const ConfirmHost: React.FC = () => {
         <div className="ds-dialog__body"><p className="dialog-message">{t(request.message)}</p></div>
         <div className="ds-dialog__foot">
           <button className="ds-btn" data-testid="confirm-cancel" autoFocus onClick={() => answer(false)}>{t(request.cancelLabel)}</button>
+          {request.alternativeLabel && <button className="ds-btn" data-testid="confirm-alternative" onClick={() => answer('alternative')}>{t(request.alternativeLabel)}</button>}
           <button className="ds-btn ds-btn--primary" data-testid="confirm-ok" onClick={() => answer(true)}>{t(request.confirmLabel)}</button>
         </div>
       </div>

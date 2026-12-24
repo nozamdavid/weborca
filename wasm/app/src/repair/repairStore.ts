@@ -75,10 +75,8 @@ export const useRepairStore = create<RepairStoreState>((set, get) => ({
 
   repairSelected: async (keepPainting = true) => {
     // 1. History restore safety guard & serialize/block conflicting destructive actions
-    try {
-      const { useHistoryStore } = await import('../history/historyStore');
-      if (useHistoryStore.getState().isRestoring) return null;
-    } catch (_) {}
+    const { useHistoryStore } = await import('../history/historyStore');
+    if (useHistoryStore.getState().isRestoring) return null;
 
     if (get().isRepairing) return null;
     try {
@@ -114,22 +112,24 @@ export const useRepairStore = create<RepairStoreState>((set, get) => ({
     set({ isRepairing: true, error: null });
 
     try {
-      // splitParts is strictly unsupported and rejected by upstream
-      const result = await repairObject({
-        objectId: targetId,
-        keepPainting,
-        splitParts: false
-      });
+      let result!: RepairObjectResult;
+      await useHistoryStore.getState().edit('Repair mesh', async () => {
+        // splitParts is strictly unsupported and rejected by upstream
+        result = await repairObject({
+          objectId: targetId,
+          keepPainting,
+          splitParts: false
+        });
+        // Atomic failure: model was left untouched in candidate engine copy
+        if (!result.success) return false;
 
-      if (result.success) {
         // Atomic success mutation: Invalidate mesh cache in plate store for targetId
-        let refreshedObjs: any[] = [];
         try {
           const { usePlateStore } = await import('../plate/plateStore');
           const plateStore = usePlateStore.getState();
           plateStore.meshCache.delete(targetId);
           usePlateStore.setState({ meshCache: new Map(plateStore.meshCache) });
-          refreshedObjs = await plateStore.refreshObjects();
+          await plateStore.refreshObjects();
 
           // Selection reconciliation without stealing
           const currentSelected = plateStore.selectedObjectId;
@@ -158,19 +158,10 @@ export const useRepairStore = create<RepairStoreState>((set, get) => ({
             }
           }
         } catch (_) {}
+        return true;
+      });
 
-        // Commit transaction to serialized undo/redo history if engine wasn't rolled back
-        try {
-          const { useHistoryStore } = await import('../history/historyStore');
-          const isRestoring = useHistoryStore.getState().isRestoring;
-          if (!isRestoring) {
-            const objectStillExists = refreshedObjs.some((o) => o.id === targetId);
-            if (objectStillExists) {
-              await useHistoryStore.getState().commitTransaction('Repair mesh');
-            }
-          }
-        } catch (_) {}
-
+      if (result.success) {
         if (opId === operationSeq && get().selectedObjectId === targetId) {
           set({
             lastRepairResult: result,
@@ -183,7 +174,6 @@ export const useRepairStore = create<RepairStoreState>((set, get) => ({
         }
         return result;
       } else {
-        // Atomic failure: model was left untouched in candidate engine copy
         const msg = result.error || 'Repair operation could not close mesh';
         if (opId === operationSeq && get().selectedObjectId === targetId) {
           set({

@@ -18,10 +18,12 @@ function HeightEditor({ onValidityChange }: { onValidityChange: (valid: boolean)
   const valid = (value: string) => /^[+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim()) &&
     Number.isFinite(Number(value)) && Number(value) >= Math.max(0, def.min ?? 0) && Number(value) <= (def.max ?? Infinity);
   useEffect(() => { onValidityChange(drafts.every(valid)); }, [drafts, def.min, def.max, onValidityChange]);
+  const setDraft = (index: number, draft: string) => setDrafts(drafts => drafts.map((old, cell) => cell === index ? draft : old));
   return <>{drafts.map((draft, index) => <div key={index} className="mobile-setting-cell" data-cell={index}>
     <label htmlFor={`mobile-height-${index}`}>{t('Value')} {index + 1} ({t('mm')})</label>
     <MobileInput id={`mobile-height-${index}`} type="text" inputMode="decimal" value={draft} aria-invalid={!valid(draft)}
-      onChange={e => setDrafts(values => values.map((value, cell) => cell === index ? e.target.value : value))}
+      onChange={e => setDraft(index, e.target.value)}
+      onKeyDown={e => { if (e.key === 'Escape') setDraft(index, value.split(',')[index]); }}
       onBlur={() => { if (drafts.every(valid) && draft !== value.split(',')[index]) void applyOptionChange(key, draft.trim(), 'printer', index); }} />
     {!valid(draft) && <p role="alert">{t('Enter a finite height between {{min}} and {{max}} mm.', { min: Math.max(0, def.min ?? 0), max: def.max ?? Infinity })}</p>}
   </div>)}</>;
@@ -60,7 +62,7 @@ function SerializedInput({ optionKey, type, kind, nullable, onValidityChange }: 
   useEffect(() => { onValidityChange(valid); }, [valid, onValidityChange]);
   return <><label htmlFor={`setting-input-${optionKey}`}>{t(geometryTypes.includes(type) ? 'Coordinate format' : 'Serialized values')}: <code>{geometryFormats[type] ?? '1,2,3'}</code></label>
     <textarea className="ds-input" id={`setting-input-${optionKey}`} value={draft} rows={4} aria-invalid={!valid}
-      onChange={e => setDraft(e.target.value)} onBlur={() => {
+      onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') setDraft(value); }} onBlur={() => {
         if (valid && draft !== value) void apply(optionKey, draft, kind, undefined, null);
       }} />
     {!valid && <p role="alert">{t('Enter finite numbers in the shown format.')}</p>}</>;

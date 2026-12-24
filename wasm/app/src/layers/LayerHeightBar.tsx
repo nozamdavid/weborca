@@ -200,10 +200,10 @@ export const LayerHeightBar: React.FC = () => {
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.preventDefault();
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
-
     const z = getZFromEvent(e);
-    if (z === null) return;
+    // While loading, the bar may still show the profile from before.
+    if (z === null || isLoading) return;
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
 
     let action: LayerEditAction = 'increase';
     if (e.shiftKey) {
@@ -230,12 +230,15 @@ export const LayerHeightBar: React.FC = () => {
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    try {
-      (e.target as HTMLElement).releasePointerCapture(e.pointerId);
-    } catch (_) {}
+  // The stroke belongs to one object, so it does not go on when another one is shown.
+  useEffect(() => setIsDragging(false), [profileData?.objectId]);
+
+  const endDrag = () => {
     setIsDragging(false);
+    void useLayersStore.getState().endStroke();
   };
+  // The bar can go in the middle of a drag, for example when the window becomes narrow.
+  useEffect(() => () => { void useLayersStore.getState().endStroke(); }, []);
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
@@ -455,7 +458,9 @@ export const LayerHeightBar: React.FC = () => {
           height={canvasHeight}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          onLostPointerCapture={endDrag}
           onWheel={handleWheel}
           onContextMenu={(e) => e.preventDefault()}
           style={{

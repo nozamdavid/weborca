@@ -53,8 +53,11 @@ export function bindCanvasTouch(canvas: HTMLCanvasElement, callbacks: {
         timer = undefined;
         suppressed = suppressClick = true;
         if (singlePointer) {
+          const { pointerId } = singlePointer;
           singlePointer = null;
           callbacks.singleEnd?.(false);
+          // The end of the drag let go of the finger, and the menu would get its release.
+          canvas.setPointerCapture(pointerId);
         }
         callbacks.longpress?.(origin!);
       }, 500);

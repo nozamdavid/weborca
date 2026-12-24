@@ -1,5 +1,6 @@
 import { useAppStore } from '../store/appStore';
 import { useHistoryStore } from '../history';
+import { importTarget } from '../plates/platesStore';
 import { requestOpenProject } from '../shell/projectActions';
 import { showToast } from '../shell/toastStore';
 
@@ -15,6 +16,7 @@ export async function importDroppedFiles(files: readonly File[]) {
   importingDrop = true;
   try {
     const models = files.filter(isDroppedModelFile);
+    const target = importTarget();
     for (const file of models) {
       const app = useAppStore.getState();
       if (!app.isEngineReady || app.isSlicing || app.isModelLoading || app.stepImportState || useHistoryStore.getState().isRestoring) return;
@@ -22,7 +24,7 @@ export async function importDroppedFiles(files: readonly File[]) {
       if (ext === '3mf' && models.length === 1) {
         if (!(await requestOpenProject(file))) return;
       } else {
-        await app.requestImportFile(file);
+        await app.requestImportFile(file, target);
       }
     }
   } catch (error) {

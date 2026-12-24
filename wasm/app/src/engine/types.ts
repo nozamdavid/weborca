@@ -1,6 +1,8 @@
 export interface PresetItem {
   name: string;
   vendor: string;
+  /** The brand's id, empty without a brand. */
+  bundle?: string;
   isSystem: boolean;
   isCompatible: boolean;
   inherits: string;
@@ -40,6 +42,8 @@ export interface SliceResult {
   filamentMm: number;
   filamentG: number;
   warnings: string[];
+  /** A printing path leaves the bed. Desktop shows this as an error. Set by a slice; imported G-code has none. */
+  toolpathOutside?: boolean;
 }
 
 export interface VendorInfo {

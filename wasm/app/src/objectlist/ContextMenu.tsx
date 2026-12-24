@@ -2,6 +2,7 @@ import { useObjectListStore } from "./objectListStore";
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import type { PrimitiveShape, VolumeType } from './types';
+import { stepTargetIndex } from './plateGroups';
 import { usePaintToolsStore } from '../paint-tools';
 import { usePlateStore } from '../plate/plateStore';
 import { usePlatesStore } from '../plates/platesStore';
@@ -12,6 +13,7 @@ import { useRepairStore } from '../repair';
 import { useEditOpsStore } from '../editops';
 import { useAppStore } from '../store/appStore';
 import { useTranslation } from "../i18n";
+import { bindMenuTouchAway } from '../components/menuTouchAway';
 import './ContextMenu.css';
 
 export interface ContextMenuProps {
@@ -36,6 +38,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   y,
   isObject,
   objectId,
+  groupIds = [],
   volumeId,
   currentExtruder,
   isMulti = false,
@@ -63,7 +66,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       const active = document.activeElement;
       const trigger = returnFocus.current;
       if ((active === document.body || menuRef.current?.contains(active) || submenuRef.current?.contains(active)) && trigger?.isConnected)
-        trigger.focus();
+        // The click that closes the menu must still land on what is under the pointer.
+        trigger.focus({ preventScroll: true });
     };
   }, []);
 
@@ -240,9 +244,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       }
     };
 
+    const unbindTouch = bindMenuTouchAway(() => [menuRef.current, submenuRef.current], onClose);
     document.addEventListener('mousedown', handleClickOutside);
     document.addEventListener('keydown', handleKeyDown);
     return () => {
+      unbindTouch();
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
@@ -814,8 +820,26 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           >
             {t("Rename")}</button>
 
-          <button type="button" role="menuitem" tabIndex={-1} id="menu-action-move-up" data-testid="menu-action-move-up" onClick={() => { const objs = useObjectListStore.getState().objects; const idx = objs.findIndex(o => o.id === objectId); if (idx > 0) useObjectListStore.getState().moveObject(objectId, idx - 1); onClose(); }} style={{ padding: "6px 14px", cursor: "pointer" }}>{t("Move Up")}</button>
-          <button type="button" role="menuitem" tabIndex={-1} id="menu-action-move-down" data-testid="menu-action-move-down" onClick={() => { const objs = useObjectListStore.getState().objects; const idx = objs.findIndex(o => o.id === objectId); if (idx >= 0 && idx < objs.length - 1) useObjectListStore.getState().moveObject(objectId, idx + 1); onClose(); }} style={{ padding: "6px 14px", cursor: "pointer" }}>{t("Move Down")}</button>
+          {/* The neighbour on the same plate, as on desktop. */}
+          {([['move-up', t("Move Up"), -1], ['move-down', t("Move Down"), 1]] as const).map(([name, label, step]) => {
+            const target = stepTargetIndex(objectTree, groupIds, objectId, step);
+            return (
+              <button type="button" role="menuitem" tabIndex={-1}
+                key={name}
+                id={`menu-action-${name}`}
+                data-testid={`menu-action-${name}`}
+                aria-disabled={target === null}
+                onClick={() => {
+                  if (target === null) return;
+                  void useObjectListStore.getState().moveObject(objectId, target);
+                  onClose();
+                }}
+                style={{ padding: '6px 14px', cursor: target === null ? 'not-allowed' : 'pointer', opacity: target === null ? 0.4 : 1 }}
+              >
+                {label}
+              </button>
+            );
+          })}
           <button type="button" role="menuitem" tabIndex={-1} id="menu-action-lock-orientation" data-testid="menu-action-lock-orientation" onClick={() => { const plate = usePlateStore.getState(); const instId = (plate.selectedObjectId === objectId ? plate.selectedInstanceId : null) ?? plate.objects.find(o => o.id === objectId)?.instances[0]?.id; if (instId !== undefined) { plate.toggleOrientationLock(instId); } onClose(); }} style={{ padding: "6px 14px", cursor: "pointer" }}>{(() => { const plate = usePlateStore.getState(); const instId = (plate.selectedObjectId === objectId ? plate.selectedInstanceId : null) ?? plate.objects.find(o => o.id === objectId)?.instances[0]?.id; return instId && plate.isOrientationLocked(instId) ? t("Unlock Orientation") : t("Lock Orientation"); })()}</button>
           <button type="button" role="menuitem" tabIndex={-1}
             id="menu-action-delete"

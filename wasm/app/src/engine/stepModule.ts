@@ -82,7 +82,8 @@ export function tessellateStep(
         finish();
         resolve(data.packed as Uint8Array);
       } else {
-        fail(new Error(data?.error || 'STEP tessellation failed'));
+        // step-worker.js always reads the file under this name, which means nothing to the user.
+        fail(new Error(data?.error?.replace(/:? \/in\.step/, '') || 'STEP tessellation failed'));
       }
     };
     worker.onerror = (event: ErrorEvent) => {

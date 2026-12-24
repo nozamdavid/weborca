@@ -33,15 +33,13 @@ export const IsolationNotice: React.FC = () => {
           boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)'
         }}
       >
-        <div style={{ fontSize: '3rem', marginBottom: '16px' }}>{t("🚫")}</div>
         <h1 style={{ fontSize: '1.375rem', fontWeight: 'bold', color: '#f87171', marginBottom: '16px' }}>
-          {t("Cross-Origin Isolation Required")}</h1>
+          {t("WebOrca cannot start on this page")}</h1>
         <p style={{ fontSize: '0.875rem', lineHeight: '1.6', color: '#d1d5db', marginBottom: '20px' }}>
-          {t("OrcaSlicer Web runs the C++ slicing engine locally in WebAssembly with multi-threading\n          via SharedArrayBuffer.")}</p>
-        <p style={{ fontSize: '0.875rem', lineHeight: '1.6', color: '#d1d5db', marginBottom: '24px' }}>
-          {t("The current environment reports")}<code style={{ background: '#374151', padding: '2px 6px', borderRadius: '4px', color: '#fbbf24' }}>{t("crossOriginIsolated: false")}</code>{t(".\n          The web server must send Cross-Origin Opener Policy (")}<code style={{ color: '#60a5fa' }}>{t("COOP: same-origin")}</code>{t(")\n          and Cross-Origin Embedder Policy (")}<code style={{ color: '#60a5fa' }}>{t("COEP: require-corp")}</code>{t(") headers.")}</p>
-        <div style={{ fontSize: '0.75rem', color: '#9ca3af' }}>
-          {t("Please verify server headers or launch the app via Vite preview / dev server.")}</div>
+          {t("The browser did not turn on the protection that the slicing engine needs. Reload the page. If that does not help, update your browser or try another one.")}</p>
+        <button type="button" className="ds-btn ds-btn--primary" onClick={() => location.reload()}>{t("Reload")}</button>
+        <p style={{ fontSize: '0.75rem', lineHeight: '1.6', color: '#9ca3af', marginTop: '24px' }}>
+          {t("If you run this server: WebOrca needs HTTPS (or localhost) and the headers Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp or credentialless.")}</p>
       </div>
     </div>
   );

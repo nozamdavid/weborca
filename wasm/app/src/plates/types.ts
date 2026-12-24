@@ -6,6 +6,8 @@ export interface PlateInstanceRef {
 }
 
 export interface PlateInfo {
+  /** Names the plate as long as the project is open. Its index changes when a plate before it is deleted. */
+  id: number;
   index: number;
   name: string;
   locked: boolean;

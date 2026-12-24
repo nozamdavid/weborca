@@ -13,7 +13,8 @@ export const SavePresetDialog: React.FC = () => {
     processes,
     filaments,
     printers,
-    activeUserPreset,
+    selectedPrinter,
+    selectedProcess,
     activeFilamentSlot,
     selectedFilaments
   } = useAppStore();
@@ -29,7 +30,7 @@ export const SavePresetDialog: React.FC = () => {
   if (!savePresetDialogTarget) return null;
 
   const { kind, baseName } = savePresetDialogTarget;
-  const activeName = kind === 'filament' ? selectedFilaments[activeFilamentSlot] : activeUserPreset[kind];
+  const activeName = kind === 'filament' ? selectedFilaments[activeFilamentSlot] : kind === 'process' ? selectedProcess : selectedPrinter;
   const overwriting = name.trim() === activeName && userPresets.some(p => p.kind === kind && p.name === activeName);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -50,7 +51,6 @@ export const SavePresetDialog: React.FC = () => {
 
     // Check user preset collision with a different preset
     const collision = userPresets.find((u) => u.kind === kind && u.name === trimmed);
-    const activeName = kind === 'filament' ? selectedFilaments[activeFilamentSlot] : activeUserPreset[kind];
     if (collision && activeName !== trimmed) {
       setError(`A preset named "${trimmed}" already exists.`);
       return;

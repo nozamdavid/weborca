@@ -37,6 +37,7 @@ export const TextPanel: React.FC = () => {
   const isFontsLoaded = useTextStore((s) => s.isFontsLoaded);
   const isLoading = useTextStore((s) => s.isLoading);
   const error = useTextStore((s) => s.error);
+  const missingGlyphs = useTextStore((s) => s.lastResult?.missingGlyphs);
 
   // Actions
   const close = useTextStore((s) => s.close);
@@ -196,6 +197,11 @@ export const TextPanel: React.FC = () => {
           placeholder={t("Enter text...")}
           className="ds-input text-panel__textarea-51"
         />
+        {!!missingGlyphs?.length && (
+          <div id="text-missing-glyphs" role="status" className="text-panel__row-54">
+            {t('The font has no glyph for: {{characters}}', { characters: missingGlyphs.join(' ') })}
+          </div>
+        )}
       </div>
 
       {/* Font Select & Load Font File */}

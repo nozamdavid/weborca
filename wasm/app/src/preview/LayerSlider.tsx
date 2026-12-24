@@ -9,6 +9,7 @@
 import React, { useRef, useCallback, useEffect, useState } from 'react';
 import { usePreviewStore } from './previewStore';
 import { usePlatesStore } from '../plates/platesStore';
+import { useAppStore } from '../store/appStore';
 import {
   useLayerEventsStore,
   findLayerForZ,
@@ -27,9 +28,9 @@ export const LayerSlider: React.FC = () => {
   const resetLayers = usePreviewStore((s) => s.resetLayersAction);
 
   // Per-plate layer events store
+  const hasModel = useAppStore((s) => !!s.modelObjects?.length);
   const activePlateIndex = usePlatesStore((s) => s.activePlateIndex);
   const eventsByPlate = useLayerEventsStore((s) => s.eventsByPlate);
-  const loadEventsForPlate = useLayerEventsStore((s) => s.loadEventsForPlate);
   const addPause = useLayerEventsStore((s) => s.addPause);
   const deleteEvent = useLayerEventsStore((s) => s.deleteEvent);
   const openCustomGcodeDialog = useLayerEventsStore((s) => s.openCustomGcodeDialog);
@@ -44,11 +45,6 @@ export const LayerSlider: React.FC = () => {
   const activeGestureCleanupRef = useRef<(() => void) | null>(null);
 
   const maxPossible = Math.max(0, layersCount - 1);
-
-  // Ensure layer events for active plate are loaded
-  useEffect(() => {
-    loadEventsForPlate(activePlateIndex);
-  }, [activePlateIndex, loadEventsForPlate]);
 
   // Close menu on click outside
   useEffect(() => {
@@ -523,8 +519,8 @@ export const LayerSlider: React.FC = () => {
           <div style={{ width: 8, height: 2, background: '#0f172a', borderRadius: 1 }} />
         </div>
 
-        {/* Add Event / Action Control next to Upper Handle */}
-        <button
+        {/* Add Event / Action Control next to Upper Handle. An opened G-code file has no model to add one to. */}
+        {hasModel && <button
           type="button"
           id="btn-add-layer-event"
           data-testid="btn-add-layer-event"
@@ -565,10 +561,10 @@ export const LayerSlider: React.FC = () => {
           }}
         >
           {hasEventAtCurrent ? (currentEvent?.type === 'pause' ? '⏸' : '⚙') : '+'}
-        </button>
+        </button>}
 
         {/* Context Menu Popup for Adding / Managing Events */}
-        {isMenuOpen && (
+        {hasModel && isMenuOpen && (
           <div
             id="layer-event-menu"
             data-testid="layer-event-menu"

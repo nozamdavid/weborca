@@ -19,14 +19,8 @@ export interface HistorySelection {
   instances?: HistoryInstanceSelection[];
 }
 
-export interface HistoryPaintState {
-  isPaintingActive: boolean;
-  paintTarget: 'support' | 'seam';
-  selectedVolumeId: number | null;
-  volumeIndex?: number;
-}
-
 export interface HistoryPlateInfo {
+  id: number;
   index: number;
   name: string;
   locked: boolean;
@@ -39,23 +33,8 @@ export interface HistoryPlateState {
   activePlateIndex: number;
 }
 
-export interface HistorySettingsState {
-  vendor: string;
-  printer: string;
-  process: string;
-  filaments: string[];
-  activeUserPreset: {
-    process: string | null;
-    filament: string | null;
-    printer: string | null;
-  };
-  processOverrides: Record<string, string>;
-  filamentOverrides: Record<string, string>;
-  printerOverrides: Record<string, string>;
-  presetConfig: Record<string, string>;
-  currentConfig: Record<string, string>;
-  options?: Record<string, string>;
-}
+/** The selected presets and all settings. `currentConfig` is the engine's own list, which also names its presets. */
+export type HistorySettings = Record<'selection' | 'selectedUserPresets' | 'calibrationChanges' | 'currentConfig', Record<string, any>>;
 
 export interface HistorySnapshot {
   id: string;
@@ -66,11 +45,26 @@ export interface HistorySnapshot {
   slotId?: number;
   byteSize: number;
   selection: HistorySelection | null;
-  paintState: HistoryPaintState | null;
   modelFileName: string | null;
   plateState?: HistoryPlateState;
-  settings?: HistorySettingsState;
-  layerRanges?: { objectIndex: number; ranges: any[] }[];
+  /** The calibration of the objects on the plate, which a project file does not hold, and the printer it is for. */
+  calibration?: { state: unknown; printer: string };
+  /**
+   * Only for a step that changed settings itself, such as a calibration or removing a filament. Undo and redo put later
+   * values into `before` and `after`. `slots` stays: whether the step changed the number of filaments.
+   */
+  settingsChange?: { before: HistorySettings; after: HistorySettings; slots: boolean };
+}
+
+export interface EditOptions {
+  /** The G-code stays as it is, for example after a plate was renamed. */
+  keepSlice?: boolean;
+  /** `captureSettings()` from before a step that changes settings itself. */
+  settingsBefore?: HistorySettings;
+  /** Part of the text being typed. All other steps wait until that is settled. */
+  openEdit?: boolean;
+  /** The plate is saved again in place of the current step, without a step of its own. */
+  replace?: boolean;
 }
 
 export interface HistoryStoreState {
@@ -78,6 +72,10 @@ export interface HistoryStoreState {
   future: HistorySnapshot[];
   currentSnapshot: HistorySnapshot | null;
   isRestoring: boolean;
+  /** Undo, a removed filament or opening a project failed and could not be taken back: the engine has another project than the screen shows. */
+  outOfStep: boolean;
+  /** The same for the selected presets and settings. The next selection that works ends it. */
+  settingsOutOfStep: boolean;
   canUndo: boolean;
   canRedo: boolean;
   maxSnapshots: number;
@@ -86,7 +84,13 @@ export interface HistoryStoreState {
 
   // Actions
   initHistory: () => Promise<void>;
-  commitTransaction: (description: string) => Promise<void>;
+  /**
+   * Runs `change` and records it as one undo step. Edits, undo and redo take turns, so `change` must not call another
+   * edit. The slice is dropped at once. When `change` returns false, nothing changed and there is no step.
+   */
+  edit: <T>(description: string, change: () => Promise<T>, options?: EditOptions) => Promise<T>;
+  /** Records an edit that has already been made. */
+  commitTransaction: (description: string, options?: EditOptions) => Promise<void>;
   undo: () => Promise<boolean>;
   redo: () => Promise<boolean>;
   clearHistory: () => Promise<void>;

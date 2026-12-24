@@ -21,6 +21,8 @@ export function modifiedSettings(layout: SettingsLayout | null | undefined, curr
         for (const line of group.lines) {
           const keys = line.key ? [line.key] : line.options ?? [];
           for (const key of keys) {
+            // The notes belong to the project.
+            if (key === 'notes') continue;
             if (found.has(`${tab.id}/${key}`) || current[key] === undefined || preset[key] === undefined || current[key] === preset[key]) continue;
             found.set(`${tab.id}/${key}`, { tab: tab.id, page: page.title, label: line.label || key.replace(/_/g, ' '), key, from: preset[key], to: current[key] });
           }

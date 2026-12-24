@@ -1,4 +1,5 @@
 /** Serializes paint mutations, snapshots and cancellation for each pointer stroke. */
+import { trackChange } from '../store/changes';
 import { paintStroke, getPaintOverlay, parsePaintOverlayBinary, getPaintData, setPaintData } from './paintToolsApi';
 import type { PaintStrokeParams, PaintStrokePoint, OnStrokeCompleteHook, ParsedPaintOverlay } from './types';
 
@@ -30,8 +31,8 @@ export class StrokeCollector {
   }
 
   private enqueue(action: () => Promise<void>): Promise<void> {
-    const next = this.queue.then(action);
-    this.queue = next.catch((error) => this.options.onError?.(error));
+    // Slicing and exporting wait for the paint that is on its way to the engine.
+    this.queue = trackChange(this.queue.then(action)).catch((error) => this.options.onError?.(error));
     return this.queue;
   }
 
@@ -102,7 +103,8 @@ export class StrokeCollector {
     });
   }
 
-  public cancelStroke(): void {
+  /** Without `restore` only what has not been sent is dropped: after a filament was removed, the paint from before has other numbers. */
+  public cancelStroke(restore = true): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     const stroke = this.current;
@@ -110,6 +112,7 @@ export class StrokeCollector {
     stroke.cancelled = true;
     stroke.points = [];
     this.current = null;
+    if (!restore) return;
     // In-flight worker requests cannot be recalled. Restore their original target
     // before a newer stroke can capture its baseline or send any mutations.
     void this.enqueue(async () => {

@@ -63,7 +63,7 @@ export function MobilePrepare() {
         <button className={count > 0 ? 'wm-primary' : undefined} disabled={!!sliceDisabledReason} aria-describedby={sliceDisabledReason ? 'mobile-slice-readiness' : undefined}
           onClick={() => void plates.slicePlate(plates.activePlateIndex)}>{t('Slice plate')}</button>
       </div>
-      {sliceDisabledReason && <p id="mobile-slice-readiness" className="wm-help">{t(sliceDisabledReason)}</p>}
+      {sliceDisabledReason && <p id="mobile-slice-readiness" className="wm-help" style={{ whiteSpace: 'pre-line' }}>{t(sliceDisabledReason)}</p>}
     </div>
     {sheet === 'tools' && <MobileSheet title={t('Tools')} onClose={() => setSheet(null)}>
       <button className="wm-tool-action" disabled={texture.disabled} title={t(texture.label)} onClick={() => { setSheet(null); texture.onClick(); }}><Icon name={texture.icon as string} />{t(texture.label)}</button>

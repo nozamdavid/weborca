@@ -1,9 +1,11 @@
 import { usePlateStore } from '../plate/plateStore';
-import { useObjectListStore } from '../objectlist/objectListStore';
 import { useAppStore } from '../store/appStore';
-import { useHistoryStore } from '../history';
-import { setOptions, getConfig, getEngine } from '../engine/orcaEngine';
+import { captureSettings, restoreSnapshot, useHistoryStore } from '../history';
+import { getEngine } from '../engine/orcaEngine';
+import { noteCalibration, revertCalibration } from './calibrationChanges';
 import type { HistorySnapshot } from '../history/types';
+import type { ObjectTreeData } from '../objectlist/types';
+import { inTurn } from '../store/changes';
 
 /**
  * Checks whether a snapshot represents a valid retained history state.
@@ -20,7 +22,46 @@ function isValidHistorySnapshot(snap: HistorySnapshot | null | undefined): boole
   );
 }
 
-export async function withCalibrationProjectSafety<T>(
+/** Puts the settings back once the engine has ended the calibration, which it does when the last of its objects is gone. */
+export async function endCalibration(): Promise<void> {
+  if (!Object.keys(useAppStore.getState().calibrationChanges).length) return;
+  if (await (await getEngine()).call('getCalibration', {}) === null) await revertCalibration();
+}
+
+/** The calibration on the plate and the places of its objects in the list, or null when there is none. */
+export async function calibrationOnPlate(): Promise<{ objects: number[] } | null> {
+  try {
+    const calibration = await (await getEngine()).call('getCalibration', {}) as { objects?: number[] } | null;
+    return calibration?.objects ? { objects: calibration.objects } : null;
+  } catch (err) {
+    // Engine builds from before 2026-12-23 do not know this call. After any other failure there may well be one.
+    if (/unknown operation/i.test(err instanceof Error ? err.message : String(err))) return null;
+    throw err;
+  }
+}
+
+/** Deletes the calibration after a change of printer, as its model and G-code are for the bed before. */
+export async function deleteCalibration(calibration: { objects: number[] }): Promise<void> {
+  const engine = await getEngine();
+  const objects = await engine.listObjects();
+  for (const index of calibration.objects) await engine.deleteObject(objects[index].id);
+  await usePlateStore.getState().refreshObjects();
+}
+
+/** Has every part on the plate print with a filament slot. Calibrations are made for the first one. */
+export async function printWithSlot(slot: number): Promise<void> {
+  if (!slot) return;
+  const engine = await getEngine();
+  const { objects } = await engine.call('getObjectTree', {}) as ObjectTreeData;
+  for (const { id: objectId, volumes } of objects)
+    for (const volume of volumes) await engine.call('setVolumeExtruder', { objectId, volumeId: volume.id, extruder: slot + 1 });
+}
+
+/** Puts a calibration on the plate with `fn`. When that fails, the project is as it was before. */
+export const withCalibrationProjectSafety = <T,>(name: string, fn: () => Promise<T>): Promise<T> =>
+  inTurn(() => setUpCalibration(name, fn));
+
+async function setUpCalibration<T>(
   name: string,
   fn: () => Promise<T>
 ): Promise<T> {
@@ -31,15 +72,13 @@ export async function withCalibrationProjectSafety<T>(
 
   // Snapshot pre-calibration state for rollback on failure
   const prevCurrentSnapshot = historyStore.currentSnapshot;
-  const prevConfig = { ...appStore.currentConfig };
-  const prevProcessOverrides = { ...appStore.processOverrides };
   const prevModelFile = appStore.modelFile;
-  const prevModelObjects = appStore.modelObjects;
+  const prevSettings = captureSettings();
 
   const isNonEmpty = plateStore.objects.length > 0;
 
-  // 1. Commit pre-calibration transaction to history for undo rollback
-  await historyStore.commitTransaction(`Before ${name}`);
+  // 1. Save the plate as it is now for undo and rollback
+  await historyStore.commitTransaction(`Before ${name}`, { replace: true });
   const preCalibSnapshot = useHistoryStore.getState().currentSnapshot;
 
   // Fail-closed check before replacing any nonempty project:
@@ -81,93 +120,27 @@ export async function withCalibrationProjectSafety<T>(
   }
 
   try {
+    // Each calibration starts from the user's own settings.
+    await revertCalibration();
+    const start = useAppStore.getState();
     const result = await fn();
+    await noteCalibration(start);
     // Commit post-calibration transaction to history
     await useHistoryStore.getState().commitTransaction(name);
     return result;
   } catch (err: any) {
     console.error(`[${name}] Calibration setup failed, rolling back:`, err);
-    // Complete rollback to pre-calibration state
+    // The plate, the settings and the calibration that was there before come back.
     try {
-      // 1. Restore engine model from preCalibSnapshot
-      try {
-        const engine = await getEngine();
-        if (preCalibSnapshot) {
-          if (preCalibSnapshot.isEmpty) {
-            let currentObjs: any[] = [];
-            try {
-              currentObjs = await engine.listObjects();
-            } catch (_) {}
-            for (const obj of currentObjs) {
-              try {
-                await engine.deleteObject(obj.id);
-              } catch (_) {}
-            }
-            usePlateStore.setState({ objects: [], selectedObjectId: null, selectedInstanceId: null });
-            useObjectListStore.setState({ objects: [], selectedObjectId: null, selectedVolumeId: null });
-            useAppStore.setState({ modelFile: null, modelObjects: null });
-          } else if (preCalibSnapshot.filePath) {
-            await engine.call('openProject', { path: preCalibSnapshot.filePath });
-          }
-        }
-      } catch (engineModelErr) {
-        console.warn(`[${name}] Failed to restore engine model during rollback:`, engineModelErr);
-      }
-
-      // 2. Restore engine options and sync app currentConfig
-      let restoredEffectiveConfig = prevConfig;
-      try {
-        await setOptions(prevConfig);
-        restoredEffectiveConfig = await getConfig();
-      } catch (optErr) {
-        console.warn(`[${name}] Failed to restore engine options during rollback:`, optErr);
-      }
-
-      // 3. Always restore appStore config and processOverrides on late failure
-      useAppStore.setState({
-        currentConfig: restoredEffectiveConfig,
-        processOverrides: prevProcessOverrides,
-        modelFile: prevModelFile,
-        modelObjects: prevModelObjects,
-        sliceResult: null,
-        gcodeUrl: null
-      });
-
-      // 4. Refresh plate objects and object list
-      try {
-        const pStore = usePlateStore.getState();
-        await pStore.refreshObjects();
-        const oStore = useObjectListStore.getState();
-        await oStore.refreshTree();
-      } catch (refreshErr) {
-        console.warn(`[${name}] Failed to refresh UI stores during rollback:`, refreshErr);
-      }
-
-      // 5. Only restore valid retained state in history store without referring to freed/evicted slots
-      const currentHist = useHistoryStore.getState();
-      const allCandidatePast = currentHist.past.filter(isValidHistorySnapshot);
-
-      const targetSnapshot =
-        isValidHistorySnapshot(preCalibSnapshot)
-          ? preCalibSnapshot
-          : (isValidHistorySnapshot(prevCurrentSnapshot)
-              ? prevCurrentSnapshot
-              : (allCandidatePast.length > 0 ? allCandidatePast[allCandidatePast.length - 1] : null));
-
-      const finalPast = allCandidatePast.filter((s) => s.id !== targetSnapshot?.id);
-      const totalBytes =
-        (targetSnapshot?.byteSize || 1024) +
-        finalPast.reduce((sum, s) => sum + (s.byteSize || 1024), 0);
-
-      useHistoryStore.setState({
-        past: finalPast,
-        currentSnapshot: targetSnapshot,
-        canUndo: finalPast.length > 0,
-        canRedo: false,
-        totalRetainedBytes: totalBytes
-      });
+      if (!preCalibSnapshot) throw new Error('There is no snapshot of the project');
+      await restoreSnapshot(preCalibSnapshot, prevSettings, true);
+      useAppStore.setState({ modelFile: prevModelFile });
+      // Recording the calibration may have moved that step into the past.
+      const past = useHistoryStore.getState().past.filter(step => step !== preCalibSnapshot);
+      useHistoryStore.setState({ past, currentSnapshot: preCalibSnapshot, canUndo: past.length > 0, canRedo: false });
     } catch (rollbackErr) {
       console.error(`[${name}] Rollback failed:`, rollbackErr);
+      useHistoryStore.setState({ outOfStep: true });
     }
 
     // Re-throw so caller knows generation failed

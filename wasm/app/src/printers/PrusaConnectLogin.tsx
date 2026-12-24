@@ -14,7 +14,7 @@ import {
 } from './prusaConnect';
 import { MobileInput } from '../mobile/MobileInput';
 import { validateCloudSession, type PrusaSession } from './cloudSessionReuse';
-import { usePrinterConnectionStore } from './connectionStore';
+import { onRenewal } from './connectionStore';
 
 export interface PrusaConnectLoginProps {
   gatewayTarget?: PrusaGatewayTarget;
@@ -57,20 +57,25 @@ export const PrusaConnectLogin: React.FC<PrusaConnectLoginProps> = ({
   const [user, setUser] = useState<PrusaConnectUser | null>(initialSession?.user ?? null);
   const [printers, setPrinters] = useState<PrusaConnectPrinter[]>(initialSession?.printers ?? []);
 
+  useEffect(() => onRenewal(renew => setTokens(current => {
+    if (!current) return current;
+    const pair = renew({ printhost_apikey: current.access_token, cloud_refresh_token: current.refresh_token });
+    return { access_token: pair.printhost_apikey!, refresh_token: pair.cloud_refresh_token! };
+  })), []);
+
   const loadPrinters = async (tokenData: PrusaConnectTokens) => {
     setPkceState('');
     setPkceVerifier('');
     setPastedUrl('');
     setAuthUrl('');
-    setTokens(tokenData);
-    const session = await validateCloudSession({ id: 'prusa-account-session', name: '', host_type: 'prusaconnect', use_gateway: true,
-      print_host: gatewayTarget?.print_host ?? 'connect.prusa3d.com', ...gatewayTarget,
+    // Whose sign-in this is shows only in the answer, so it has neither an id nor an account yet.
+    const session = await validateCloudSession({ id: '', name: '', host_type: 'prusaconnect', use_gateway: true,
+      print_host: gatewayTarget?.print_host ?? 'connect.prusa3d.com', cloud_region: gatewayTarget?.cloud_region,
       printhost_apikey: tokenData.access_token, cloud_refresh_token: tokenData.refresh_token }, sessionAbort.current.signal);
     if (session.provider !== 'prusaconnect') return;
     const { user: userData, printers: printerList, tokens: currentTokens } = session.data;
     setTokens(currentTokens);
     setUser(userData);
-    usePrinterConnectionStore.getState().savePrusaSession({ ...session.credentials, cloud_account: userData.name });
     setPrinters(printerList);
     if (!printerList.length) setError(t('No printers found in your Prusa Connect account.'));
     setStep('printers');

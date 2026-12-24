@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useAppStore } from '../store/appStore';
 import { TrashIcon } from './Icons';
 import { useTranslation } from "../i18n";
@@ -19,6 +19,12 @@ export const ObjectSettingRow: React.FC<ObjectSettingRowProps> = ({
   const { t } = useTranslation();
   const configDefs = useAppStore((state) => state.configDefs);
   const def = configDefs[optionKey];
+  // Half-typed text such as "-" is no value yet, so typing is applied on Enter or when the field is left.
+  const [draft, setDraft] = useState<string | null>(null);
+  const applyDraft = () => {
+    if (draft !== null && draft !== value) onChange(draft);
+    setDraft(null);
+  };
 
   const label = def?.label || optionKey;
   const tooltip = def?.tooltip || '';
@@ -99,11 +105,13 @@ export const ObjectSettingRow: React.FC<ObjectSettingRowProps> = ({
     return (
       <div className="object-setting-value-wrap">
         <input
-          type={optType === 'int' || optType === 'float' || optType === 'percent' ? 'number' : 'text'}
+          type={optType === 'int' || optType === 'float' ? 'number' : 'text'}
           id={`override-input-${optionKey}`}
           data-testid={`override-input-${optionKey}`}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
+          value={draft ?? value}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={applyDraft}
+          onKeyDown={(e) => { if (e.key === 'Enter') applyDraft(); if (e.key === 'Escape') setDraft(null); }}
           className={optType === 'int' || optType === 'float' ? 'setting-number object-setting-input' : 'setting-text object-setting-input'}
         />
         {unit && <span className="setting-unit object-setting-unit">{unit}</span>}

@@ -15,7 +15,6 @@ import { attachHtmlObjectLabel } from './htmlObjectLabel';
 import { translate } from '../i18n';
 import { usePlatesStore } from '../plates/platesStore';
 import type { PlateObject, BedConfig, GizmoMode, MeshBufferData, MeshVolumePartition, ViewerMeshData } from './types';
-import type { SupportPaintingData } from '../painting/types';
 import { renderPaintOverlay, clearPaintOverlay } from '../paint-tools/overlayRenderer';
 import type { ParsedPaintOverlay, PaintLayer } from '../paint-tools/types';
 import type { PaintTool } from '../paint-tools/types';
@@ -49,6 +48,7 @@ export interface PlateSceneCallbacks {
     }
   ) => void;
   getMesh: (objectId: number) => Promise<MeshBufferData>;
+  onMeshError?: (object: PlateObject, error: unknown) => void;
   getViewerMesh: (objectId: number) => Promise<ViewerMeshData>;
   onVolumeTransformChange: (objectId: number, volumeId: number, transform: {
     offset?: [number, number, number]; rotation?: [number, number, number]; scale?: [number, number, number];
@@ -195,7 +195,6 @@ export class PlateScene {
   private volumeMeshes: Map<string, THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>> = new Map();
   private selectedVolumeId: number | null = null;
   private hiddenMaterial = new THREE.MeshBasicMaterial({ visible: false });
-  private overlayMeshes: Map<string, THREE.Mesh> = new Map();
   private geometries: Map<number, THREE.BufferGeometry> = new Map();
   private meshVolumes: Map<number, MeshVolumePartition[]> = new Map();
   /** Colour of each part: the filament it is assigned to. Parts without one use the fallback blue. */
@@ -319,7 +318,13 @@ export class PlateScene {
     this.camera = this.cameraType === 'orthographic' ? this.orthographicCamera : this.perspectiveCamera;
 
     // 3. Renderer
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+    try {
+      this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+    } catch (cause) {
+      const error = new Error('WebGL is unavailable', { cause });
+      error.name = 'WebGLUnavailableError'; // the app's error boundary explains this one
+      throw error;
+    }
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.shadowMap.enabled = true;
@@ -473,26 +478,9 @@ export class PlateScene {
       wireframe: this.showWireframe
     });
 
-    // Evaluate the flat face normal in view space against world Z. This follows
-    // instance rotation and nonuniform scale without changing mesh/painter colours.
     this.overhangHighlight.value = prefs.display.showOverhang;
-    for (const material of [this.defaultMaterial, this.selectedMaterial]) {
-      material.onBeforeCompile = shader => {
-        shader.uniforms.orcaShowOverhang = this.overhangHighlight;
-        const varyings = 'varying vec3 orcaWorldUp; varying float orcaWorldHeight;\n';
-        shader.vertexShader = varyings + shader.vertexShader.replace('#include <project_vertex>',
-          '#include <project_vertex>\n' +
-          'orcaWorldUp = mat3(viewMatrix) * vec3(0.0, 0.0, 1.0);\n' +
-          'orcaWorldHeight = (modelMatrix * vec4(transformed, 1.0)).z;');
-        shader.fragmentShader = 'uniform bool orcaShowOverhang;\n' + varyings +
-          shader.fragmentShader.replace('#include <normal_fragment_begin>',
-            '#include <normal_fragment_begin>\n' +
-            'if (orcaShowOverhang && dot(normal, normalize(orcaWorldUp)) < -0.70710678 && orcaWorldHeight > 0.15) {\n' +
-            '  diffuseColor.rgb = vec3(1.0, 0.22, 0.12);\n' +
-            '}');
-      };
-      material.customProgramCacheKey = () => 'orca-overhang';
-    }
+    this.shadeOverhang(this.defaultMaterial);
+    this.shadeOverhang(this.selectedMaterial);
 
     // Build bed
     this.buildBed();
@@ -594,7 +582,9 @@ export class PlateScene {
 
     // Prepare remains mounted while Preview is open. Cache visibility in observers,
     // so hidden geometry does not consume frames or force layout in the render loop.
-    this.intersectionObserver = new IntersectionObserver(([entry]) => {
+    this.intersectionObserver = new IntersectionObserver((entries) => {
+      // Leaving and coming back can arrive together, the latest last.
+      const entry = entries[entries.length - 1];
       this.isInViewport = entry.isIntersecting && entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0;
       this.syncAnimation();
     });
@@ -603,6 +593,27 @@ export class PlateScene {
     this.themeObserver = new MutationObserver(() => this.requestDraw());
     this.themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     this.onWindowResize();
+  }
+
+  /** Lets the material show overhangs while `overhangHighlight` is on. */
+  private shadeOverhang(material: THREE.Material): void {
+    // Evaluate the flat face normal in view space against world Z. This follows
+    // instance rotation and nonuniform scale without changing mesh/painter colours.
+    material.onBeforeCompile = shader => {
+      shader.uniforms.orcaShowOverhang = this.overhangHighlight;
+      const varyings = 'varying vec3 orcaWorldUp; varying float orcaWorldHeight;\n';
+      shader.vertexShader = varyings + shader.vertexShader.replace('#include <project_vertex>',
+        '#include <project_vertex>\n' +
+        'orcaWorldUp = mat3(viewMatrix) * vec3(0.0, 0.0, 1.0);\n' +
+        'orcaWorldHeight = (modelMatrix * vec4(transformed, 1.0)).z;');
+      shader.fragmentShader = 'uniform bool orcaShowOverhang;\n' + varyings +
+        shader.fragmentShader.replace('#include <normal_fragment_begin>',
+          '#include <normal_fragment_begin>\n' +
+          'if (orcaShowOverhang && dot(normal, normalize(orcaWorldUp)) < -0.70710678 && orcaWorldHeight > 0.15) {\n' +
+          '  diffuseColor.rgb = vec3(1.0, 0.22, 0.12);\n' +
+          '}');
+    };
+    material.customProgramCacheKey = () => 'orca-overhang';
   }
 
   private buildBed(): void {
@@ -876,7 +887,6 @@ export class PlateScene {
     const [cx, cy] = this.bedConfig.center;
     const target = new THREE.Vector3(plate.origin[0] + cx, plate.origin[1] + cy, this.orbitControls.target.z);
     const delta = target.clone().sub(this.orbitControls.target);
-    this.camera.position.add(delta);
     this.perspectiveCamera.position.add(delta);
     this.orthographicCamera.position.add(delta);
     this.orbitControls.target.copy(target);
@@ -1303,8 +1313,15 @@ export class PlateScene {
     const generation = ++this.objectGeneration;
     const loaded = new Map();
     for (const obj of objects) {
-      const mesh = await this.callbacks.getMesh(obj.id);
+      let mesh, meshError;
+      try { mesh = await this.callbacks.getMesh(obj.id); }
+      catch (error) { meshError = error; }
       if (this.isDestroyed || generation !== this.objectGeneration) return false;
+      if (!mesh) {
+        // The other objects still have to appear.
+        this.callbacks.onMeshError?.(obj, meshError);
+        continue;
+      }
       let viewer = null;
       try { viewer = await this.callbacks.getViewerMesh(obj.id); }
       catch (error) { console.error("[PlateScene] Viewer mesh unavailable:", error); }
@@ -1320,6 +1337,7 @@ export class PlateScene {
     const activeKeys = new Set<string>();
 
     for (const obj of objects) {
+      if (!loaded.has(obj.id)) continue;
       let geo = this.geometries.get(obj.id);
       if (geo?.userData.explodeOriginal) {
         (geo.getAttribute('position') as THREE.BufferAttribute).copyArray(geo.userData.explodeOriginal);
@@ -1455,6 +1473,7 @@ export class PlateScene {
                 transparent: translucent, opacity: translucent ? 0.35 : 1,
                 depthWrite: !translucent, side: THREE.DoubleSide,
               }));
+              if (!translucent) this.shadeOverhang(node.material);
               mesh.add(node);
               this.volumeMeshes.set(volumeKey, node);
             }
@@ -2167,125 +2186,10 @@ export class PlateScene {
     return { x, y };
   }
 
-  public clearAllOverlays(objectId?: number): void {
-    this.requestDraw();
-    for (const [key, mesh] of this.objectMeshes.entries()) {
-      if (typeof objectId === 'number' && mesh.userData.objectId !== objectId) {
-        continue;
-      }
-      for (const [oKey, overlay] of Array.from(this.overlayMeshes.entries())) {
-        if (oKey.startsWith(key)) {
-          mesh.remove(overlay);
-          overlay.geometry.dispose();
-          if (Array.isArray(overlay.material)) overlay.material.forEach((m) => m.dispose());
-          else overlay.material.dispose();
-          this.overlayMeshes.delete(oKey);
-        }
-      }
-    }
-  }
-
   public cancelStroke(): void {
     this.requestDraw();
     this.isPaintingStroke = false;
     this.orbitControls.enabled = true;
-  }
-
-  public updatePaintingOverlay(
-    objectId: number,
-    paintingData: SupportPaintingData | null,
-    targetVolumeId?: number | null
-  ): void {
-    this.requestDraw();
-    const volId = paintingData?.volumeId ?? targetVolumeId;
-    const partitions = this.meshVolumes.get(objectId);
-
-    if (!partitions || partitions.length === 0 || volId === null || volId === undefined) {
-      return;
-    }
-
-    const partition = partitions.find((p) => p.volumeId === volId);
-    if (!partition) return;
-
-    for (const [key, mesh] of this.objectMeshes.entries()) {
-      if (mesh.userData.objectId !== objectId) continue;
-
-      const overlayKey = `${key}_support_${volId}`;
-      let overlay = this.overlayMeshes.get(overlayKey);
-
-      if (!paintingData || (!paintingData.blockers.length && !paintingData.enforcers.length)) {
-        if (overlay) {
-          mesh.remove(overlay);
-          overlay.geometry.dispose();
-          if (Array.isArray(overlay.material)) overlay.material.forEach((m) => m.dispose());
-          else overlay.material.dispose();
-          this.overlayMeshes.delete(overlayKey);
-        }
-        continue;
-      }
-
-      const baseGeo = this.geometries.get(objectId);
-      if (!baseGeo || !baseGeo.index) continue;
-
-      const indices = baseGeo.index.array;
-      const positions = baseGeo.attributes.position.array;
-
-      const overlayIndices: number[] = [];
-      const colors: number[] = [];
-
-      const addFacet = (localIndex: number, colorHex: number) => {
-        const mergedIndex = partition.firstFacet + localIndex;
-        if (mergedIndex < partition.firstFacet || mergedIndex >= partition.firstFacet + partition.facetCount) {
-          return;
-        }
-
-        const i0 = indices[mergedIndex * 3];
-        const i1 = indices[mergedIndex * 3 + 1];
-        const i2 = indices[mergedIndex * 3 + 2];
-
-        overlayIndices.push(i0, i1, i2);
-        const color = new THREE.Color(colorHex);
-        for (let j = 0; j < 3; j++) {
-          colors.push(color.r, color.g, color.b);
-        }
-      };
-
-      for (const facet of paintingData.blockers) {
-        addFacet(facet, 0xef4444);
-      }
-      for (const facet of paintingData.enforcers) {
-        addFacet(facet, 0x3b82f6);
-      }
-
-      if (overlayIndices.length === 0) continue;
-
-      const overlayGeo = new THREE.BufferGeometry();
-      overlayGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-      overlayGeo.setIndex(overlayIndices);
-      overlayGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-      overlayGeo.computeVertexNormals();
-
-      if (!overlay) {
-        const overlayMat = new THREE.MeshBasicMaterial({
-          vertexColors: true,
-          side: THREE.DoubleSide,
-          transparent: true,
-          opacity: 0.85,
-          depthTest: true,
-          depthWrite: false,
-          polygonOffset: true,
-          polygonOffsetFactor: -2,
-          polygonOffsetUnits: -2
-        });
-
-        overlay = new THREE.Mesh(overlayGeo, overlayMat);
-        mesh.add(overlay);
-        this.overlayMeshes.set(overlayKey, overlay);
-      } else {
-        overlay.geometry.dispose();
-        overlay.geometry = overlayGeo;
-      }
-    }
   }
 
   private raycastSelectedMesh(e: PointerEvent): { faceIndex: number; hit: [number, number, number]; normal: THREE.Vector3 } | null {
@@ -2850,6 +2754,9 @@ export class PlateScene {
   }): string | null {
     if (this.isDestroyed || !this.renderer) return null;
 
+    // The cut tool gives back what it hid before anything is saved, and hides it again after the last restore.
+    this.cutPreview.setSuspended(true);
+
     // 1. Save visibility of scene elements and overlays
     const savedBedVisible = this.bedGroup.visible;
     const savedGridVisible = this.bedGridHelper ? this.bedGridHelper.visible : false;
@@ -2873,13 +2780,6 @@ export class PlateScene {
 
     const savedBackground = this.scene.background;
     const savedOverhang = this.overhangHighlight.value;
-
-    // Save paint overlays visibility
-    const savedOverlays = new Map<string, boolean>();
-    for (const [k, ov] of this.overlayMeshes.entries()) {
-      savedOverlays.set(k, ov.visible);
-      ov.visible = false;
-    }
 
     // Save child overlays attached to meshes
     const savedChildOverlays = new Map<THREE.Object3D, boolean>();
@@ -2915,7 +2815,6 @@ export class PlateScene {
     this.measureGroup.visible = false;
     this.transformControls.getHelper().visible = false;
     this.selectionOutline.visible = false;
-    this.cutPreview.setSuspended(true);
     if (this.towerPreview) this.towerPreview.visible = false;
 
     this.paintCursor.circleMesh.visible = false;
@@ -3085,7 +2984,6 @@ export class PlateScene {
       this.measureGroup.visible = savedMeasureVisible;
       this.transformControls.getHelper().visible = savedControlsVisible;
       this.selectionOutline.visible = savedOutlineVisible;
-      this.cutPreview.setSuspended(false);
       if (this.towerPreview) this.towerPreview.visible = savedTowerVisible;
 
       // Restore all cursor meshes
@@ -3096,11 +2994,6 @@ export class PlateScene {
 
       this.scene.background = savedBackground;
       this.overhangHighlight.value = savedOverhang;
-
-      for (const [k, ov] of this.overlayMeshes.entries()) {
-        const wasVis = savedOverlays.get(k);
-        if (wasVis !== undefined) ov.visible = wasVis;
-      }
 
       for (const [child, wasVis] of savedChildOverlays.entries()) {
         child.visible = wasVis;
@@ -3113,6 +3006,7 @@ export class PlateScene {
           mesh.material = state.material;
         }
       }
+      this.cutPreview.setSuspended(false);
     }
   }
 
@@ -3241,13 +3135,6 @@ export class PlateScene {
     }
     this.labelSprites.clear();
     this.scene.remove(this.labelsGroup);
-
-    for (const overlay of this.overlayMeshes.values()) {
-      overlay.geometry.dispose();
-      if (Array.isArray(overlay.material)) overlay.material.forEach((m) => m.dispose());
-      else overlay.material.dispose();
-    }
-    this.overlayMeshes.clear();
 
     for (const geo of this.geometries.values()) {
       geo.dispose();

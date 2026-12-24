@@ -1,9 +1,11 @@
 /** Native model export preserves volume transforms, mirrored instances and modifier semantics. */
 import { zipSync } from 'fflate';
 import { getEngine } from '../engine/orcaEngine';
+import { assertInStep } from '../history';
 import { usePlateStore } from '../plate/plateStore';
 import { usePlatesStore } from '../plates/platesStore';
 import { useAppStore } from '../store/appStore';
+import { changesSettled } from '../store/changes';
 import { sanitizeFileName } from './exportName';
 import { showToast } from './toastStore';
 
@@ -30,6 +32,8 @@ async function modelBytes(format: ModelFormat, selection: { objectId?: number; p
 
 export async function exportModels(format: ModelFormat, separate = false, activePlateOnly = false): Promise<void> {
   try {
+    await changesSettled();
+    assertInStep();
     const objects = usePlateStore.getState().objects;
     if (objects.length === 0) throw new Error('No objects to export');
     const base = sanitizeFileName(useAppStore.getState().modelFile?.name.replace(/\.[^.]+$/, '') || 'models');

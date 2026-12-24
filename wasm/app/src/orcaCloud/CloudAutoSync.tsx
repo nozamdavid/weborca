@@ -20,7 +20,7 @@ export function CloudAutoSync() {
         await sync.pull(controller.signal);
         if (status.presetWrites) await sync.push(controller.signal);
         controller.signal.throwIfAborted();
-        useAppStore.setState({ userPresets: await loadUserPresets() });
+        await useAppStore.getState().applyUserPresets(await loadUserPresets());
         useCloudAccount.setState({ autoMessage: 'Cloud auto synced' });
       } catch { if (!controller.signal.aborted) useCloudAccount.setState({ autoMessage: 'Cloud auto failed' }); }
       finally { running = false; }

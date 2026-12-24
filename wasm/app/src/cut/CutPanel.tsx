@@ -69,6 +69,7 @@ export const CutPanel: React.FC = () => {
   useEffect(() => {
     if (!isCutActive || !connectorMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('.prepare-page[hidden]')) return;
       if ((e.target as HTMLElement | null)?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
       const state = useCutStore.getState();
       if (e.key === 'Escape') state.setConnectorMode(false);
@@ -669,7 +670,7 @@ export const CutPanel: React.FC = () => {
           className="cut-panel__card-2"
         >
           <div>
-            {t("Cut successful! Produced")}{lastResult.createdObjects?.length ?? 0} {t("object(s) with")}{' '}
+            {t("Cut successful! Produced")}{' '}{lastResult.createdObjects?.length ?? 0} {t("object(s) with")}{' '}
             {lastResult.connectorCount ?? 0} {t("connector(s).")}</div>
           <div className="cut-panel__div-1">
             {t("Inspect connector clearance in sliced preview.")}</div>

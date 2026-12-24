@@ -162,7 +162,8 @@ export class OctoPrintApi implements PrinterApi {
 
 /** PrusaLink's own API (/api/v1). */
 export class PrusaLinkApi implements PrinterApi {
-  private currentJobId?: number;
+  /** The job of the last state that was reported: the one a command is meant for. */
+  private jobId?: PrinterState['jobId'];
   constructor(private printer: PhysicalPrinter) {}
 
   async test(): Promise<string> {
@@ -173,7 +174,6 @@ export class PrusaLinkApi implements PrinterApi {
   connect(onState: (state: PrinterState) => void, onError: (error: Error) => void, options?: ConnectOptions): () => void {
     return poll(async signal => {
       const status = await getJson(this.printer, '/api/v1/status', undefined, signal);
-      if (status.job?.id != null) this.currentJobId = status.job.id;
       const p = status.printer ?? {};
       const states: Record<string, PrinterRunState> = {
         PRINTING: 'printing', BUSY: 'printing', PAUSED: 'paused', ATTENTION: 'error', ERROR: 'error', FINISHED: 'complete'
@@ -190,18 +190,19 @@ export class PrusaLinkApi implements PrinterApi {
       return {
         state, message: p.state === 'ATTENTION' ? 'The printer needs attention' : undefined, heaters, fans: [],
         progress: status.job?.progress != null ? status.job.progress / 100 : undefined,
-        elapsed: status.job?.time_printing, remaining: status.job?.time_remaining, file,
+        elapsed: status.job?.time_printing, remaining: status.job?.time_remaining, file, jobId: status.job?.id,
         speedFactor: p.speed, flowFactor: p.flow,
         position: p.axis_z != null ? { x: p.axis_x ?? 0, y: p.axis_y ?? 0, z: p.axis_z } : undefined,
         software: 'PrusaLink'
       };
-    }, onState, onError, options);
+    }, state => { this.jobId = state.jobId; onState(state); }, onError, options);
   }
 
-  async upload({ filename, gcode, print, onProgress }: UploadOptions): Promise<void> {
+  async upload({ filename, gcode, print, onProgress, beforeStart }: UploadOptions): Promise<void> {
     const storages = await getJson(this.printer, '/api/v1/storage').catch(() => undefined);
     const storage = (storages?.storage_list as any[] | undefined)?.find((s) => s.available && !s.read_only);
     const name = (storage?.path ?? '/usb/').replace(/\//g, '') || 'usb';
+    beforeStart?.();
     await sendWithProgress(
       'PUT',
       httpUrl(this.printer, `/api/v1/files/${name}/${encodeURIComponent(filename)}`),
@@ -211,34 +212,21 @@ export class PrusaLinkApi implements PrinterApi {
     );
   }
 
-  private async getJobId(): Promise<number> {
-    if (this.currentJobId != null) return this.currentJobId;
-    const status = await getJson(this.printer, '/api/v1/status');
-    if (status.job?.id != null) {
-      this.currentJobId = status.job.id;
-      return status.job.id;
-    }
-    const job = await getJson(this.printer, '/api/v1/job').catch(() => undefined);
-    if (job?.id != null) {
-      this.currentJobId = job.id;
-      return job.id;
-    }
-    throw new Error('No active job');
+  private get jobPath(): string {
+    if (this.jobId == null) throw new Error('No active job');
+    return `/api/v1/job/${this.jobId}`;
   }
 
   async pausePrint(): Promise<void> {
-    const id = await this.getJobId();
-    await sendJson(this.printer, 'PUT', `/api/v1/job/${id}/pause`);
+    await sendJson(this.printer, 'PUT', `${this.jobPath}/pause`);
   }
 
   async resumePrint(): Promise<void> {
-    const id = await this.getJobId();
-    await sendJson(this.printer, 'PUT', `/api/v1/job/${id}/resume`);
+    await sendJson(this.printer, 'PUT', `${this.jobPath}/resume`);
   }
 
   async cancelPrint(): Promise<void> {
-    const id = await this.getJobId();
-    await sendJson(this.printer, 'DELETE', `/api/v1/job/${id}`);
+    await sendJson(this.printer, 'DELETE', this.jobPath);
   }
 }
 

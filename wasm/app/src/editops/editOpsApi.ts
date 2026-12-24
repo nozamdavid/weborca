@@ -121,8 +121,3 @@ export async function getBrimEars(objectId: number): Promise<GetBrimEarsResult> 
   const engine = await getEngine();
   return (await engine.call('getBrimEars', { objectId })) as GetBrimEarsResult;
 }
-
-export async function clearBrimEars(objectId: number): Promise<{ success: boolean; error?: string }> {
-  const engine = await getEngine();
-  return (await engine.call('clearBrimEars', { objectId })) as { success: boolean; error?: string };
-}

@@ -49,6 +49,12 @@ export function cloudSync() {
   if (!sync) throw new Error('Sign in to Orca Cloud again.');
   return sync;
 }
+/** The loaded definitions answer at once; the engine would wait for a running slice. */
+async function optionTypes() {
+  const { useAppStore } = await import('../store/appStore');
+  const { configDefs } = useAppStore.getState();
+  return Object.keys(configDefs).length ? configDefs : (await import('../engine/orcaEngine')).getConfigDef();
+}
 function abortError() {
   return typeof DOMException === 'function'
     ? new DOMException('Cloud session check canceled', 'AbortError')
@@ -102,13 +108,13 @@ export function checkCloudSession(options: CheckCloudSessionOptions = {}): Promi
     try {
       const status = await untilAborted(cloudClient().status(signal), signal);
       if (!current()) throw abortError();
-      if (!status.accountId || status.accountId !== accountId) verifyCloudEnrollment(false);
+      if (!status.accountId || status.accountId !== accountId) verifyCloudEnrollment();
       await untilAborted(transactPresetStorage(state => {
         if (state.cloud.activeAccount !== status.accountId) delete state.cloud.activeAccount;
       }, signal), signal);
       if (!current()) throw abortError();
       if (accountId !== status.accountId || !sync) {
-        const next = status.accountId ? createPresetSync({ transaction: transactPresetStorage }, cloudClient().presets(status.accountId), status.accountId) : undefined;
+        const next = status.accountId ? createPresetSync({ transaction: transactPresetStorage }, cloudClient().presets(status.accountId), status.accountId, optionTypes) : undefined;
         if (next) await untilAborted(transactPresetStorage(state => {
           state.cloud.accounts[status.accountId!] ??= { records: {} };
           state.cloud.activeAccount = status.accountId!;
@@ -117,7 +123,7 @@ export function checkCloudSession(options: CheckCloudSessionOptions = {}): Promi
         sync = next;
         accountId = status.accountId;
       }
-      verifyCloudEnrollment(!!status.accountId);
+      verifyCloudEnrollment(status.accountId);
       useCloudAccount.setState({ status, error: false, automatic: !!status.accountId && localStorage.getItem(autoKey(status.accountId)) === '60' });
       return status;
     } catch {
@@ -140,7 +146,7 @@ export function signOutCloud() {
   ++checkGeneration;
   activeCheck?.abort();
   activeResult = undefined;
-  verifyCloudEnrollment(false);
+  verifyCloudEnrollment();
   useCloudAccount.setState({ checking: false });
   return serial(async () => {
     setAutomaticSync(false);

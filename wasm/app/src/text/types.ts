@@ -38,6 +38,7 @@ export interface AddTextParams {
   normal?: [number, number, number];
   rotation?: number;
   name?: string;
+  plateIndex?: number; // the plate that text on its own is placed on
 }
 
 export interface UpdateTextParams extends Partial<AddTextParams> {
@@ -56,6 +57,7 @@ export interface TextResult {
   name: string;
   triangleCount: number;
   boundingBox: [number, number, number, number, number, number];
+  missingGlyphs?: string[]; // characters the font lacks; they are left out of the mesh
 }
 
 export interface GetTextResult {
@@ -74,10 +76,4 @@ export interface GetTextResult {
   skew: number;
   align: TextAlignment;
   rotation?: number;
-}
-
-export interface PlaceTextAtHitOptions {
-  objectId?: number | null;
-  hit: [number, number, number] | { x: number; y: number; z: number };
-  normal?: [number, number, number] | { x: number; y: number; z: number };
 }

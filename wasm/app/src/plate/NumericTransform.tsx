@@ -6,7 +6,7 @@ import { useObjectListStore } from '../objectlist/objectListStore';
 import { getEngine } from '../engine/orcaEngine';
 import type { ViewerVolume } from './types';
 import './numericTransform.css';
-import { Box3, Euler, Matrix4, Quaternion, Vector3 } from 'three';
+import { Box3, Vector3 } from 'three';
 import { localScaleFactors, scaleBounds, selectedScaleInstances } from './multiScale';
 import { useAppStore } from '../store/appStore';
 
@@ -86,8 +86,24 @@ export const GroupScale: React.FC<{ disabled?: boolean; idPrefix?: string }> = (
   </div>;
 };
 
-/** Position, rotation, scale and size of the selected instance as editable numbers, like desktop's object manipulation panel. */
-export const NumericTransform: React.FC<{ object: PlateObject; instance: PlateInstance; mode?: 'move' | 'scale'; idPrefix?: string }> = ({ object, instance: parent, mode, idPrefix = 'nt' }) => {
+/** The size of one copy along the world axes, null until its mesh has loaded. `object.size` spans all copies. */
+export function useInstanceSize(object?: PlateObject, instance?: PlateInstance): Vec3 | null {
+  const [measured, setMeasured] = useState<{ object: PlateObject; instance: PlateInstance; size: Vec3 } | null>(null);
+  useEffect(() => {
+    if (!object || !instance) return;
+    let active = true;
+    void usePlateStore.getState().getMesh(object.id).then(mesh => {
+      const bounds = scaleBounds(instance, mesh);
+      if (active && !bounds.isEmpty()) setMeasured({ object, instance, size: bounds.getSize(new Vector3()).toArray() as Vec3 });
+    }).catch(() => { if (active) setMeasured(null); });
+    return () => { active = false; };
+  }, [object, instance]);
+  return measured && measured.object === object && measured.instance === instance ? measured.size : null;
+}
+
+/** Position, rotation, scale and size of the selected instance as editable numbers, like desktop's object manipulation panel.
+ * `size` is for a parent that shows the copy's size too, so its mesh loads once. */
+export const NumericTransform: React.FC<{ object: PlateObject; instance: PlateInstance; mode?: 'move' | 'scale'; idPrefix?: string; size?: Vec3 | null }> = ({ object, instance: parent, mode, idPrefix = 'nt', size: shownSize }) => {
     const { t } = useTranslation();
   const apply = usePlateStore((s) => s.setInstanceTransform);
   const mirrorSelected = usePlateStore((s) => s.mirrorSelected);
@@ -103,26 +119,10 @@ export const NumericTransform: React.FC<{ object: PlateObject; instance: PlateIn
   }, [object, volumeId]);
   const instance = volumeId !== null && volume?.volumeId === volumeId ? volume : parent;
   const ready = volumeId === null || instance === volume;
-  const [instanceBounds, setInstanceBounds] = useState<{ object: PlateObject; instance: PlateInstance; size: Vec3 } | null>(null);
-  useEffect(() => {
-    if (mode !== 'scale' || volumeId !== null) return;
-    let active = true;
-    void usePlateStore.getState().getMesh(object.id).then(mesh => {
-      const matrix = new Matrix4().compose(new Vector3(),
-        new Quaternion().setFromEuler(new Euler(...parent.rotation, 'ZYX')),
-        new Vector3(...parent.scale.map((v, i) => v * (parent.mirror?.[i] ?? 1)) as Vec3));
-      const bounds = new Box3();
-      const point = new Vector3();
-      for (let i = 0; i < mesh.positions.length; i += 3) {
-        bounds.expandByPoint(point.fromArray(mesh.positions, i).applyMatrix4(matrix));
-      }
-      if (active && !bounds.isEmpty()) setInstanceBounds({ object, instance: parent, size: bounds.getSize(point).toArray() as Vec3 });
-    }).catch(() => { if (active) setInstanceBounds(null); });
-    return () => { active = false; };
-  }, [mode, object, parent, volumeId]);
-  const instanceSize = instanceBounds?.object === object && instanceBounds.instance === parent ? instanceBounds.size : null;
-  const sizeReady = ready && (mode !== 'scale' || volumeId !== null || instanceSize !== null);
-  const size = volume?.localBounds && volumeId !== null ? volume.localBounds.max.map((v, i) => (v - volume.localBounds!.min[i]) * volume.scale[i]) : mode === 'scale' ? instanceSize ?? [0, 0, 0] : object.size;
+  const ownSize = useInstanceSize(shownSize === undefined && volumeId === null ? object : undefined, parent);
+  const instanceSize = shownSize ?? ownSize;
+  const sizeReady = ready && (volumeId !== null || instanceSize !== null);
+  const size = volume?.localBounds && volumeId !== null ? volume.localBounds.max.map((v, i) => (v - volume.localBounds!.min[i]) * volume.scale[i]) : instanceSize ?? [0, 0, 0];
   const [lock, setLock] = useState(true);
   const set = (transform: Parameters<typeof apply>[2] & { mirror?: Vec3 }) => {
     if (!ready) return;
@@ -133,6 +133,14 @@ export const NumericTransform: React.FC<{ object: PlateObject; instance: PlateIn
   const replace = (values: Vec3, axis: number, v: number): Vec3 => values.map((x, i) => (i === axis ? v : x)) as Vec3;
   const scaleTo = (axis: number, factor: number): Vec3 =>
     instance.scale.map((s, i) => (lock || i === axis ? s * factor : s)) as Vec3;
+  // Size shows world axes, which a turned copy has on other local axes. A free
+  // rotation cannot follow one world axis without shear and keeps its proportions.
+  const axisSafe = volumeId !== null || localScaleFactors(instance, [2, 3, 4]) !== null;
+  const resizeTo = (axis: number, factor: number): Vec3 => {
+    if (volumeId !== null) return scaleTo(axis, factor);
+    const local = localScaleFactors(instance, [0, 1, 2].map(i => (lock || !axisSafe || i === axis ? factor : 1)) as Vec3)!;
+    return instance.scale.map((s, i) => s * local[i]) as Vec3;
+  };
 
   const row = (label: string, unit: string, cells: React.ReactNode) => (
     <div className="numeric-transform-row">
@@ -145,6 +153,7 @@ export const NumericTransform: React.FC<{ object: PlateObject; instance: PlateIn
   return (
     <div id={idPrefix === 'nt' ? 'numeric-transform' : `${idPrefix}-transform`} className={`numeric-transform${mode ? ' numeric-transform-mobile' : ''}`} onPointerDown={(e) => e.stopPropagation()}>
       {volumeId !== null && object.instances.length > 1 && <p className="numeric-transform-note">{t('Part changes apply to all copies of this object.')}</p>}
+      {mode !== 'move' && !lock && !axisSafe && <p className="numeric-transform-note">{t('Rotated selection: keep proportions to avoid shear.')}</p>}
       <div className="numeric-transform-axes" aria-hidden="true">
         {!mode && <span />}
         {AXES.map(a => <span key={a}>{a}</span>)}
@@ -160,7 +169,7 @@ export const NumericTransform: React.FC<{ object: PlateObject; instance: PlateIn
         <NumberBox key={a} id={`${idPrefix}-scale-${a.toLowerCase()}`} label={`${t('Scale')} ${a} (%)`} value={instance.scale[i] * 100} digits={1} onCommit={(v) => v > 0 && set({ scale: scaleTo(i, v / 100 / instance.scale[i]) })} />
       )))}
       {mode !== 'move' && row(t('Size'), 'mm', AXES.map((a, i) => (
-        <NumberBox key={a} id={`${idPrefix}-size-${a.toLowerCase()}`} label={`${t('Size')} ${a} (mm)`} value={size[i]} digits={2} disabled={!sizeReady} onCommit={(v) => sizeReady && v > 0 && size[i] > 0 && set({ scale: scaleTo(i, v / size[i]) })} />
+        <NumberBox key={a} id={`${idPrefix}-size-${a.toLowerCase()}`} label={`${t('Size')} ${a} (mm)`} value={size[i]} digits={2} disabled={!sizeReady} onCommit={(v) => sizeReady && v > 0 && size[i] > 0 && set({ scale: resizeTo(i, v / size[i]) })} />
       )))}
       {!mode && row(t('Mirror'), '', AXES.map((a, i) => (
         <button key={a} id={`${idPrefix}-mirror-${a.toLowerCase()}`} type="button" title={t('Mirror') + ' ' + a} onClick={() => volumeId !== null ? set({ mirror: replace(instance.mirror ?? [1, 1, 1], i, -(instance.mirror?.[i] ?? 1)) }) : void mirrorSelected(i as 0 | 1 | 2)}

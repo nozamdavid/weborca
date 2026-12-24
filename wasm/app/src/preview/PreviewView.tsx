@@ -9,7 +9,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useSy
 import { bindCanvasTouch } from '../components/canvasTouch';
 import { useAppStore } from '../store/appStore';
 import { usePrefsStore } from '../prefs/prefsStore';
-import { usePreviewStore } from './previewStore';
+import { pendingLoadSource, usePreviewStore } from './previewStore';
 import * as previewModule from './orcaPreviewModule';
 import { LayerSlider } from './LayerSlider';
 import { MoveSlider } from './MoveSlider';
@@ -67,6 +67,8 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
   const showGcodeWindow = usePreviewStore((s) => s.showGcodeWindow);
   const toggleGcodeWindow = usePreviewStore((s) => s.toggleGcodeWindowAction);
   const resetVersion = usePreviewStore((s) => s.resetVersion);
+  const viewerEpoch = usePreviewStore((s) => s.viewerEpoch);
+  const [contextLost, setContextLost] = useState(false);
 
   const observePerformance = useCallback((notify: () => void) => {
     let unsubscribe: (() => void) | undefined;
@@ -161,11 +163,35 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
     return () => {
       mounted = false;
       loadedGcodeRef.current = null;
-      usePreviewStore.getState().resetGcodeAction();
-      previewModule.disposePreview();
-      setInitialized(false);
+      usePreviewStore.getState().releaseViewerAction();
     };
-  }, [setInitialized, updateCanvasSize, mobile]);
+  }, [setInitialized, updateCanvasSize, mobile, viewerEpoch]);
+
+  // A lost WebGL context comes back empty, so the viewer is created again once it is restored.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onLost = (event: Event) => {
+      event.preventDefault(); // without this the context is never restored
+      setContextLost(true);
+    };
+    const onRestored = () => {
+      setContextLost(false);
+      usePreviewStore.getState().rebuildViewerAction();
+    };
+    canvas.addEventListener('webglcontextlost', onLost);
+    canvas.addEventListener('webglcontextrestored', onRestored);
+    return () => {
+      canvas.removeEventListener('webglcontextlost', onLost);
+      canvas.removeEventListener('webglcontextrestored', onRestored);
+      setContextLost(false); // the notice belongs to this canvas
+    };
+  }, [mobile]);
+
+  const contextNotice = contextLost && <div className="preview-context-lost ds-float" role="alert">
+    <span>{t('The 3D preview lost its graphics context. Reload the page if it does not return.')}</span>
+    <button type="button" className="ds-btn ds-btn--primary" onClick={() => window.location.reload()}>{t('Reload')}</button>
+  </div>;
 
   useEffect(() => {
     previewModule.setLowQuality(lowQuality);
@@ -209,6 +235,21 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
 
   // 2. Load G-code when slice result is available
   const shouldLoadGcode = !mobile || active;
+  const [retryLoad, setRetryLoad] = useState(0);
+  const cancelledLoads = usePreviewStore((s) => s.cancelledLoads); // the open file is loaded after each
+  const requestedGcodeRef = useRef<WeakRef<Uint8Array> | null>(null); // the last slice this view asked for
+  // A load that fails after the viewer started taking it leaves the viewer empty. Load the file that
+  // is still open again; if that fails too, its numbers go as well.
+  const reloadedRef = useRef<WeakRef<Uint8Array> | null>(null);
+  useEffect(() => usePreviewStore.subscribe((state, previous) => {
+    const gcode = useAppStore.getState().sliceResult?.gcode;
+    if (state.failedLoads === previous.failedLoads || !state.stats || !previewModule.isViewerEmpty()) return;
+    if (!gcode || reloadedRef.current?.deref() === gcode) state.clearToolpathsAction();
+    else {
+      reloadedRef.current = new WeakRef(gcode);
+      setRetryLoad((count) => count + 1);
+    }
+  }), []);
   useEffect(() => {
     const gcode = sliceResult?.gcode;
     if (!isInitialized || !gcode || isSlicing || !shouldLoadGcode) return;
@@ -235,11 +276,21 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
       markFrameReady();
       return () => { current = false; };
     }
+    // A pending load that this view did not start is an import: it brings the next toolpaths, and
+    // loading this slice now would cancel it. Come back to this slice only if the import fails.
+    const pending = pendingLoadSource();
+    if (pending && pending !== gcode && pending !== requestedGcodeRef.current?.deref()) {
+      return usePreviewStore.subscribe((state, previous) => {
+        if (state.failedLoads !== previous.failedLoads) setRetryLoad((count) => count + 1);
+      });
+    }
 
+    requestedGcodeRef.current = new WeakRef(gcode);
     loadGcodeBytes(gcode, 'print.gcode')
       .then((stats) => {
         if (!current || !previewModule.isGcodeLoaded(gcode)) return;
         loadedGcodeRef.current = new WeakRef(gcode);
+        reloadedRef.current = null;
         const elapsed = (performance.now() - tStart).toFixed(1);
         console.log(`[OrcaPreview] Loaded G-code in ${elapsed}ms:`, stats);
         if (mobile) resetCamera();
@@ -251,7 +302,7 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
         console.error('[OrcaPreview] Failed to load G-code data:', err);
       });
     return () => { current = false; };
-  }, [isInitialized, sliceResult, isSlicing, loadGcodeBytes, updateCanvasSize, mobile, resetCamera, shouldLoadGcode]);
+  }, [isInitialized, sliceResult, isSlicing, loadGcodeBytes, updateCanvasSize, mobile, resetCamera, shouldLoadGcode, retryLoad, cancelledLoads]);
 
   // 3. Resize listener
   useLayoutEffect(() => {
@@ -277,14 +328,18 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'c' || e.key === 'C') {
-        if (layersCount > 0) {
+        if (active && layersCount > 0 && !document.querySelector('[role="dialog"], [role="alertdialog"], .modal-backdrop')) {
           toggleGcodeWindow();
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [layersCount, toggleGcodeWindow]);
+  }, [active, layersCount, toggleGcodeWindow]);
+
+  // A hidden Preview may never see the release that ends a camera move.
+  const endCameraMoveRef = useRef<() => void>();
+  useEffect(() => { if (!active) endCameraMoveRef.current?.(); }, [active]);
 
   // 4. Mouse and pointer camera navigation (matching Prepare 3D view and desktop GLCanvas3D)
   useEffect(() => {
@@ -295,8 +350,12 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
     let dragButton = 0;
     let lastX = 0;
     let lastY = 0;
+    let wheelTimer: ReturnType<typeof setTimeout> | undefined;
+    const stopMoving = () => previewModule.setCameraMoving(false);
     const disposeTouch = bindCanvasTouch(canvas, {
+      end: stopMoving,
       move: (dx, dy, ratio, fingers) => {
+        previewModule.setCameraMoving(true);
         if (fingers === 1) previewModule.orbit(-dx, dy);
         else {
           previewModule.zoom((1 / ratio - 1) * 1000);
@@ -325,6 +384,7 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
       lastX = e.clientX;
       lastY = e.clientY;
 
+      previewModule.setCameraMoving(true);
       if (dragButton === 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         // Orbit: Left drag without Shift. The module's yaw runs opposite to the Prepare view and desktop
         // (dragging right turns the model to the right), so the horizontal delta is negated.
@@ -339,17 +399,35 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
     const onPointerUp = (e: PointerEvent) => {
       if (e.pointerType === 'touch') return;
       isDragging = false;
+      stopMoving();
       try {
         canvas.releasePointerCapture(e.pointerId);
       } catch (_) {}
     };
 
-    const onPointerCancel = () => {
+    // Ends a drag or wheel zoom that is being interrupted, so lighting returns.
+    const endMove = () => {
       isDragging = false;
+      clearTimeout(wheelTimer);
+      wheelTimer = undefined;
+      stopMoving();
     };
+    endCameraMoveRef.current = endMove;
+    const onVisibilityChange = () => { if (document.hidden) endMove(); };
+    // A finger that lifts or is cancelled is the touch binding's business: others may still be moving.
+    const onPointerLost = (e: PointerEvent) => { if (e.pointerType !== 'touch') endMove(); };
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      // A single notch stays fully lit; only a zoom that keeps going drops the lighting.
+      if (wheelTimer !== undefined) {
+        clearTimeout(wheelTimer);
+        previewModule.setCameraMoving(true);
+      }
+      wheelTimer = setTimeout(() => {
+        wheelTimer = undefined;
+        if (!isDragging) stopMoving();
+      }, 250);
       previewModule.zoom(e.deltaY);
       previewModule.requestRender();
     };
@@ -358,20 +436,25 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
     canvas.addEventListener('pointerup', onPointerUp);
-    canvas.addEventListener('pointercancel', onPointerCancel);
-    canvas.addEventListener('lostpointercapture', onPointerCancel);
-    window.addEventListener('blur', onPointerCancel);
+    canvas.addEventListener('pointercancel', onPointerLost);
+    canvas.addEventListener('lostpointercapture', onPointerLost);
+    canvas.addEventListener('webglcontextlost', endMove);
+    window.addEventListener('blur', endMove);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     canvas.addEventListener('wheel', onWheel, { passive: false });
 
     return () => {
       disposeTouch();
+      endMove();
       canvas.removeEventListener('contextmenu', onContextMenu);
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
-      canvas.removeEventListener('pointercancel', onPointerCancel);
-      canvas.removeEventListener('lostpointercapture', onPointerCancel);
-      window.removeEventListener('blur', onPointerCancel);
+      canvas.removeEventListener('pointercancel', onPointerLost);
+      canvas.removeEventListener('lostpointercapture', onPointerLost);
+      canvas.removeEventListener('webglcontextlost', endMove);
+      window.removeEventListener('blur', endMove);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       canvas.removeEventListener('wheel', onWheel);
     };
   }, [mobile]);
@@ -380,7 +463,7 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
     <MobilePreview active={active} loading={isLoadingModule} error={initError} resetCamera={resetCamera} canvas={
       <><canvas id="canvas" data-testid="preview-canvas" aria-label={t('G-code toolpaths')} ref={canvasRef}
         style={{ width: '100%', height: '100%', display: 'block', outline: 'none', visibility: bedReady || layersCount > 0 ? 'visible' : 'hidden', cursor: 'grab', touchAction: 'none' }} />
-      {performanceOverlay}</>
+      {performanceOverlay}{contextNotice}</>
     } />
     <CustomGcodeDialog />
   </div>;
@@ -416,6 +499,7 @@ export const PreviewView: React.FC<{ active?: boolean }> = ({ active = true }) =
       />
 
       {performanceOverlay}
+      {contextNotice}
 
       {/* Floating Toolbar Controls (Top Center) */}
       <div

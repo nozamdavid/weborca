@@ -101,10 +101,6 @@ export interface OctoEverywhereStartOptions {
   Storage?: string; Plate?: number; UseAms?: boolean; AmsMapping?: number[]; FlowCali?: boolean; Timelapse?: boolean;
   BedLeveling?: boolean; VibrationCali?: boolean; LayerInspect?: boolean;
 }
-export interface OctoEverywherePauseOptions {
-  SmartPause?: boolean; DisableHotend?: boolean; DisableBed?: boolean; ZLiftMm?: number; RetractFilamentMm?: number;
-  SuppressNotification?: boolean; ShowSmartPausePopup?: boolean;
-}
 export interface OctoEverywhereGadget { State: 0 | 1 | 2 | 3 | 4; Status?: string; StatusColor?: 'g' | 'y' | 'r' | 'w'; Rating?: number }
 export interface OctoEverywhereLiveOptions { ExpirationHours?: number; EndWhenCurrentPrintIsComplete?: boolean }
 export interface OctoEverywhereLiveLink { LiveId: string; Url: string; ShortUrl: string }

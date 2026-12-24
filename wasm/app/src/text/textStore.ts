@@ -9,16 +9,22 @@ import {
   updateText as apiUpdateText,
   getText as apiGetText,
   ensureFontLoaded,
-  resolveAssetUrl,
+  fetchFont,
   getCachedFont
 } from './textApi';
-import { getEngine } from '../engine/orcaEngine';
+import { getEngine, useEngineStatus } from '../engine/orcaEngine';
+import { captureSettings, returnToCurrentStep, useHistoryStore } from '../history/historyStore';
+import { translate } from '../i18n';
+import { useObjectListStore } from '../objectlist/objectListStore';
+import { usePlateStore } from '../plate/plateStore';
+import { usePlatesStore } from '../plates/platesStore';
+import { useAppStore } from '../store/appStore';
+import { setOpenEdit, trackChange } from '../store/changes';
 import type {
   FontItem,
   TextVolumeType,
   TextAlignment,
   TextResult,
-  AddTextParams,
   UpdateTextParams
 } from './types';
 
@@ -53,8 +59,27 @@ export const DEFAULT_FONTS: FontItem[] = [
   }
 ];
 
-let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-let operationSeq = 0;
+/** One opening of the panel. Its engine work takes turns with all other edits, in the queue of the undo history. */
+interface TextSession {
+  /** Set as soon as the panel closes. After that the model gets no more live edits, and the panel no more replies. */
+  canceled: boolean;
+  /** The text without the live edits. Undefined until it has been read or added. */
+  original?: UpdateTextParams;
+  /** Its font. Undefined when it came from a file that this browser does not have. */
+  font?: FontItem;
+  /** The live edit that is in the model, or may be: it is noted before it is sent. */
+  live?: UpdateTextParams;
+  /** Counts the edits in the panel, to notice one that was made while the engine was busy. */
+  edits: number;
+  /** Set from the first live edit until the text is applied or taken back. Ends the pending change. */
+  settled?: () => void;
+  /** The Add or Apply on its way, with the number of the edit it holds. Later edits wait for it. */
+  applying?: { edits: number; result: Promise<TextResult | null> };
+  /** The operations that are waiting or running. */
+  running: number;
+  timer?: ReturnType<typeof setTimeout>;
+}
+let session: TextSession = { canceled: true, edits: 0, running: 0 };
 
 export interface TextStoreState {
   // Panel visibility & targets
@@ -77,10 +102,7 @@ export interface TextStoreState {
   position: [number, number, number] | null;
   normal: [number, number, number] | null;
   rotation: number;
-
-  // Mutation tracking & rollback
-  initialConfig: UpdateTextParams | null;
-  hasDispatchedMutation: boolean;
+  rotationEdited: boolean; // sending a rotation rebuilds the placement, so only an edited one is sent
 
   // Status & font cache
   fonts: FontItem[];
@@ -91,19 +113,12 @@ export interface TextStoreState {
   lastResult: TextResult | null;
 
   // Actions
-  setIsOpen: (isOpen: boolean) => void;
   openForAdd: (
     objectId?: number | null,
     placement?: { position?: [number, number, number]; normal?: [number, number, number] }
   ) => void;
   openForEdit: (objectId: number, volumeId: number) => Promise<void>;
   close: () => Promise<void>;
-  setTargetObject: (objectId: number | null) => void;
-  setTargetVolume: (volumeId: number | null) => void;
-  setPlacement: (
-    position: [number, number, number] | null,
-    normal?: [number, number, number] | null
-  ) => void;
 
   // Font actions
   loadFonts: () => Promise<void>;
@@ -132,6 +147,152 @@ export interface TextStoreState {
   debouncedUpdateText: () => void;
 }
 
+/** Shows the objects as they are in the engine now. */
+async function refreshObjects(): Promise<void> {
+  await usePlateStore.getState().refreshObjects();
+  await useObjectListStore.getState().refreshTree();
+}
+
+/** The objects are being replaced, and with them the numbers the panel would work on. */
+const isReplacingObjects = () => useAppStore.getState().isModelLoading || useHistoryStore.getState().isRestoring;
+
+/** Takes back what was typed in the panel so far, and starts a session for the next text. */
+function startSession(): TextSession {
+  void useTextStore.getState().close();
+  session = { canceled: false, edits: 0, running: 0 };
+  return session;
+}
+
+/** Writes to the panel, unless it was closed or shows another text by now. */
+function show(current: TextSession, state: Partial<TextStoreState>): void {
+  if (!current.canceled) useTextStore.setState(state);
+}
+
+/** What the panel shows for a text in the model. Without its font, the user has to pick one. */
+const shownText = (original: UpdateTextParams, font: FontItem | undefined): Partial<TextStoreState> => ({
+  text: original.text ?? 'Text',
+  selectedFont: font ?? null,
+  fontMissingName: font ? null : original.fontName ?? null,
+  size: original.size ?? 10.0,
+  depth: original.depth ?? 1.0,
+  charGap: original.charGap ?? 0,
+  lineGap: original.lineGap ?? 0,
+  boldness: original.boldness ?? 0.0,
+  skew: original.skew ?? 0.0,
+  align: (original.align as TextAlignment) ?? { horizontal: 'center', vertical: 'center' },
+  useSurface: original.useSurface ?? false,
+  rotation: original.rotation ?? 0.0
+});
+
+const messageOf = (err: unknown) => err instanceof Error ? err.message : String(err);
+
+/** Shows the panel as busy while `work` is waiting or running. */
+async function whileBusy<T>(current: TextSession, work: Promise<T>): Promise<T> {
+  current.running++;
+  show(current, { isLoading: true });
+  try {
+    return await work;
+  } finally {
+    current.running--;
+    show(current, { isLoading: current.running > 0 });
+  }
+}
+
+/** Runs `change` once all earlier edits are done. It becomes an undo step when it returns true. */
+const takeTurn = (current: TextSession, description: string, change: () => Promise<boolean>) =>
+  // `startLive` and `addText` drop the slice as they start.
+  whileBusy(current, useHistoryStore.getState().edit(description, change, { keepSlice: true, openEdit: true }));
+
+/** Notes `work` as the Add or Apply of the text as it is now. */
+function applyNow(current: TextSession, work: Promise<TextResult | null>): Promise<TextResult | null> {
+  const applying = { edits: current.edits, result: whileBusy(current, work).finally(() => {
+    if (current.applying === applying) current.applying = undefined;
+  }) };
+  current.applying = applying;
+  return applying.result;
+}
+
+/** Notes an edit in the panel. From the first one on, slicing, saving and the backup wait for the text. */
+function startLive(current: TextSession): void {
+  current.edits++;
+  if (current.settled) return;
+  useAppStore.getState().invalidateSlicePreview();
+  void trackChange(new Promise<void>(resolve => { current.settled = resolve; }));
+}
+
+/** The model holds what the panel showed at `edits`. Anything typed since goes on as a live edit. */
+function endLive(current: TextSession, edits: number): void {
+  if (current.edits !== edits) return;
+  current.settled?.();
+  current.settled = undefined;
+}
+
+/** Whether a live edit could be taken back. Without the font of the original it could not, so the model waits for an Apply. */
+async function canPreview({ original, font }: TextSession): Promise<boolean> {
+  if (original && font && !original.fontData) {
+    const loaded = await ensureFontLoaded(font).catch(() => undefined);
+    if (loaded) Object.assign(original, { fontPath: loaded.memfsPath, fontData: loaded.fontData });
+  }
+  return !!original?.fontData;
+}
+
+/** The engine may have done the work, but its reply did not arrive. */
+const isUncertain = (err: unknown) => err instanceof Error && err.name === 'LostReplyError';
+
+/**
+ * Loads the last undo step again, when it is not clear which text the model has. Its objects get new numbers, so
+ * the panel closes, and an error it shows moves to the banner. Only called in a turn.
+ */
+async function reloadStep(problem: string): Promise<void> {
+  if (useEngineStatus.getState().stopped) return;
+  const { error, close } = useTextStore.getState();
+  void close();
+  await returnToCurrentStep(captureSettings(), false);
+  if (useHistoryStore.getState().outOfStep) useAppStore.setState({ engineError: translate('Undo failed: {{problem}}', { problem }) });
+  else if (error) useAppStore.setState({ engineError: translate(error) });
+}
+
+/** Takes the live edits back out of the model. */
+async function rollBack(current: TextSession): Promise<void> {
+  clearTimeout(current.timer);
+  const { edits } = current;
+  // A stopped engine has lost the model, and the edit with it.
+  if (useEngineStatus.getState().stopped) return endLive(current, edits);
+  await takeTurn(current, 'Update 3D text', async () => {
+    const { original, live } = current;
+    if (original && live) {
+      const { rotation, ...params } = original;
+      try {
+        if (!original.fontData) throw new Error(`The font "${original.fontName}" is missing`);
+        await apiUpdateText(live.rotation === undefined ? params : { ...params, rotation });
+        await refreshObjects();
+      } catch (err) {
+        await reloadStep(messageOf(err));
+      }
+      current.live = undefined;
+    }
+    endLive(current, edits);
+    return false;
+  });
+}
+
+/** Applies the text being typed, so that a slice or an export has what the user sees. Takes it back when that fails. */
+async function settleText(): Promise<void> {
+  while (session.settled) {
+    const current = session;
+    const { edits } = current;
+    if (!current.canceled) await useTextStore.getState().updateText(true);
+    if (current.settled && current.edits === edits) await rollBack(current);
+  }
+}
+/** Shared by all that wait, so that they go on in the order they came. */
+let settling: Promise<void> | undefined;
+
+setOpenEdit({
+  settle: () => settling ??= session.settled && settleText().finally(() => { settling = undefined; }),
+  cancel: () => useTextStore.getState().close()
+});
+
 export const useTextStore = create<TextStoreState>((set, get) => ({
   isOpen: false,
   targetObjectId: null,
@@ -151,9 +312,7 @@ export const useTextStore = create<TextStoreState>((set, get) => ({
   position: null,
   normal: null,
   rotation: 0.0,
-
-  initialConfig: null,
-  hasDispatchedMutation: false,
+  rotationEdited: false,
 
   fonts: DEFAULT_FONTS,
   isFontsLoaded: false,
@@ -162,43 +321,31 @@ export const useTextStore = create<TextStoreState>((set, get) => ({
   fontMissingName: null,
   lastResult: null,
 
-  setIsOpen: (isOpen: boolean) => {
-    if (!isOpen) {
-      void get().close();
-    } else {
-      set({ isOpen: true });
-    }
-  },
-
   openForAdd: (objectId = null, placement) => {
-    operationSeq++;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
+    if (isReplacingObjects()) return;
+    startSession();
     const isNew = objectId === null;
     set({
       isOpen: true,
       targetObjectId: objectId,
       targetVolumeId: null,
+      selectedFont: get().selectedFont ?? get().fonts[0],
+      fontMissingName: null,
       volumeType: isNew ? 'new_object' : 'part',
       useSurface: false,
       position: placement?.position ?? null,
       normal: placement?.normal ?? [0, 0, 1],
       rotation: 0.0,
-      initialConfig: null,
-      hasDispatchedMutation: false,
+      rotationEdited: false,
+      lastResult: null,
       error: null
     });
     void get().loadFonts();
   },
 
   openForEdit: async (objectId: number, volumeId: number) => {
-    const opId = ++operationSeq;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
+    if (isReplacingObjects()) return;
+    const current = startSession();
     set({
       isOpen: true,
       targetObjectId: objectId,
@@ -206,144 +353,57 @@ export const useTextStore = create<TextStoreState>((set, get) => ({
       position: null, // Reset position so transformation is preserved unless re-placed!
       normal: null,
       rotation: 0.0,
-      initialConfig: null,
-      hasDispatchedMutation: false,
+      rotationEdited: false,
+      lastResult: null,
       error: null
     });
     await get().loadFonts();
-    if (opId !== operationSeq || !get().isOpen) return;
-    await get().loadText(objectId, volumeId);
+    // The same text may still be on its way back to what it was before, so reading it takes a turn as well.
+    await takeTurn(current, 'Edit 3D text', async () => {
+      if (!current.canceled) await get().loadText(objectId, volumeId);
+      return false;
+    });
   },
 
   close: async () => {
-    operationSeq++;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
-    const state = get();
-    // Roll back already dispatched model mutations if user closes without committing
-    if (state.hasDispatchedMutation && state.initialConfig) {
-      try {
-        let rollbackConfig: UpdateTextParams = { ...state.initialConfig };
-        if (!rollbackConfig.fontData) {
-          const font =
-            state.selectedFont ||
-            state.fonts.find((f) => f.name.toLowerCase() === (rollbackConfig.fontName || '').toLowerCase()) ||
-            state.fonts[0];
-          if (font) {
-            const loaded = await ensureFontLoaded(font);
-            rollbackConfig.fontData = loaded.fontData;
-            rollbackConfig.fontPath = loaded.memfsPath;
-          }
-        }
-        await apiUpdateText(rollbackConfig);
-        const { usePlateStore } = await import('../plate/plateStore');
-        const plate = usePlateStore.getState();
-        plate.meshCache.delete(state.initialConfig.objectId);
-        usePlateStore.setState({ meshCache: new Map(plate.meshCache) });
-        await plate.refreshObjects();
-        const { useObjectListStore } = await import("../objectlist/objectListStore");
-        await useObjectListStore.getState().refreshTree();
-      } catch (_) {}
-    }
-    set({
-      isOpen: false,
-      isLoading: false,
-      error: null,
-      position: null,
-      normal: null,
-      hasDispatchedMutation: false,
-      initialConfig: null
-    });
-  },
-
-  setTargetObject: (objectId: number | null) => {
-    operationSeq++;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
-    set((state) => {
-      const isUnattached = objectId === null;
-      const nextVolumeType = isUnattached ? 'new_object' : state.volumeType === 'new_object' ? 'part' : state.volumeType;
-      const nextUseSurface = isUnattached ? false : state.useSurface;
-      let nextError = state.error;
-      if (isUnattached && state.useSurface) {
-        nextError = 'Select a model on the build plate to wrap text onto its surface.';
-      }
-      return {
-        targetObjectId: objectId,
-        volumeType: nextVolumeType,
-        useSurface: nextUseSurface,
-        error: nextError
-      };
-    });
-  },
-  setTargetVolume: (volumeId: number | null) => {
-    operationSeq++;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
-    set({ targetVolumeId: volumeId });
-  },
-
-  setPlacement: (pos, norm = [0, 0, 1]) => {
-    set({ position: pos, normal: norm ?? [0, 0, 1] });
+    const current = session;
+    current.canceled = true;
+    set({ isOpen: false, isLoading: false, error: null, position: null, normal: null });
+    // An Apply that is waiting for its turn stands. A text that is still being added is taken out again.
+    if (current.settled || current.running) await rollBack(current);
   },
 
   loadFonts: async () => {
-    try {
-      const manifestUrl = resolveAssetUrl("/fonts/manifest.json");
-      const resp = await fetch(manifestUrl);
-      if (resp.ok) {
-        const manifestFonts: FontItem[] = await resp.json();
-        set((state) => {
-          const customFonts = state.fonts.filter((f) => f.id.startsWith('custom-'));
-          const combined = [...manifestFonts, ...customFonts];
-          const selected = state.selectedFont
-            ? combined.find((f) => f.id === state.selectedFont?.id) || combined[0]
-            : combined[0];
-          return { fonts: combined, selectedFont: selected, isFontsLoaded: true };
-        });
-      } else {
-        set({ fonts: DEFAULT_FONTS, selectedFont: DEFAULT_FONTS[0], isFontsLoaded: true });
-      }
-    } catch (_) {
-      set({ fonts: DEFAULT_FONTS, selectedFont: DEFAULT_FONTS[0], isFontsLoaded: true });
-    }
+    const listed: FontItem[] = await fetchFont('/fonts/manifest.json').then(resp => resp.json()).catch(() => DEFAULT_FONTS);
+    set(({ fonts, selectedFont, fontMissingName }) => {
+      // Those without a URL came from a file or from the project.
+      const all = [...listed, ...fonts.filter(font => !font.url)];
+      // Another font takes the place of a missing one only when the user picks it.
+      const selected = all.find(font => font.id === selectedFont?.id) ?? (fontMissingName ? null : all[0]);
+      return { fonts: all, selectedFont: selected, isFontsLoaded: true };
+    });
   },
 
   loadCustomFontFile: async (file: File) => {
-    const buffer = await file.arrayBuffer();
-    const bytes = new Uint8Array(buffer);
-    const fontName = file.name.replace(/\.(ttf|otf|ttc)$/i, '');
+    const current = session;
     const customFont: FontItem = {
       id: `custom-${Date.now()}-${file.name}`,
-      name: fontName,
+      name: file.name.replace(/\.(ttf|otf|ttc)$/i, ''),
       fileName: file.name,
       url: '',
-      bytes
+      bytes: new Uint8Array(await file.arrayBuffer())
     };
-
-    await ensureFontLoaded(customFont);
-
-    set((state) => ({
-      fonts: [...state.fonts, customFont],
-      selectedFont: customFont,
-      fontMissingName: null,
-      error: null
-    }));
-
-    get().debouncedUpdateText();
+    set((state) => ({ fonts: [...state.fonts, customFont] }));
+    // It was picked for the text that was open then.
+    if (current === session && !current.canceled) await get().setFont(customFont);
     return customFont;
   },
 
   setFont: async (font: FontItem) => {
     set({ selectedFont: font, fontMissingName: null, error: null });
-    await ensureFontLoaded(font);
     get().debouncedUpdateText();
+    // Only to have it early. What uses the font reports a failure.
+    await ensureFontLoaded(font).catch(() => {});
   },
 
   setText: (text: string) => {
@@ -414,7 +474,7 @@ export const useTextStore = create<TextStoreState>((set, get) => ({
     });
   },
   setRotation: (rotation: number) => {
-    set({ rotation });
+    set({ rotation, rotationEdited: true });
     get().debouncedUpdateText();
   },
 
@@ -423,50 +483,10 @@ export const useTextStore = create<TextStoreState>((set, get) => ({
   },
 
   resetParams: async () => {
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
-    const state = get();
-    if (state.targetVolumeId !== null && state.initialConfig) {
-      // Revert live uncommitted edits back to initial configuration
-      try {
-        let rollbackConfig: UpdateTextParams = { ...state.initialConfig };
-        if (!rollbackConfig.fontData) {
-          const font =
-            state.selectedFont ||
-            state.fonts.find((f) => f.name.toLowerCase() === (rollbackConfig.fontName || '').toLowerCase()) ||
-            state.fonts[0];
-          if (font) {
-            const loaded = await ensureFontLoaded(font);
-            rollbackConfig.fontData = loaded.fontData;
-            rollbackConfig.fontPath = loaded.memfsPath;
-          }
-        }
-        await apiUpdateText(rollbackConfig);
-        const { usePlateStore } = await import('../plate/plateStore');
-        const plate = usePlateStore.getState();
-        plate.meshCache.delete(state.initialConfig.objectId);
-        usePlateStore.setState({ meshCache: new Map(plate.meshCache) });
-        await plate.refreshObjects();
-        const { useObjectListStore } = await import("../objectlist/objectListStore");
-        await useObjectListStore.getState().refreshTree();
-      } catch (_) {}
-
-      set({
-        text: state.initialConfig.text ?? 'Text',
-        size: state.initialConfig.size ?? 10.0,
-        depth: state.initialConfig.depth ?? 1.0,
-        charGap: state.initialConfig.charGap ?? 0,
-        lineGap: state.initialConfig.lineGap ?? 0,
-        boldness: state.initialConfig.boldness ?? 0.0,
-        skew: state.initialConfig.skew ?? 0.0,
-        align: (state.initialConfig.align as TextAlignment) ?? { horizontal: 'center', vertical: 'center' },
-        useSurface: state.initialConfig.useSurface ?? false,
-        rotation: state.initialConfig.rotation ?? 0.0,
-        hasDispatchedMutation: false,
-        error: null
-      });
+    if (session.original) {
+      // Shown at once, so that nothing typed from here on is lost.
+      set({ ...shownText(session.original, session.font), rotationEdited: false, lastResult: null, error: null });
+      await rollBack(session);
       return;
     }
 
@@ -487,12 +507,9 @@ export const useTextStore = create<TextStoreState>((set, get) => ({
   },
 
   loadText: async (objectId: number, volumeId: number) => {
-    const opId = ++operationSeq;
+    const current = session;
     try {
-      set({ isLoading: true, error: null });
       const info = await apiGetText({ objectId, volumeId });
-
-      if (opId !== operationSeq || !get().isOpen) return;
 
       const isEmbedded = info.fontPath === '<embedded_font>' || (!info.fontPath && !info.fontName);
       let matchedFont = get().fonts.find(
@@ -517,24 +534,15 @@ export const useTextStore = create<TextStoreState>((set, get) => ({
         set((s) => ({ fonts: [...s.fonts, matchedFont!] }));
       }
 
-      const hasFontBytes = !!(matchedFont?.bytes || cachedBytes || (matchedFont?.url && !matchedFont.url.startsWith('<')));
-      const isCustomMissing = (isEmbedded || (!matchedFont && !info.fontPath.startsWith('/fonts/'))) && !hasFontBytes;
-      let fontData: string | undefined;
-      let memfsPath: string | undefined;
-
-      if (matchedFont && !isCustomMissing) {
-        const loaded = await ensureFontLoaded(matchedFont);
-        fontData = loaded.fontData;
-        memfsPath = loaded.memfsPath;
-      }
-      if (opId !== operationSeq || !get().isOpen) return;
-      const initialConfig: UpdateTextParams = {
+      if (current.canceled) return;
+      current.font = matchedFont;
+      // The bytes of the font follow with the first live edit.
+      current.original = {
         objectId: info.objectId,
         volumeId: info.volumeId,
         text: info.text,
         fontName: info.fontName,
-        fontPath: memfsPath || (isEmbedded ? undefined : info.fontPath),
-        fontData,
+        fontPath: isEmbedded ? undefined : info.fontPath,
         size: info.size,
         depth: info.depth,
         charGap: info.charGap ?? 0,
@@ -546,345 +554,187 @@ export const useTextStore = create<TextStoreState>((set, get) => ({
         rotation: info.rotation ?? 0.0
       };
 
-      set({
-        targetObjectId: info.objectId,
-        targetVolumeId: info.volumeId,
-        text: info.text,
-        selectedFont: isCustomMissing ? null : (matchedFont || null),
-        fontMissingName: isCustomMissing ? info.fontName : null,
-        size: info.size,
-        depth: info.depth,
-        charGap: info.charGap ?? 0,
-        lineGap: info.lineGap ?? 0,
-        boldness: info.boldness ?? 0.0,
-        skew: info.skew ?? 0.0,
-        align: info.align || { horizontal: 'center', vertical: 'center' },
-        useSurface: info.useSurface ?? false,
-        rotation: info.rotation ?? 0.0,
-        initialConfig,
-        hasDispatchedMutation: false,
-        isLoading: false
-      });
+      set({ targetObjectId: info.objectId, targetVolumeId: info.volumeId, ...shownText(current.original, matchedFont) });
     } catch (err: any) {
-      if (opId !== operationSeq || !get().isOpen) return;
-      set({
-        error: err?.message || `Failed to read text configuration for volume ${volumeId}`,
-        isLoading: false
-      });
+      show(current, { error: err?.message || `Failed to read text configuration for volume ${volumeId}` });
     }
   },
 
   addText: async () => {
-    // Check if history is actively restoring
-    try {
-      const { useHistoryStore } = await import('../history/historyStore');
-      if (useHistoryStore.getState().isRestoring) return null;
-    } catch (_) {}
-
-    const opId = ++operationSeq;
+    const current = session;
+    if (current.canceled) return null;
     const state = get();
-    if (!state.selectedFont) {
-      await get().loadFonts();
-    }
-    const font = get().selectedFont || get().fonts[0];
+    const font = state.selectedFont || state.fonts[0];
     if (!font) {
       set({ error: 'No font selected or available' });
       return null;
     }
 
-    set({ isLoading: true, error: null });
-
-    try {
-      const { memfsPath, fontData } = await ensureFontLoaded(font);
-
-      const targetObjId = state.targetObjectId;
-      const isNewObject = targetObjId === null || state.volumeType === 'new_object';
-      const actualVolumeType: TextVolumeType = isNewObject ? 'new_object' : state.volumeType;
-
-      if (state.useSurface && (targetObjId === null || actualVolumeType === 'new_object')) {
-        set({
-          error: 'Select a model on the build plate to wrap text onto its surface.',
-          isLoading: false
-        });
-        return null;
-      }
-
-      const params: AddTextParams = {
-        objectId: !isNewObject && targetObjId !== null ? targetObjId : undefined,
-        volumeType: actualVolumeType,
-        text: state.text,
-        fontName: font.name,
-        fontPath: memfsPath,
-        fontData,
-        size: state.size,
-        depth: state.depth,
-        charGap: state.charGap,
-        lineGap: state.lineGap,
-        boldness: state.boldness,
-        skew: state.skew,
-        align: state.align,
-        useSurface: state.useSurface,
-        position: state.position ?? undefined,
-        normal: state.normal ?? undefined,
-        rotation: state.rotation
-      };
-
-      const result = await apiAddText(params);
-
-      if (opId !== operationSeq || !get().isOpen) {
-        // Stale UI guard cancellation: delete created object if user closed or canceled in flight
-        if (isNewObject && result?.objectId) {
-          try {
-            const engine = await getEngine();
-            if (typeof (engine as any).deleteObject === 'function') {
-              await (engine as any).deleteObject(result.objectId);
-            } else {
-              await engine.call('deleteObject', { objectId: result.objectId });
-            }
-          } catch (_) {}
-        }
-        return result;
-      }
-
-      set({
-        isLoading: false,
-        lastResult: result,
-        targetObjectId: result.objectId,
-        targetVolumeId: result.volumeId,
-        hasDispatchedMutation: false,
-        initialConfig: {
-          objectId: result.objectId,
-          volumeId: result.volumeId,
-          text: params.text,
-          fontName: params.fontName,
-          fontPath: params.fontPath,
-          fontData: params.fontData,
-          size: params.size,
-          depth: params.depth,
-          charGap: params.charGap,
-          lineGap: params.lineGap,
-          boldness: params.boldness,
-          skew: params.skew,
-          align: params.align,
-          useSurface: params.useSurface,
-          rotation: params.rotation
-        }
-      });
-
-      // Invalidate mesh cache in plate store for affected object(s)
-      try {
-        const { usePlateStore } = await import('../plate/plateStore');
-        const plateStore = usePlateStore.getState();
-        const affectedIds = new Set<number>();
-        if (targetObjId !== null) affectedIds.add(targetObjId);
-        if (result?.objectId !== undefined && result.objectId !== null) affectedIds.add(result.objectId);
-        for (const id of affectedIds) {
-          plateStore.meshCache.delete(id);
-        }
-        usePlateStore.setState({ meshCache: new Map(plateStore.meshCache) });
-        await plateStore.refreshObjects();
-      } catch (_) {}
-
-      try {
-        const { useObjectListStore } = await import('../objectlist/objectListStore');
-        await useObjectListStore.getState().refreshTree();
-      } catch (_) {}
-
-      try {
-        const { useHistoryStore } = await import('../history/historyStore');
-        await useHistoryStore.getState().commitTransaction('Add 3D text');
-      } catch (_) {}
-
-      return result;
-    } catch (err: any) {
-      if (opId !== operationSeq) return null;
-      set({
-        error: err?.message || 'Failed to generate 3D embossed text',
-        isLoading: false
-      });
+    const targetObjId = state.targetObjectId;
+    const isNewObject = targetObjId === null || state.volumeType === 'new_object';
+    if (state.useSurface && isNewObject) {
+      set({ error: 'Select a model on the build plate to wrap text onto its surface.' });
       return null;
     }
+
+    set({ error: null });
+    useAppStore.getState().invalidateSlicePreview();
+    const add = async (): Promise<TextResult | null> => {
+      let added: TextResult | undefined;
+      try {
+        // Before the turn, so that no other edit waits for the download.
+        const { memfsPath, fontData } = await ensureFontLoaded(font);
+        await takeTurn(current, 'Add 3D text', async () => {
+          if (current.canceled) return false;
+          const text = {
+            text: state.text,
+            fontName: font.name,
+            fontPath: memfsPath,
+            fontData,
+            size: state.size,
+            depth: state.depth,
+            charGap: state.charGap,
+            lineGap: state.lineGap,
+            boldness: state.boldness,
+            skew: state.skew,
+            align: state.align,
+            useSurface: state.useSurface,
+            rotation: state.rotation
+          };
+          try {
+            added = await apiAddText({
+              ...text,
+              objectId: isNewObject ? undefined : targetObjId,
+              volumeType: isNewObject ? 'new_object' : state.volumeType,
+              position: state.position ?? undefined,
+              normal: state.normal ?? undefined,
+              plateIndex: usePlatesStore.getState().activePlateIndex
+            });
+            const { objectId, volumeId } = added;
+            const { canceled } = current;
+            if (canceled) {
+              // Closed while the engine was adding it, so it is taken out again.
+              const engine = await getEngine();
+              await (isNewObject ? engine.deleteObject(objectId) : engine.call('deleteVolume', { objectId, volumeId }));
+            }
+            await refreshObjects();
+            if (canceled) return false;
+            current.original = { ...text, objectId, volumeId };
+            current.font = font;
+            show(current, { lastResult: added, targetObjectId: objectId, targetVolumeId: volumeId });
+            return true;
+          } catch (err) {
+            show(current, { error: messageOf(err) });
+            if (added || isUncertain(err)) await reloadStep(messageOf(err));
+            throw err;
+          }
+        });
+      } catch (err) {
+        show(current, { error: messageOf(err) });
+      }
+      if (current.original) return added ?? null;
+      // What was typed meanwhile has no text to go into.
+      endLive(current, current.edits);
+      return null;
+    };
+    return applyNow(current, add());
   },
 
   updateText: async (commitHistory = false) => {
-    // Check if history is actively restoring
-    try {
-      const { useHistoryStore } = await import('../history/historyStore');
-      if (useHistoryStore.getState().isRestoring) return null;
-    } catch (_) {}
-
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
-
+    const current = session;
+    const { applying } = current;
+    clearTimeout(current.timer);
+    if (current.canceled || !(current.original || applying)) return null;
+    // One edit is one undo step, also when a save comes during its Apply.
+    if (commitHistory && applying?.edits === current.edits) return applying.result;
     const state = get();
-    if (state.targetObjectId === null || state.targetVolumeId === null) {
-      return null;
-    }
     if (state.fontMissingName && !state.selectedFont) {
       set({ error: `Please reselect font "${state.fontMissingName}" before updating.` });
       return null;
     }
 
-    const opId = ++operationSeq;
-    const targetObjId = state.targetObjectId;
-    const targetVolId = state.targetVolumeId;
-
-    if (state.useSurface && targetObjId === null) {
-      set({
-        error: 'Select a model on the build plate to wrap text onto its surface.',
-        isLoading: false
-      });
-      return null;
-    }
-
+    if (!current.settled) startLive(current);
+    const { edits, settled } = current;
     const font = state.selectedFont || state.fonts[0];
-    set({ isLoading: true, error: null });
+    // A live edit gives way to a later one and to a closed panel. An Apply stands unless its text was taken back first.
+    const isObsolete = () => current.settled !== settled || (!commitHistory && (current.canceled || current.edits !== edits));
 
-    try {
-      let memfsPath: string | undefined;
-      let fontData: string | undefined;
-      if (font) {
-        const loaded = await ensureFontLoaded(font);
-        memfsPath = loaded.memfsPath;
-        fontData = loaded.fontData;
-      }
+    set({ error: null });
+    const update = async (): Promise<TextResult | null> => {
+      let result: TextResult | null = null;
+      try {
+        // A text that is still being added brings its numbers.
+        await applying?.result;
+        // Before the turn, so that no other edit waits for the download.
+        const { memfsPath, fontData } = await ensureFontLoaded(font);
+        if (!commitHistory && !await canPreview(current)) return null;
+        await takeTurn(current, 'Update 3D text', async () => {
+          const { original, live } = current;
+          if (!original || isObsolete()) return false;
 
-      const params: UpdateTextParams = {
-        objectId: targetObjId,
-        volumeId: targetVolId,
-        text: state.text,
-        fontName: font?.name,
-        fontPath: memfsPath,
-        fontData,
-        size: state.size,
-        depth: state.depth,
-        charGap: state.charGap,
-        lineGap: state.lineGap,
-        boldness: state.boldness,
-        skew: state.skew,
-        align: state.align,
-        useSurface: state.useSurface
-      };
+          const params: UpdateTextParams = {
+            objectId: original.objectId,
+            volumeId: original.volumeId,
+            text: state.text,
+            fontName: font.name,
+            fontPath: memfsPath,
+            fontData,
+            size: state.size,
+            depth: state.depth,
+            charGap: state.charGap,
+            lineGap: state.lineGap,
+            boldness: state.boldness,
+            skew: state.skew,
+            align: state.align,
+            useSurface: state.useSurface
+          };
+          if (state.position !== null) {
+            params.position = state.position;
+            params.normal = state.normal ?? undefined;
+          }
+          if (state.rotationEdited || state.position !== null) {
+            params.rotation = state.rotation;
+          }
 
-      if (state.position !== null) {
-        params.position = state.position;
-        params.normal = state.normal ?? undefined;
-      }
-      // Preserve and propagate rotation even when position is omitted
-      if (state.rotation !== 0 || state.position !== null) {
-        params.rotation = state.rotation;
-      }
-
-      const result = await apiUpdateText(params);
-
-      if (
-        opId !== operationSeq ||
-        !get().isOpen ||
-        get().targetObjectId !== targetObjId ||
-        get().targetVolumeId !== targetVolId
-      ) {
-        // Dispatched mutation is stale: rollback to initial configuration if still uncommitted
-        const current = get();
-        if (current.hasDispatchedMutation && current.initialConfig && current.targetVolumeId === targetVolId) {
+          current.live = params;
           try {
-            await apiUpdateText(current.initialConfig);
-          } catch (_) {}
-        }
-        return result;
-      }
-
-      set({
-        isLoading: false,
-        lastResult: result,
-        hasDispatchedMutation: !commitHistory
-      });
-
-      // Invalidate mesh cache in plate store for modified object
-      try {
-        const { usePlateStore } = await import('../plate/plateStore');
-        const plateStore = usePlateStore.getState();
-        plateStore.meshCache.delete(targetObjId);
-        usePlateStore.setState({ meshCache: new Map(plateStore.meshCache) });
-        await plateStore.refreshObjects();
-      } catch (_) {}
-
-      try {
-        const { useObjectListStore } = await import('../objectlist/objectListStore');
-        await useObjectListStore.getState().refreshTree();
-      } catch (_) {}
-
-      if (commitHistory) {
-        set({
-          hasDispatchedMutation: false,
-          initialConfig: { ...params }
+            result = await apiUpdateText(params);
+          } catch (err) {
+            // The engine changes nothing when it reports an error itself.
+            if (!isUncertain(err)) current.live = live;
+            throw err;
+          }
+          show(current, { lastResult: result });
+          await refreshObjects();
+          if (commitHistory) {
+            current.original = { ...params, rotation: state.rotation };
+            current.font = font;
+            current.live = undefined;
+            endLive(current, edits);
+          }
+          return commitHistory;
         });
-        try {
-          const { useHistoryStore } = await import('../history/historyStore');
-          await useHistoryStore.getState().commitTransaction('Update 3D text');
-        } catch (_) {}
+      } catch (err) {
+        show(current, { error: messageOf(err) });
       }
-
       return result;
-    } catch (err: any) {
-      if (
-        opId !== operationSeq ||
-        !get().isOpen ||
-        get().targetObjectId !== targetObjId ||
-        get().targetVolumeId !== targetVolId
-      ) {
-        return null;
-      }
-      set({
-        error: err?.message || `Failed to update text volume ${targetVolId}`,
-        isLoading: false
-      });
-      return null;
-    }
+    };
+    return commitHistory ? applyNow(current, update()) : whileBusy(current, update());
   },
 
   debouncedUpdateText: () => {
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-    }
+    const current = session;
     const state = get();
-    if (!state.isOpen || state.targetObjectId === null || state.targetVolumeId === null) {
-      return;
-    }
-    if (state.fontMissingName && !state.selectedFont) {
-      return;
-    }
-    debounceTimer = setTimeout(() => {
-      debounceTimer = null;
-      const current = get();
-      if (current.isOpen && current.targetObjectId !== null && current.targetVolumeId !== null) {
-        void current.updateText(false);
-      }
-    }, 300);
+    if (current.canceled || !(current.original || current.applying) || (state.fontMissingName && !state.selectedFont)) return;
+    startLive(current);
+    clearTimeout(current.timer);
+    current.timer = setTimeout(() => void get().updateText(), 300);
   }
 }));
 
-// Subscribe to history store restoration events to cancel in-flight text updates and close panel
+// The text went with the engine, and the next engine must not get its edits.
+useEngineStatus.subscribe(({ stopped }) => { if (stopped) void useTextStore.getState().close(); });
+
 if (typeof window !== 'undefined') {
   (window as any).__textStore = useTextStore;
-  import('../history/historyStore')
-    .then(({ useHistoryStore }) => {
-      useHistoryStore.subscribe((next, prev) => {
-        if (next.isRestoring && !prev.isRestoring) {
-          if (debounceTimer) {
-            clearTimeout(debounceTimer);
-            debounceTimer = null;
-          }
-          operationSeq++;
-          useTextStore.setState({
-            isOpen: false,
-            isLoading: false,
-            hasDispatchedMutation: false,
-            initialConfig: null
-          });
-        }
-      });
-    })
-    .catch(() => {});
 }

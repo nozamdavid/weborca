@@ -6,13 +6,14 @@ import { systemProfiles } from '../presets/systemProfiles';
 import { loadPrinterCatalog, usePrinterCatalog } from '../presets/printerCatalog';
 import type { PresetItem } from '../engine/types';
 import { createPrinterApi } from './api';
+import { randomId } from './randomId';
 import { OctoEverywhereConnection } from './OctoEverywhereConnection';
 import { isOctoEverywhereConnection } from './octoEverywhereMapping';
 import type { OctoEverywhereConfig } from './octoEverywhereTypes';
 import type { PrinterApi } from './types';
-import { usePrinterConnectionStore } from './connectionStore';
+import { cloudScope, onRenewal, usePrinterConnectionStore } from './connectionStore';
 import type { GatewayStatus } from './gatewayUrl';
-import { fetchGatewayStatus, parseHost } from './gatewayUrl';
+import { BAMBU_ACCOUNT_ONLY, fetchGatewayStatus, parseHost } from './gatewayUrl';
 import type { HostType, PhysicalPrinter } from './types';
 import { HOST_TYPE_LABELS } from './types';
 import { CrealityCloudLogin } from './CrealityCloudLogin';
@@ -22,7 +23,7 @@ import { SnapmakerCloudLogin } from './SnapmakerCloudLogin';
 import type { BambuCloudDevice } from './bambuCloud';
 import { Dialog } from '../components/Dialog';
 import { useTranslation } from '../i18n';
-import { applyCloudSession, cloudScope, savedCloudSession, validateCloudSession, rejectedCloudSession, type CloudSession } from './cloudSessionReuse';
+import { applyCloudSession, savedCloudSession, validateCloudSession, rejectedCloudSession, type CloudSession } from './cloudSessionReuse';
 
 const HOST_PLACEHOLDER: Record<HostType, string> = {
   moonraker: '192.168.0.10 or http://printer.local',
@@ -36,7 +37,7 @@ const HOST_PLACEHOLDER: Record<HostType, string> = {
   flashforge: '192.168.0.40'
 };
 
-const blank = (): PhysicalPrinter => ({ id: crypto.randomUUID(), name: '', host_type: 'moonraker', print_host: '', use_gateway: true });
+const blank = (): PhysicalPrinter => ({ id: randomId(), name: '', host_type: 'moonraker', print_host: '', use_gateway: true });
 
 const isOctoEverywhereRemote = (p: PhysicalPrinter) =>
   p.octoeverywhere?.mode === 'remote' && isOctoEverywhereConnection(p.octoeverywhere.connection);
@@ -94,7 +95,7 @@ const Field: React.FC<{ label: string; hint?: string; children: React.ReactNode 
 /** Add, edit and test physical printers, like desktop's "Physical Printer" dialog. */
 export const PrinterConnectionDialog: React.FC = () => {
   const { t: translate } = useTranslation();
-  const { dialogOpen, editingId, printers, savePrinter, deletePrinter, closeDialog: storeCloseDialog } = usePrinterConnectionStore();
+  const { dialogOpen, editingId, printers, savePrinter, updatePrinter, deletePrinter, closeDialog: storeCloseDialog } = usePrinterConnectionStore();
   const { vendors, loading: catalogLoading, error: catalogError } = usePrinterCatalog();
   useEffect(() => { if (dialogOpen) void loadPrinterCatalog().catch(() => {}); }, [dialogOpen]);
   const appPrinters = useAppStore((s) => s.printers);
@@ -118,11 +119,17 @@ export const PrinterConnectionDialog: React.FC = () => {
   const testGeneration = useRef(0);
   const testApi = useRef<PrinterApi>();
   const cloudDrafts = useRef<PhysicalPrinter[]>([]);
+  /** The records whose sign-in the cloud refused since the form was opened. */
+  const refused = useRef(new Set<string>());
+  /** Counts the printers shown, to tell whether a save still belongs to the one on screen. */
+  const opened = useRef(0);
+  const [storing, setStoring] = useState<'waiting' | 'failed'>();
   const [reusedSession, setReusedSession] = useState<CloudSession | null>(null);
   const [sessionStatus, setSessionStatus] = useState<'idle' | 'checking' | 'retry'>('idle');
   const [sessionAttempt, setSessionAttempt] = useState(0);
   const sessionAbort = useRef<AbortController | null>(null);
-  const [sessionRegionUnsupported, setSessionRegionUnsupported] = useState(false);
+  /** Why the saved sign-in could not be checked. `drop` goes on without it. */
+  const [sessionProblem, setSessionProblem] = useState<{ text: string; drop?: () => void }>();
   const [snapmakerSelection, setSnapmakerSelection] = useState<string>();
   const cancelRequests = () => {
     testApi.current?.dispose?.();
@@ -147,6 +154,9 @@ export const PrinterConnectionDialog: React.FC = () => {
     setReusedSession(null);
     setConnectionMethod('local');
     cloudDrafts.current = [];
+    refused.current.clear();
+    opened.current++;
+    setStoring(undefined);
     if (!dialogOpen) return;
     const existing = printers.find((p) => p.id === editingId);
     const initial = existing ?? { ...blank(), preset: selectedPreset || undefined, vendor: selectedVendor || undefined };
@@ -162,22 +172,18 @@ export const PrinterConnectionDialog: React.FC = () => {
   useEffect(() => {
     const controller = new AbortController();
     sessionAbort.current = controller;
-    setSessionRegionUnsupported(false);
+    setSessionProblem(undefined);
     setReusedSession(null);
     setCloudDevices([]);
     setSessionStatus('idle');
     setSnapmakerSelection(undefined);
     if (!dialogOpen || (editingId && draft.id !== editingId) ||
       !['prusaconnect', 'bambu-cloud', 'creality-cloud', 'snapmaker-cloud'].includes(draft.host_type)) return;
-    const source = savedCloudSession(draft, [...cloudDrafts.current, ...printers]);
+    const key = (p: PhysicalPrinter) => `${cloudScope(p)}:${p.id}`;
+    const source = savedCloudSession(draft, [...cloudDrafts.current, ...printers].filter(p => !refused.current.has(key(p))));
     if (!source) return;
     setSessionStatus('checking');
-    void validateCloudSession(source, controller.signal, tokens => {
-      if (controller.signal.aborted) return;
-      setDraft(d => ({ ...d, printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token }));
-      cloudDrafts.current = cloudDrafts.current.map(p => p.id === source.id && cloudScope(p) === cloudScope(source)
-        ? { ...p, printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token } : p);
-    }).then(session => {
+    void validateCloudSession(source, controller.signal).then(session => {
       if (controller.signal.aborted) return;
       setReusedSession(session);
       setSessionStatus('idle');
@@ -187,11 +193,16 @@ export const PrinterConnectionDialog: React.FC = () => {
       if (session.provider === 'bambu-cloud') setCloudDevices(session.data.devices);
     }, error => {
       if (controller.signal.aborted) return;
-      if (rejectedCloudSession(error) && (draft.host_type !== 'snapmaker-cloud' || error?.status === 401)) {
-        setSessionStatus('idle');
+      const drop = () => {
         setDraft(d => ({ ...d, printhost_apikey: undefined, cloud_refresh_token: undefined }));
-      } else {
-        setSessionRegionUnsupported(error?.code === 'unsupported-region');
+        // Another printer of the account may have a sign-in that still works.
+        refused.current.add(key(source));
+        setSessionAttempt(n => n + 1);
+      };
+      if (rejectedCloudSession(error)) drop();
+      else {
+        setSessionProblem(error?.status === 403 ? { text: 'Access was denied (403): the account or this server does not allow it. You are still signed in.', drop }
+          : { text: error?.code === 'unsupported-region' ? 'Saved session validation is unavailable for this Bambu region.' : 'Could not check saved session. Retry when the service is available.' });
         setSessionStatus('retry');
       }
     });
@@ -217,6 +228,13 @@ export const PrinterConnectionDialog: React.FC = () => {
     setGateway(undefined);
     fetchGatewayStatus().then((s) => setGateway(s ?? null));
   }, [dialogOpen]);
+
+  // Cloud tokens rotate while the dialog is open, here or in another tab; saving must not bring back old ones.
+  useEffect(() => dialogOpen ? onRenewal(renew => {
+    setDraft(renew);
+    setBaseline(text => text && JSON.stringify(renew(JSON.parse(text) as PhysicalPrinter)));
+    cloudDrafts.current = cloudDrafts.current.map(renew);
+  }) : undefined, [dialogOpen]);
 
   if (!dialogOpen) return null;
 
@@ -284,7 +302,8 @@ export const PrinterConnectionDialog: React.FC = () => {
     setResult(null);
     let api: PrinterApi | undefined;
     try {
-      api = createPrinterApi(draft);
+      // Without an id its sign-in, which may be new, is not exchanged for the one saved for this printer.
+      api = createPrinterApi({ ...draft, id: '' });
       testApi.current = api;
       const text = await api.test();
       if (generation === testGeneration.current) setResult({ ok: true, text });
@@ -297,13 +316,36 @@ export const PrinterConnectionDialog: React.FC = () => {
     }
   };
 
-  const save = () => {
-    if (error) { setAttempted(true); return; }
-    savePrinter({ ...draft, use_gateway: true, name: draft.name.trim(), print_host: draft.print_host.trim() });
-    closeDialog();
+  /** Waits until the browser has stored a change. False when it did not, or when the form shows another printer by then. */
+  const stored = async (change: Promise<boolean>) => {
+    const opening = opened.current;
+    setStoring('waiting');
+    const done = await change;
+    if (opening !== opened.current) return false;
+    setStoring(done ? undefined : 'failed');
+    return done;
   };
+  const save = async () => {
+    if (error) { setAttempted(true); return; }
+    const printer = { ...draft, use_gateway: true, name: draft.name.trim(), print_host: draft.print_host.trim() };
+    const done = await stored(editingId && printer.id === editingId ? updatePrinter(JSON.parse(baseline), printer) : savePrinter(printer));
+    // An edit never adds: a printer removed elsewhere stays removed, and the dialog says so.
+    if (done && usePrinterConnectionStore.getState().printers.some((p) => p.id === printer.id)) closeDialog();
+  };
+  const remove = async () => { if (await stored(deletePrinter(draft.id))) closeDialog(); };
 
   const isSaved = Boolean(editingId) && printers.some((p) => p.id === draft.id);
+  const gone = Boolean(editingId) && draft.id === editingId && !isSaved;
+  // While its removal here is not stored, the printer is gone too.
+  const removed = gone && !storing;
+  const addAgain = () => {
+    // The removed printer's sign-in and keys went with it.
+    const { printhost_apikey, printhost_password, cloud_refresh_token, ...rest } = draft;
+    cloudDrafts.current = [];
+    setReusedSession(null);
+    setResult(null);
+    setDraft({ ...rest, id: randomId(), octoeverywhere: rest.octoeverywhere && { ...rest.octoeverywhere, connection: undefined } });
+  };
   const cloudService = isSnapmakerCloud ? 'snapmaker-cloud' : isCrealityCloud ? 'creality-cloud' : isBambuCloud ? 'bambu-cloud' : isPrusaConnect ? 'prusa-connect' : undefined;
   const cloudGatewayMessage = isSnapmakerCloud ? 'This gateway does not allow Snapmaker Cloud. Enable snapmaker-cloud on the gateway.' : isCrealityCloud
     ? 'This gateway does not allow Creality Cloud. Enable ORCA_PRINTER_CLOUD=creality-cloud on the server.'
@@ -331,7 +373,7 @@ export const PrinterConnectionDialog: React.FC = () => {
         </div>}
 
         <div className="printer-connection-fields">
-          <h2 className="ds-title ds-title--dialog">{translate(isSaved ? 'Edit printer' : 'Add a printer')}</h2>
+          <h2 className="ds-title ds-title--dialog">{translate(isSaved || gone ? 'Edit printer' : 'Add a printer')}</h2>
           {!editingId && <p className="printer-steps" role="status">{step + 1} / 2 · {translate(step === 0 ? 'Printer' : 'Connection')}</p>}
           <div id="pc-printer-step" className="printer-step-fields" hidden={!editingId && step !== 0}>
           {catalogLoading && <p role="status">{translate('Loading...')}</p>}
@@ -413,16 +455,18 @@ export const PrinterConnectionDialog: React.FC = () => {
 
           {isCrealityCloud && draft.serial && <Field label="Device"><span id="pc-creality-device">{draft.serial}</span></Field>}
           {isPrusaConnect && draft.cloud_device_id && <Field label="Device"><span id="pc-prusa-device">{draft.name || draft.serial} ({draft.cloud_device_id})</span></Field>}
-          {isCloud && sessionStatus !== 'idle' ? <div role="status">
-            {translate(sessionStatus === 'checking' ? 'Checking saved cloud session...' : sessionRegionUnsupported
-              ? 'Saved session validation is unavailable for this Bambu region.' : 'Could not check saved session. Retry when the service is available.')}
-            {sessionStatus === 'retry' && <button className="ds-btn" onClick={() => setSessionAttempt(n => n + 1)}>{translate('Retry')}</button>}
+          {isBambuCloud && gateway?.bambuMonitoring === false && <p id="pc-account-only" className="printer-warning">{translate(BAMBU_ACCOUNT_ONLY)}</p>}
+          {isCloud && sessionStatus !== 'idle' ? <div role="status" id="pc-session-status">
+            {translate(sessionProblem?.text ?? 'Checking saved cloud session...')}
+            {sessionStatus === 'retry' && <button className="ds-btn" id="pc-session-retry" onClick={() => setSessionAttempt(n => n + 1)}>{translate('Retry')}</button>}
+            {sessionProblem?.drop && <button className="ds-btn" id="pc-session-drop" onClick={sessionProblem.drop}>{translate('Use another sign-in')}</button>}
           </div> : isSnapmakerCloud ? (
             <SnapmakerCloudLogin key={`${draft.id}:${!!reusedSession}`}
               target={draft} initialSession={reusedSession?.provider === 'snapmaker-cloud' ? reusedSession.data : undefined}
               selectedDeviceId={draft.cloud_device_id}
-              onCredentials={source => setDraft(d => ({ ...d, printhost_apikey: source.printhost_apikey,
-                cloud_refresh_token: source.cloud_refresh_token }))}
+              onCredentials={source => setDraft(d => ({ ...d, printhost_apikey: source.printhost_apikey, cloud_refresh_token: source.cloud_refresh_token,
+                // A new printer gets its account with the device. A saved one must not keep the name of the account before.
+                ...(d.cloud_account ? { cloud_account: source.cloud_account } : {}) }))}
               onValidatedDevices={devices => { setSnapmakerSelection(devices.find(p => p.deviceId === draft.cloud_device_id)?.deviceId);
                 if (!devices.some(p => p.deviceId === draft.cloud_device_id)) setDraft(d => ({ ...d, cloud_device_id: undefined, serial: undefined })); }}
               onSelectDevice={(device, source) => { setSnapmakerSelection(device.deviceId); setDraft(d => ({ ...d, name: d.name.trim() || device.name,
@@ -529,21 +573,28 @@ export const PrinterConnectionDialog: React.FC = () => {
           )}
           </div>
           {error && (Boolean(editingId) || step === 1 || attempted) && <div id="pc-validation" role="alert" className="printer-warning">{translate(error)}</div>}
+          {removed && <div id="pc-removed" role="alert" className="printer-warning">
+            <p>{translate('This printer was removed in another tab or window.')}</p>
+            <button className="ds-btn" id="pc-add-again" onClick={addAgain}>{translate('Add as a new printer')}</button>
+          </div>}
+          {storing === 'failed' && <div id="pc-not-stored" role="alert" className="printer-warning">
+            {translate('Your browser did not store this change: its storage is full or blocked. This tab keeps it, and stores it with your next change once storage works again. Free some space, then try again. Closing this tab before that loses the change.')}
+          </div>}
 
         </div>
         </div>
           <footer className="ds-dialog__foot">
-            {isSaved && (
-              <button className="ds-btn" id="pc-delete" style={{ marginRight: 'auto' }} onClick={() => { deletePrinter(draft.id); closeDialog(); }}>{translate("Delete")}</button>
+            {(isSaved || (gone && storing)) && (
+              <button className="ds-btn" id="pc-delete" style={{ marginRight: 'auto' }} disabled={storing === 'waiting'} onClick={remove}>{translate("Delete")}</button>
             )}
             {!editingId && step === 1 && <button className="ds-btn" id="pc-back" onClick={() => { setStep(0); setAttempted(false); requestAnimationFrame(() => document.getElementById('pc-name')?.focus()); }}>{translate('Back')}</button>}
-            {(editingId || step === 1) && <button className="ds-btn" id="pc-test" onClick={test} disabled={!!error || testing}>{translate(testing ? 'Testing...' : 'Test connection')}</button>}
+            {(editingId || step === 1) && <button className="ds-btn" id="pc-test" onClick={test} disabled={!!error || testing || gone}>{translate(testing ? 'Testing...' : 'Test connection')}</button>}
             <button className="ds-btn" id="pc-cancel" onClick={closeDialog}>{translate("Cancel")}</button>
             {!editingId && step === 0 ? <button className="ds-btn ds-btn--primary" id="pc-next" onClick={() => {
               if (!draft.name.trim()) { setAttempted(true); return; }
               setStep(1); setAttempted(false);
               requestAnimationFrame(() => document.querySelector<HTMLElement>('#pc-connection-step input, #pc-connection-step select, #pc-connection-step button')?.focus());
-            }}>{translate('Next')}</button> : <button className="ds-btn ds-btn--primary" id="pc-save" onClick={save} disabled={!!error}>{translate("Save")}</button>}
+            }}>{translate('Next')}</button> : <button className="ds-btn ds-btn--primary" id="pc-save" onClick={save} disabled={!!error || gone || storing === 'waiting'}>{translate("Save")}</button>}
           </footer>
       </div>
     </Dialog>

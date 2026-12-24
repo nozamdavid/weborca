@@ -14,6 +14,8 @@ export interface CloudRecord {
   serverName?: string;
   serverInherits?: string;
   parentId?: string;
+  /** What it had from a parent that is gone, until the server has that or names another parent. */
+  lostParent?: Pick<UserPreset, 'inherits' | 'values'>;
   revision?: number;
   dirty: boolean;
   deleted?: boolean;
@@ -36,5 +38,6 @@ export interface CloudPresetApi {
   delete(id: string): Promise<SyncReply>;
 }
 export interface CloudStorage {
-  transaction<T>(work: (state: PresetStorageEnvelope) => Promise<T> | T): Promise<T>;
+  /** After `signal` is aborted nothing of the work stays stored. */
+  transaction<T>(work: (state: PresetStorageEnvelope) => Promise<T> | T, signal?: AbortSignal): Promise<T>;
 }

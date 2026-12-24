@@ -22,7 +22,7 @@ import { getEngine, setOptions } from '../engine/orcaEngine';
 import { useHistoryStore } from '../history';
 import { TextPanel, useTextStore } from '../text';
 import { CutPanel, useCutStore } from '../cut';
-import { NumericTransform, GroupScale } from './NumericTransform';
+import { NumericTransform, GroupScale, useInstanceSize } from './NumericTransform';
 import { ArrangeDialog } from './ArrangeDialog';
 import { MeasurePanel } from '../measure';
 import { ExplodePanel } from './ExplodePanel';
@@ -37,7 +37,7 @@ import { textureTool } from '../editops/textureTool';
 import { registerCameraHandler, registerCameraOrbitHandler, setCameraView } from '../shell/cameraBridge';
 import type { CameraView } from '../shell/cameraBridge';
 import { RedoIcon, UndoIcon } from '../shell/glyphs';
-import { useTranslation } from "../i18n";
+import { translate, useTranslation } from "../i18n";
 import { ChevronDown, ChevronRight } from '../objectlist/Icons';
 import './selectionPanel.css';
 
@@ -169,10 +169,12 @@ export const PlateView: React.FC = () => {
   }, [currentConfig.printable_area, currentConfig.printable_height, initBedConfig]);
 
   // Initialize Three.js Scene
+  const [without3d, setWithout3d] = useState(false);
   useEffect(() => {
-    if (!containerRef.current) return;
+    const container = containerRef.current;
+    if (!container) return;
 
-    const scene = new PlateScene(containerRef.current, bedConfig, {
+    const createScene = () => new PlateScene(container, bedConfig, {
       onBoxSelect: (refs) => {
         const plates = usePlatesStore.getState();
         const members = plates.plates.find(p => p.index === plates.activePlateIndex)?.instances ?? [];
@@ -198,30 +200,26 @@ export const PlateView: React.FC = () => {
           !state.plates.find(p => p.index === index)?.locked;
       },
       onMoveWipeTower: async (index, x, y) => {
-        const app = useAppStore.getState();
-        const { plates } = usePlatesStore.getState();
         // These project vectors are serialized in 3MF and read by native slicing.
         const coordinate = (key: string, value: number, fallback: number) => {
-          const serialized = app.currentConfig[key];
+          const serialized = useAppStore.getState().currentConfig[key];
           const slots = serialized ? serialized.split(',') : [String(fallback)];
-          const defaultCoordinate = slots[slots.length - 1];
-          while (slots.length < Math.max(plates.length, index + 1)) slots.push(defaultCoordinate);
+          // A plate without a position of its own takes the first one, as the engine and desktop do.
+          const defaultCoordinate = slots[0];
+          while (slots.length < Math.max(usePlatesStore.getState().plates.length, index + 1)) slots.push(defaultCoordinate);
           slots[index] = String(value);
           return slots.join(',');
         };
-        const options = {
-          wipe_tower_x: coordinate('wipe_tower_x', x, 165),
-          wipe_tower_y: coordinate('wipe_tower_y', y, 250),
-        };
         movingTower.current = true;
         try {
-          await setOptions(options);
-          useAppStore.setState(state => ({
-            currentConfig: { ...state.currentConfig, ...options },
-            processOverrides: { ...state.processOverrides, ...options },
-          }));
-          useAppStore.getState().invalidateSlicePreview();
-          await useHistoryStore.getState().commitTransaction('Move prime tower');
+          await useHistoryStore.getState().edit('Move prime tower', async () => {
+            const options = {
+              wipe_tower_x: coordinate('wipe_tower_x', x, 165),
+              wipe_tower_y: coordinate('wipe_tower_y', y, 250),
+            };
+            await setOptions(options);
+            useAppStore.setState(state => ({ currentConfig: { ...state.currentConfig, ...options } }));
+          });
           return true;
         } catch (error) {
           console.error('[PlateView] Failed to move prime tower:', error);
@@ -272,6 +270,14 @@ export const PlateView: React.FC = () => {
         }
         return mesh;
       },
+      onMeshError: async (object, error) => {
+        console.error(`[PlateView] No mesh for object ${object.id}:`, error);
+        // An object that was deleted meanwhile has no mesh either.
+        const existing = await (await getEngine()).listObjects().catch(() => []);
+        if (!existing.some((item) => item.id === object.id)) return;
+        useAppStore.getState().setEngineError(translate('{{name}} cannot be shown in 3D: {{reason}}',
+          { name: object.name, reason: error instanceof Error ? error.message : String(error) }));
+      },
       onToolPaintBegin: (hit, facet, button, erase, cameraPos) => {
         const paint = usePaintToolsStore.getState();
         if (paint.selectedObjectId === null || paint.selectedVolumeId === null || paint.selectedInstanceId === null) return;
@@ -295,6 +301,16 @@ export const PlateView: React.FC = () => {
         }
       }
     });
+    let scene: PlateScene;
+    try {
+      scene = createScene();
+    } catch (error) {
+      if ((error as Error).name !== 'WebGLUnavailableError') throw error;
+      // Only the 3D view needs WebGL. The other tabs, the object list and saving keep working without it.
+      console.error('[PlateView]', error, (error as Error).cause);
+      setWithout3d(true);
+      return;
+    }
 
     if (!useAppStore.getState().isEngineReady) scene.setBedLoading(false);
     sceneRef.current = scene;
@@ -383,6 +399,8 @@ export const PlateView: React.FC = () => {
   useEffect(() => { sceneRef.current?.setMeasureActive(measureActive); }, [measureActive]);
 
   const explodeActive = usePlateStore((s) => s.explodeActive);
+  // Tool panels open where the slicing results sit, which would cover their buttons.
+  const isToolPanelOpen = isLayersActive || isCutActive || isPaintingActive || isTextActive || measureActive || explodeActive || activeEditTool !== null;
   const explodeFactor = usePlateStore((s) => s.explodeFactor);
   useEffect(() => { sceneRef.current?.setExplodeActive(explodeActive); }, [explodeActive]);
   useEffect(() => { sceneRef.current?.setExplodeFactor(explodeFactor); }, [explodeFactor]);
@@ -508,7 +526,8 @@ export const PlateView: React.FC = () => {
       // before updating the scene, whose overlay update replaces the previous one.
       const colors = (filamentColours || '').split(';').map(c => c.trim().slice(0, 7));
       for (const object of objectTree) {
-        void Promise.all(object.volumes.map(async volume => {
+        // The engine paints parts only, and refuses modifiers and negative parts.
+        void Promise.all(object.volumes.filter(volume => volume.type === 'part').map(async volume => {
           const result = await getPaintOverlay({ objectId: object.id, volumeId: volume.id, layer: 'color' });
           return result.buffer ? parsePaintOverlayBinary(result.buffer, result.states) : null;
         })).then(results => {
@@ -550,6 +569,9 @@ export const PlateView: React.FC = () => {
           next.selectedInstanceId !== previous.selectedInstanceId) {
         strokeCollector.current?.cancelStroke();
         sceneRef.current?.cancelStroke();
+      } else if (next.filamentColors.length !== previous.filamentColors.length) {
+        strokeCollector.current?.cancelStroke(false);
+        sceneRef.current?.cancelStroke();
       }
     });
     const unsubscribeHistory = useHistoryStore.subscribe((next, previous) => {
@@ -569,7 +591,6 @@ export const PlateView: React.FC = () => {
       },
       onStrokeComplete: async (snapshot) => {
         if (snapshot.before !== snapshot.after) {
-          useAppStore.getState().invalidateSlicePreview();
           await useHistoryStore.getState().commitTransaction(`${snapshot.layer} paint stroke`);
         }
       }
@@ -596,6 +617,9 @@ export const PlateView: React.FC = () => {
   // Keyboard shortcuts matching desktop OrcaSlicer
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
+      // These shortcuts edit the plate, which stays mounted while another tab shows.
+      if (containerRef.current?.closest('[hidden]')) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], .modal-backdrop')) return;
       const app = useAppStore.getState();
       if (!app.isEngineReady || app.isSlicing || app.isModelLoading || useHistoryStore.getState().isRestoring) return;
       if (e.key === 'Escape') {
@@ -622,7 +646,7 @@ export const PlateView: React.FC = () => {
           return;
         }
         const target = e.target as HTMLElement | null;
-        if (!target?.closest?.('input, textarea, select, [contenteditable="true"], [role="dialog"]') && !isTextActive && !isLayersActive && !isCutting && !isRepairing && !isOperatingEdit) {
+        if (!target?.closest?.('input, textarea, select, [contenteditable="true"]') && !isTextActive && !isLayersActive && !isCutting && !isRepairing && !isOperatingEdit) {
           selectObject(null, null);
           setGizmoMode(null);
           return;
@@ -645,7 +669,6 @@ export const PlateView: React.FC = () => {
       // With a selection, number keys target filament IDs instead of camera views.
       // Keypad digits also report a numeric key when Num Lock is enabled.
       if (/^[1-9]$/.test(e.key)) {
-        if (containerRef.current?.closest('[hidden]')) return;
         const plate = usePlateStore.getState();
         if (plate.selectedObjectId !== null) {
           if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
@@ -655,8 +678,7 @@ export const PlateView: React.FC = () => {
               usePaintToolsStore.getState().isActive || useTextStore.getState().isOpen ||
               useLayersStore.getState().isLayersActive || useCutStore.getState().isCutActive || useCutStore.getState().isCutting || useCutStore.getState().isCutting ||
               useRepairStore.getState().isRepairing || editOps.isOperating || editOps.activeTool || editOps.activeDialog ||
-              plate.measureActive || plate.explodeActive ||
-              document.querySelector('[role="dialog"], [role="alertdialog"], .modal-backdrop')) return;
+              plate.measureActive || plate.explodeActive) return;
           e.preventDefault();
           const extruder = Number(e.key);
           if (e.repeat || assigningFilament.current || extruder > app.selectedFilaments.length) return;
@@ -679,14 +701,11 @@ export const PlateView: React.FC = () => {
 
       if (e.ctrlKey || e.metaKey) {
         if (['c', 'x', 'v'].includes(e.key.toLowerCase())) {
-          const plate = usePlateStore.getState();
           const editOps = useEditOpsStore.getState();
-          if (e.defaultPrevented || e.isComposing || e.altKey || containerRef.current?.closest('[hidden]') ||
-              app.isSelectingPreset || plate.isLoading || useObjectListStore.getState().isLoading ||
+          if (e.defaultPrevented || e.isComposing || e.altKey || app.isSelectingPreset ||
               usePaintToolsStore.getState().isActive || useTextStore.getState().isOpen ||
               useLayersStore.getState().isLayersActive || useCutStore.getState().isCutActive || useCutStore.getState().isCutting ||
-              useRepairStore.getState().isRepairing || editOps.isOperating || editOps.activeTool || editOps.activeDialog ||
-              document.querySelector('[role="dialog"], [role="alertdialog"], .modal-backdrop')) return;
+              useRepairStore.getState().isRepairing || editOps.isOperating || editOps.activeTool || editOps.activeDialog) return;
         }
         if (e.key === 'z' || e.key === 'Z') {
           e.preventDefault();
@@ -846,6 +865,7 @@ export const PlateView: React.FC = () => {
 
   const selectedObject = objects.find((o) => o.id === selectedObjectId);
   const selectedInstance = selectedObject?.instances.find((i) => i.id === selectedInstanceId);
+  const instanceSize = useInstanceSize(selectedObject, selectedInstance);
 
   const downloadFileName = modelFile
     ? `${modelFile.name.substring(0, modelFile.name.lastIndexOf('.')) || modelFile.name}.gcode`
@@ -1233,8 +1253,12 @@ export const PlateView: React.FC = () => {
           // Model dragging prevents the canvas's default focus change. Leave text editing when entering the viewer.
           if (e.target instanceof HTMLCanvasElement) e.currentTarget.focus({ preventScroll: true });
         }}
-        style={{ width: '100%', height: '100%', outline: 'none', cursor: isPaintingActive ? 'crosshair' : 'grab' }}
-      />
+        style={{ width: '100%', height: '100%', outline: 'none', cursor: without3d ? 'default' : isPaintingActive ? 'crosshair' : 'grab' }}
+      >
+        {without3d && <p role="alert" style={{ maxWidth: 420, margin: '0 auto', padding: '72px 24px 0', textAlign: 'center' }}>
+          {t('This browser cannot show 3D graphics (WebGL is unavailable). Turn on hardware acceleration or use another browser.')}
+        </p>}
+      </div>
 
       <CanvasToolbar groups={toolGroups} />
       {objects.length === 0 && !busy && <div className="desktop-prepare-empty">
@@ -1279,12 +1303,11 @@ export const PlateView: React.FC = () => {
             <div id="selected-object-size">
               <span className="selection-panel-label">{t("Size:")}</span>
               <span>
-                {selectedObject.size[0].toFixed(1)} × {selectedObject.size[1].toFixed(1)} ×{' '}
-                {selectedObject.size[2].toFixed(1)} {t("mm")}</span>
+                {(instanceSize ?? selectedObject.size).map((side) => side.toFixed(1)).join(' × ')} {t("mm")}</span>
             </div>
             {selectedInstance && extraSelection.length === 0 && (
               <>
-                <NumericTransform object={selectedObject} instance={selectedInstance} />
+                <NumericTransform object={selectedObject} instance={selectedInstance} size={instanceSize} />
               </>
             )}
             {selectedInstance && extraSelection.length > 0 && gizmoMode === 'scale' &&
@@ -1417,7 +1440,7 @@ export const PlateView: React.FC = () => {
       )}
 
       {/* Slicing Results & Statistics */}
-      {sliceResult && !isSlicing && (
+      {sliceResult && !isSlicing && !isToolPanelOpen && (
         <div className="stats-section" id="stats-section">
           <div className="stats-header">
             <h3>{t("Slicing Results")}</h3>

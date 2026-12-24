@@ -43,6 +43,10 @@ export interface CalibrationState {
   errorMessage: string | null;
 
   // Calculator / evaluation state
+  /** The filament slot it is for: the one of the test on the plate, otherwise the active one. */
+  calculatorSlot: number;
+  /** Whether there is a test on the plate. */
+  isSlotTested: boolean;
   calculatorModifier: number | '';
   customOldFlow: number | '';
   calculatedNewFlow: number | null;
@@ -54,6 +58,8 @@ export interface CalibrationState {
   setActiveTab: (tab: 'generator' | 'calculator') => void;
   setSelectedPass: (pass: FlowRatePass) => void;
   setSelectedPattern: (pattern: InfillPattern) => void;
+  /** Chooses the filament for the next test. */
+  chooseSlot: (slot: number) => void;
   setCalculatorModifier: (val: number | '') => void;
   setCustomOldFlow: (val: number | '') => void;
   calculate: () => void;

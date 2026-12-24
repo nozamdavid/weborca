@@ -1078,21 +1078,6 @@
   border-color: #38bdf8;
 }
 
-/* ==========================================================================
-   Support Face Painting UI
-   ========================================================================== */
-.painting-panel {
-  user-select: none;
-}
-
-.btn-paint-mode:hover {
-  filter: brightness(1.15);
-}
-
-.btn-paint-mode:active {
-  transform: scale(0.98);
-}
-
 .engine-loading {
   flex-shrink: 0;
   padding: 8px 14px 10px; border-bottom: 1px solid var(--border-default);

@@ -20,6 +20,9 @@ import type {
   UploadOptions
 } from './types';
 import { finiteNumber } from './numberValue.ts';
+import { randomId } from './randomId.ts';
+import { gatewayFetch } from './gatewayFetch.ts';
+import { rejectSignIn } from './connectionStore.ts';
 
 export type CrealityRegion = 'global' | 'china';
 export interface CrealityGatewayTarget {
@@ -89,20 +92,6 @@ export function isCrealityQrExpired(expireTime: number, nowMs: number = Date.now
 }
 
 /**
- * Generates a request ID UUID.
- */
-function generateRequestId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-}
-
-/**
  * Builds the gateway URL for reaching Creality Cloud services.
  */
 export function crealityCloudGatewayUrl(
@@ -122,7 +111,7 @@ export function crealityCloudGatewayUrl(
  */
 let authDeviceId: string | undefined;
 export function createCrealityAuthHeaders(auth?: { userId?: string; token?: string; duid?: string }): Record<string, string> {
-  const duid = auth?.duid || (authDeviceId ??= generateRequestId());
+  const duid = auth?.duid || (authDeviceId ??= randomId());
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     'accept': 'application/json, */*',
@@ -135,7 +124,7 @@ export function createCrealityAuthHeaders(auth?: { userId?: string; token?: stri
     '__CXY_APP_CH_': 'creality',
     '__CXY_APP_VER_': '6.0.1.1375',
     '__CXY_TIMEZONE_': String(-new Date().getTimezoneOffset() * 60),
-    '__CXY_REQUESTID_': generateRequestId(),
+    '__CXY_REQUESTID_': randomId(),
     '__CXY_UID_': auth?.userId || '',
     '__CXY_TOKEN_': auth?.token || ''
   };
@@ -163,7 +152,7 @@ export function createCrealityDeviceHeaders(auth?: { userId?: string; token?: st
     '__CXY_PLATFORM_': '11',
     '__CXY_OS_VER_': 'Windows 10',
     '__CXY_OS_LANG_': '1',
-    '__cxy_requestid_': generateRequestId()
+    '__cxy_requestid_': randomId()
   };
   if (auth?.userId) {
     headers['__cxy_uid_'] = auth.userId;
@@ -195,7 +184,7 @@ export async function requestCrealityCloudQr(
   const timeoutSignal = AbortSignal.timeout(15_000);
   const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
-  const res = await fetch(url, {
+  const res = await gatewayFetch(url, {
     method: 'POST',
     headers: createCrealityAuthHeaders(),
     body: JSON.stringify({}),
@@ -241,7 +230,7 @@ export async function pollCrealityCloudQr(
   const timeoutSignal = AbortSignal.timeout(15_000);
   const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
-  const res = await fetch(url, {
+  const res = await gatewayFetch(url, {
     method: 'POST',
     headers: createCrealityAuthHeaders(),
     body: JSON.stringify({ identical }),
@@ -303,7 +292,7 @@ export async function loginCrealityCloudPassword(
   const timeoutSignal = AbortSignal.timeout(15_000);
   const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
-  const res = await fetch(url, {
+  const res = await gatewayFetch(url, {
     method: 'POST',
     headers: createCrealityAuthHeaders(),
     // CrealityPrint login.mail/phoneAndPassword: email=2, phone=1 (country code + number).
@@ -356,7 +345,7 @@ export async function fetchCrealityCloudDevices(
   const timeoutSignal = AbortSignal.timeout(15_000);
   const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
-  const res = await fetch(url, {
+  const res = await gatewayFetch(url, {
     method: 'POST',
     headers: createCrealityDeviceHeaders({ userId, token }),
     body: JSON.stringify({ page, pageSize }),
@@ -567,6 +556,33 @@ export class CrealityCloudApi implements PrinterApi {
     this.printer = printer;
   }
 
+  /** The answer to one request; `json` is null when it failed. A refused sign-in (401 or code 4) is thrown with `status: 401`. */
+  private async read(path: string, body?: object, signal?: AbortSignal): Promise<{ status: number; json: any }> {
+    const { printhost_user: userId, printhost_apikey: token } = this.printer;
+    const timeout = AbortSignal.timeout(10_000);
+    const res = await gatewayFetch(crealityCloudGatewayUrl(this.printer, 'api', path), {
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+      headers: createCrealityDeviceHeaders({ userId: userId!, token: token! }),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+    });
+    const json = res.ok ? await res.json() : null;
+    if (json?.code === 4) throw Object.assign(new Error('Creality Cloud session expired (code 4): please re-authenticate.'), { status: 401 });
+    if (res.status === 401 || res.status === 403) throw Object.assign(new Error(`Creality Cloud auth rejected (${res.status})`), { status: res.status });
+    return { status: res.status, json };
+  }
+
+  /** What the account says about this printer. This cloud renews no sign-in: one that it refuses is dropped. */
+  private async device(signal?: AbortSignal): Promise<any> {
+    const dn = this.printer.serial;
+    const { status, json } = await this.read('/api/rest/print/cluster/devices/pollState', { dnList: [dn] }, signal)
+      .catch(error => { if (error.status === 401) rejectSignIn(this.printer); throw error; });
+    if (!json) throw new Error(`pollState request failed with status ${status}`);
+    if (json.code !== 0 && json.code !== 200) throw new Error(json.msg || json.message || `pollState failed with code ${json.code}`);
+    const device = Array.isArray(json.result) ? json.result.find((d: any) => d?.deviceName === dn) : undefined;
+    if (!device) throw new Error(`Device ${dn} not found in pollState response.`);
+    return device;
+  }
+
   connect(
     onState: (state: PrinterState) => void,
     onError: (error: Error) => void,
@@ -593,80 +609,18 @@ export class CrealityCloudApi implements PrinterApi {
       const signal = activeController.signal;
 
       try {
-        const headers = createCrealityDeviceHeaders({ userId, token });
-
         // 1. Poll basic state and print status
-        const pollStateUrl = crealityCloudGatewayUrl(this.printer, 'api', '/api/rest/print/cluster/devices/pollState');
-        const pollTimeout = AbortSignal.timeout(10_000);
-        const pollCombinedSignal = AbortSignal.any([signal, pollTimeout]);
-
-        const pollRes = await fetch(pollStateUrl, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ dnList: [dn] }),
-          signal: pollCombinedSignal
-        });
-
-        if (!pollRes.ok) {
-          if (pollRes.status === 401 || pollRes.status === 403) {
-            throw new Error(`Creality Cloud auth rejected (${pollRes.status})`);
-          }
-          throw new Error(`pollState request failed with status ${pollRes.status}`);
-        }
-        const pollJson = await pollRes.json();
-        if (pollJson && pollJson.code === 4) {
-          throw new Error('Creality Cloud session expired (code 4): please re-authenticate.');
-        }
-        if (pollJson && pollJson.code !== 0 && pollJson.code !== 200) {
-          throw new Error(pollJson.msg || pollJson.message || `pollState failed with code ${pollJson.code}`);
-        }
-
-        const devList = Array.isArray(pollJson?.result) ? pollJson.result : [];
-        const devInfo = devList.find((d: any) => d && d.deviceName === dn);
-
-        if (!devInfo) {
-          throw new Error(`Device ${dn} not found in pollState response.`);
-        }
+        const devInfo = await this.device(signal);
 
         const rawState = typeof devInfo.deviceState === 'number' ? devInfo.deviceState : -1;
         const statusMeta = CREALITY_DEVICE_STATUS[rawState] ?? { runState: 'unknown', label: 'Unknown' };
 
         // 2. Fetch timeseries (current temps, speed)
-        const timeseriesUrl = crealityCloudGatewayUrl(
-          this.printer,
-          'api',
-          `/api/rest/iotrouter/${tbId}/values/timeseries?keys=&useStrictDataTypes=true`
-        );
-        const tsTimeout = AbortSignal.timeout(10_000);
-        const tsCombinedSignal = AbortSignal.any([signal, tsTimeout]);
-
-        const tsRes = await fetch(timeseriesUrl, { headers, signal: tsCombinedSignal });
-        if (tsRes.status === 401 || tsRes.status === 403) {
-          throw new Error(`Creality Cloud telemetry auth rejected (${tsRes.status})`);
-        }
-        const tsJson = tsRes.ok ? await tsRes.json() : null;
-        if (tsJson && tsJson.code === 4) {
-          throw new Error('Creality Cloud telemetry session expired (code 4)');
-        }
+        const { json: tsJson } = await this.read(`/api/rest/iotrouter/${tbId}/values/timeseries?keys=&useStrictDataTypes=true`, undefined, signal);
         const normalizedTs = normalizeCloudTimeseries(tsJson?.result);
 
         // 3. Fetch attributes (target temps, fans, total layers)
-        const attributesUrl = crealityCloudGatewayUrl(
-          this.printer,
-          'api',
-          `/api/rest/iotrouter/plugins/telemetry/${tbId}/values/attributes?key=`
-        );
-        const attrTimeout = AbortSignal.timeout(10_000);
-        const attrCombinedSignal = AbortSignal.any([signal, attrTimeout]);
-
-        const attrRes = await fetch(attributesUrl, { headers, signal: attrCombinedSignal });
-        if (attrRes.status === 401 || attrRes.status === 403) {
-          throw new Error(`Creality Cloud attributes auth rejected (${attrRes.status})`);
-        }
-        const attrJson = attrRes.ok ? await attrRes.json() : null;
-        if (attrJson && attrJson.code === 4) {
-          throw new Error('Creality Cloud attributes session expired (code 4)');
-        }
+        const { json: attrJson } = await this.read(`/api/rest/iotrouter/plugins/telemetry/${tbId}/values/attributes?key=`, undefined, signal);
         const attrList = Array.isArray(attrJson?.result) ? attrJson.result : [];
         const attrMap: Record<string, unknown> = {};
         for (const item of attrList) {
@@ -681,21 +635,10 @@ export class CrealityCloudApi implements PrinterApi {
         const isMultiColor = Number(devInfo.multicolor) === 1 || attrMap['cfsInsert'] === 1;
         if (isMultiColor) {
           try {
-            const cfsUrl = crealityCloudGatewayUrl(this.printer, 'api', `/api/rest/iotrouter/rpc/twoway/${tbId}`);
-            const cfsTimeout = AbortSignal.timeout(10_000);
-            const cfsCombinedSignal = AbortSignal.any([signal, cfsTimeout]);
-            const cfsRes = await fetch(cfsUrl, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({ method: 'get', params: { cfsList: 1 } }),
-              signal: cfsCombinedSignal
-            });
-            if (cfsRes.ok) {
-              const cfsJson = await cfsRes.json();
-              if (cfsJson?.code === 0 || cfsJson?.code === 200) {
-                filaments = parseCfsInventory(cfsJson.result);
-                filamentSlots = parseCfsFilamentSlots(cfsJson.result);
-              }
+            const { json: cfsJson } = await this.read(`/api/rest/iotrouter/rpc/twoway/${tbId}`, { method: 'get', params: { cfsList: 1 } }, signal);
+            if (cfsJson?.code === 0 || cfsJson?.code === 200) {
+              filaments = parseCfsInventory(cfsJson.result);
+              filamentSlots = parseCfsFilamentSlots(cfsJson.result);
             }
           } catch {
             // Ignore optional CFS fetch failures to keep basic state monitoring active
@@ -846,32 +789,7 @@ export class CrealityCloudApi implements PrinterApi {
       throw new Error('Creality Cloud requires User ID, Token, Device DN (serial), and Device tbId (cloud_device_id).');
     }
 
-    const url = crealityCloudGatewayUrl(this.printer, 'api', '/api/rest/print/cluster/devices/pollState');
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: createCrealityDeviceHeaders({ userId, token }),
-      body: JSON.stringify({ dnList: [dn] }),
-      signal: AbortSignal.timeout(10_000)
-    });
-
-    if (!res.ok) {
-      throw new Error(`Creality Cloud connection test failed with status ${res.status}.`);
-    }
-
-    const json = await res.json().catch(() => null);
-    if (json && json.code === 4) {
-      throw new Error('Creality Cloud session expired (code 4): please re-authenticate.');
-    }
-    if (json && json.code !== 0 && json.code !== 200) {
-      throw new Error(json.msg || json.message || `pollState failed with code ${json.code}`);
-    }
-
-    const devList = Array.isArray(json?.result) ? json.result : [];
-    const dev = devList.find((d: any) => d && d.deviceName === dn);
-
-    if (!dev) {
-      throw new Error(`Device ${dn} not found in pollState response.`);
-    }
+    const dev = await this.device();
 
     const devState = typeof dev.deviceState === 'number' ? dev.deviceState : -1;
     const statusMeta = CREALITY_DEVICE_STATUS[devState] ?? { runState: 'unknown', label: 'Unknown' };

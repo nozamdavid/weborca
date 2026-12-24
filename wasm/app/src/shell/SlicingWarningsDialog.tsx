@@ -16,6 +16,8 @@ export const SlicingWarningsDialog: React.FC = () => {
         return t('The bed temperature is at or above this filament’s softening temperature. In an enclosed printer, heat buildup may cause nozzle clogging. Open the enclosure or improve ventilation.');
       case 'not_support_traditional_timelapse':
         return t('Enabling traditional timelapse photography may cause surface imperfections. It is recommended to change to smooth mode.');
+      case 'A G-code path goes beyond plate boundaries.':
+        return t('A G-code path goes beyond plate boundaries.');
       default:
         return warning;
     }

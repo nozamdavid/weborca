@@ -13,8 +13,9 @@
  *   - Job controls: Pause, Resume, Stop (Cancel print).
  *   - Backward-compatible legacy fallback for API-key mode.
  */
+import { gatewayFetch } from './gatewayFetch';
 import { authHeaders, describeFetchFailure, httpUrl, sendWithProgress } from './gatewayUrl';
-import { usePrinterConnectionStore } from './connectionStore';
+import { withSignIn } from './connectionStore';
 import type {
   ConnectOptions,
   Heater,
@@ -31,14 +32,6 @@ export interface PrusaGatewayTarget {
   print_host?: string;
   cloud_region?: PhysicalPrinter['cloud_region'];
   cloud_account?: string;
-}
-
-/** Browser account session, independent of selecting or saving any printer. */
-function retainPrusaConnectLogin(target: PrusaGatewayTarget | undefined, tokens: PrusaConnectTokens): void {
-  usePrinterConnectionStore.getState().savePrusaSession({ host_type: 'prusaconnect',
-    print_host: target?.print_host ?? 'connect.prusa3d.com',
-    cloud_region: target?.cloud_region, cloud_account: target?.cloud_account,
-    printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token });
 }
 
 export interface PrusaConnectTokens {
@@ -86,7 +79,7 @@ export async function startPrusaConnectLogin(target?: PrusaGatewayTarget): Promi
   verifier: string;
 }> {
   const url = `${gatewayPrefix(target)}/auth/start`;
-  const res = await fetch(url, { method: 'POST' });
+  const res = await gatewayFetch(url, { method: 'POST' });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     throw new Error(`Failed to start Prusa Connect login (${res.status}): ${text || res.statusText}`);
@@ -102,7 +95,7 @@ export async function completePrusaConnectLogin(
   params: { pasted: string; state?: string; verifier?: string }
 ): Promise<PrusaConnectTokens> {
   const url = `${gatewayPrefix(target)}/auth/complete`;
-  const res = await fetch(url, {
+  const res = await gatewayFetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params)
@@ -118,9 +111,7 @@ export async function completePrusaConnectLogin(
     }
     throw new Error(errMessage);
   }
-  const tokens = await res.json();
-  retainPrusaConnectLogin(target, tokens);
-  return tokens;
+  return res.json();
 }
 
 /** Credentials are sent only to the configured gateway, which submits to Account. */
@@ -130,95 +121,38 @@ export async function submitPrusaConnectLogin(
   input: { email: string; password: string } | { code: string }
 ): Promise<PrusaConnectTokens | { mfaRequired: true }> {
   const route = 'password' in input ? 'password' : 'otp';
-  const res = await fetch(`${gatewayPrefix(target)}/auth/${route}`, {
+  const res = await gatewayFetch(`${gatewayPrefix(target)}/auth/${route}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ state, ...input })
   });
   if (!res.ok) throw new Error('Prusa Account sign-in failed. Check your password or code and start again. Social login, passkeys and CAPTCHA are unsupported.');
-  const result = await res.json();
-  if (!('mfaRequired' in result)) retainPrusaConnectLogin(target, result);
-  return result;
+  return res.json();
 }
 
 export async function cancelPrusaConnectLogin(target: PrusaGatewayTarget | undefined, state: string): Promise<void> {
   if (!state) return;
-  await fetch(`${gatewayPrefix(target)}/auth/cancel`, {
+  await gatewayFetch(`${gatewayPrefix(target)}/auth/cancel`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state })
   }).catch(() => {});
 }
 
 /**
- * Manually refreshes rotating tokens.
+ * Exchanges a refresh token, which works once, for a new pair. Used through `withSignIn`, which does that once for all tabs.
+ * The timeout is longer than the gateway's: giving up before its answer would lose the new pair.
  */
-export async function refreshPrusaConnectToken(
-  target: PrusaGatewayTarget | undefined,
-  refreshToken: string
-): Promise<PrusaConnectTokens> {
-  const url = `${gatewayPrefix(target)}/auth/refresh`;
-  const res = await fetch(url, {
+export async function refreshPrusaConnectToken(refreshToken: string): Promise<Pick<PhysicalPrinter, 'printhost_apikey' | 'cloud_refresh_token'>> {
+  const res = await gatewayFetch(`${gatewayPrefix()}/auth/refresh`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ refresh_token: refreshToken })
+    body: JSON.stringify({ refresh_token: refreshToken }),
+    signal: AbortSignal.timeout(45_000)
   });
   if (!res.ok) {
-    throw new Error(`Failed to refresh token (${res.status})`);
+    throw Object.assign(new Error(res.status === 401 ? 'Prusa Connect signed you out. Sign in again in the printer settings.'
+      : `The Prusa Connect sign-in could not be renewed (${res.status}). Try again later.`), { status: res.status });
   }
-  return res.json();
-}
-
-/**
- * Fetches user profile and teams list.
- */
-export async function fetchPrusaConnectUser(
-  target: PrusaGatewayTarget | undefined,
-  accessToken: string,
-  refreshToken?: string
-): Promise<PrusaConnectUser> {
-  const url = `${gatewayPrefix(target)}/app/login`;
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${accessToken}`
-  };
-  if (refreshToken) headers['x-prusa-refresh-token'] = refreshToken;
-
-  const res = await fetch(url, { headers });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch Prusa user (${res.status})`);
-  }
-  const data = await res.json();
-  const u = data.user || {};
-  const firstName = u.first_name || '';
-  const lastName = u.last_name || '';
-  const name = `${firstName} ${lastName}`.trim() || u.public_name || 'Prusa User';
-  return {
-    public_name: u.public_name,
-    first_name: u.first_name,
-    last_name: u.last_name,
-    name,
-    default_team_id: u.default_team_id || 0,
-    teams: u.teams || []
-  };
-}
-
-/**
- * Fetches list of printers associated with the user account.
- */
-export async function fetchPrusaConnectPrinters(
-  target: PrusaGatewayTarget | undefined,
-  accessToken: string,
-  refreshToken?: string
-): Promise<PrusaConnectPrinter[]> {
-  const url = `${gatewayPrefix(target)}/app/printers`;
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${accessToken}`
-  };
-  if (refreshToken) headers['x-prusa-refresh-token'] = refreshToken;
-
-  const res = await fetch(url, { headers });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch Prusa printers (${res.status})`);
-  }
-  const data = await res.json();
-  return Array.isArray(data.printers) ? data.printers : [];
+  const tokens: PrusaConnectTokens = await res.json();
+  return { printhost_apikey: tokens.access_token, cloud_refresh_token: tokens.refresh_token };
 }
 
 const PRUSA_CONNECT_STATE_MAP: Record<string, PrinterRunState> = {
@@ -289,42 +223,31 @@ function assignedFilamentSlots(value: any): PrinterFilamentSlot[] | undefined {
   }));
 }
 
-export class PrusaConnectApi implements PrinterApi {
-  private currentJobId?: number;
+interface PrusaRequest { method?: string; body?: any; headers?: Record<string, string>; signal?: AbortSignal }
 
-  constructor(private printer: PhysicalPrinter) {}
+export class PrusaConnectApi implements PrinterApi {
+  private printer: PhysicalPrinter;
+
+  constructor(printer: PhysicalPrinter) { this.printer = { ...printer }; }
 
   private get gatewayBase(): string {
     return '';
   }
 
   private authHeaders(): Record<string, string> {
-    const headers: Record<string, string> = {};
-    if (this.printer.printhost_apikey) {
-      headers['Authorization'] = `Bearer ${this.printer.printhost_apikey}`;
-    }
-    if (this.printer.cloud_refresh_token) {
-      headers['x-prusa-refresh-token'] = this.printer.cloud_refresh_token;
-    }
-    return headers;
+    return this.printer.printhost_apikey ? { Authorization: `Bearer ${this.printer.printhost_apikey}` } : {};
   }
 
-  private handleUpdatedTokens(res: Response) {
-    const newAccess = res.headers.get('x-prusa-access-token');
-    const newRefresh = res.headers.get('x-prusa-refresh-token');
-    if (newAccess) {
-      const source = { ...this.printer };
-      this.printer = { ...this.printer, printhost_apikey: newAccess,
-        cloud_refresh_token: newRefresh || this.printer.cloud_refresh_token };
-      try {
-        usePrinterConnectionStore.getState().updateCloudTokens(source, newAccess, newRefresh || undefined);
-      } catch {
-        // ignore update failure in headless contexts
-      }
-    }
+  /** Sends a request, and once more with a renewed sign-in when Prusa refuses the current one. */
+  private signedIn<T>(send: () => Promise<T>): Promise<T> {
+    return withSignIn(this.printer, send, refreshPrusaConnectToken);
   }
 
-  private async fetchJson<T>(subpath: string, options: { method?: string; body?: any; headers?: Record<string, string>; signal?: AbortSignal } = {}): Promise<T> {
+  private fetchJson<T>(subpath: string, options?: PrusaRequest): Promise<T> {
+    return this.signedIn(() => this.request<T>(subpath, options));
+  }
+
+  private async request<T>(subpath: string, options: PrusaRequest = {}): Promise<T> {
     const url = `${this.gatewayBase}${subpath.startsWith('/') ? subpath : '/' + subpath}`;
     const reqHeaders: Record<string, string> = {
       ...this.authHeaders(),
@@ -336,7 +259,7 @@ export class PrusaConnectApi implements PrinterApi {
 
     let res: Response;
     try {
-      res = await fetch(url, {
+      res = await gatewayFetch(url, {
         method: options.method || 'GET',
         headers: reqHeaders,
         signal: options.signal,
@@ -347,7 +270,6 @@ export class PrusaConnectApi implements PrinterApi {
     }
 
     options.signal?.throwIfAborted();
-    this.handleUpdatedTokens(res);
 
     if (!res.ok) {
       let errText = `HTTP ${res.status}`;
@@ -358,7 +280,7 @@ export class PrusaConnectApi implements PrinterApi {
         const t = await res.text().catch(() => '');
         if (t) errText = t;
       }
-      throw new Error(`Prusa Connect error (${res.status}): ${errText}`);
+      throw Object.assign(new Error(`Prusa Connect error (${res.status}): ${errText}`), { status: res.status });
     }
 
     if (res.status === 204) return undefined as any;
@@ -408,8 +330,9 @@ export class PrusaConnectApi implements PrinterApi {
           controller.signal.addEventListener('abort', () => resolve(null), { once: true });
           budgetTimer = setTimeout(() => controller.abort(), MATERIALS_BUDGET_MS);
         });
+        // Only the printer's own reading renews the sign-in. The extras come again with the next poll.
         const materials = Promise.race([
-          this.fetchJson<any>(`/_printer/prusa-connect/app/printers/${uuid}/materials`, { signal: AbortSignal.any([signal, controller.signal]) }).catch(() => null),
+          this.request<any>(`/_printer/prusa-connect/app/printers/${uuid}/materials`, { signal: AbortSignal.any([signal, controller.signal]) }).catch(() => null),
           budget
         ]).finally(() => {
           clearTimeout(budgetTimer);
@@ -417,7 +340,7 @@ export class PrusaConnectApi implements PrinterApi {
         });
         const [printer, camerasRes, materialsRes] = await Promise.all([
           this.fetchJson<any>(`/_printer/prusa-connect/app/printers/${uuid}`, { signal }),
-          this.fetchJson<any>(`/_printer/prusa-connect/app/printers/${uuid}/cameras`, { signal }).catch(() => null),
+          this.request<any>(`/_printer/prusa-connect/app/printers/${uuid}/cameras`, { signal }).catch(() => null),
           materials
         ]);
 
@@ -487,12 +410,11 @@ export class PrusaConnectApi implements PrinterApi {
           for (const c of camerasRes.cameras) {
             const camId = c.id;
             const camName = c.name || 'Camera';
-            const token = encodeURIComponent(this.printer.printhost_apikey || '');
-            const snapUrl = `${this.gatewayBase}/_printer/prusa-connect/camera/snapshot?uuid=${encodeURIComponent(uuid)}&cam_id=${encodeURIComponent(camId)}&token=${token}`;
             webcams.push({
               name: camName,
-              url: snapUrl,
-              snapshot: true
+              url: `${this.gatewayBase}/_printer/prusa-connect/camera/snapshot?uuid=${encodeURIComponent(uuid)}&cam_id=${encodeURIComponent(camId)}`,
+              snapshot: true,
+              authorization: this.authHeaders().Authorization
             });
           }
         }
@@ -504,6 +426,7 @@ export class PrusaConnectApi implements PrinterApi {
           fans: [],
           progress,
           file,
+          jobId: printer.job_info?.id,
           elapsed,
           remaining,
           speedFactor: typeof printer.speed === 'number' ? printer.speed : undefined,
@@ -537,10 +460,9 @@ export class PrusaConnectApi implements PrinterApi {
   // ---------------------------------------------------------------------------
   // PrinterApi: upload()
   // ---------------------------------------------------------------------------
-  async upload({ filename, gcode, print, onProgress }: UploadOptions): Promise<void> {
-    if (!this.printer.cloud_device_id) {
-      return this.legacyUpload({ filename, gcode, print, onProgress });
-    }
+  async upload(options: UploadOptions): Promise<void> {
+    if (!this.printer.cloud_device_id) return this.legacyUpload(options);
+    const { filename, gcode, print, onProgress, beforeStart } = options;
 
     const uuid = this.printer.cloud_device_id;
     const teamId = this.printer.cloud_team_id || '0';
@@ -583,7 +505,7 @@ export class PrusaConnectApi implements PrinterApi {
     // 3. PUT raw file bytes
     const rawUrl = `${this.gatewayBase}/_printer/prusa-connect/app/teams/${teamId}/files/raw?upload_id=${encodeURIComponent(uploadId)}`;
     try {
-      const rawResText = await sendWithProgress(
+      const rawResText = await this.signedIn(() => sendWithProgress(
         'PUT',
         rawUrl,
         {
@@ -593,7 +515,7 @@ export class PrusaConnectApi implements PrinterApi {
         },
         new Blob([gcode as BlobPart]),
         onProgress
-      );
+      ));
 
       let fileData: any = {};
       try {
@@ -607,14 +529,17 @@ export class PrusaConnectApi implements PrinterApi {
       }
 
       // 4. Add to print queue (print immediately or append to queue)
-      await this.fetchJson(`/_printer/prusa-connect/app/printers/${uuid}/queue`, {
-        method: 'POST',
-        body: {
-          hash,
-          team_id: Number(teamId),
-          position: print ? 0 : -1,
-          ...(print ? { set_ready: true } : {})
-        }
+      await this.signedIn(() => {
+        beforeStart?.();
+        return this.request(`/_printer/prusa-connect/app/printers/${uuid}/queue`, {
+          method: 'POST',
+          body: {
+            hash,
+            team_id: Number(teamId),
+            position: print ? 0 : -1,
+            ...(print ? { set_ready: true } : {})
+          }
+        });
       });
     } catch (uploadErr) {
       // Abort upload to free quota
@@ -632,32 +557,19 @@ export class PrusaConnectApi implements PrinterApi {
   // ---------------------------------------------------------------------------
   // Controls: pausePrint, resumePrint, cancelPrint
   // ---------------------------------------------------------------------------
-  async pausePrint(): Promise<void> {
-    if (!this.printer.cloud_device_id) return this.legacyPausePrint();
+  /** Goes to the printer, whatever job it is at. A renewed sign-in takes a while, so `beforeSend` looks again after it. */
+  private async command(command: string, beforeSend?: () => void): Promise<void> {
     const uuid = this.printer.cloud_device_id;
-    await this.fetchJson(`/_printer/prusa-connect/app/printers/${uuid}/commands/sync`, {
-      method: 'POST',
-      body: { command: 'PAUSE_PRINT', kwargs: {} }
+    // The API-key mode has no controls.
+    if (!uuid) return;
+    await this.signedIn(async () => {
+      beforeSend?.();
+      return this.request(`/_printer/prusa-connect/app/printers/${uuid}/commands/sync`, { method: 'POST', body: { command, kwargs: {} } });
     });
   }
-
-  async resumePrint(): Promise<void> {
-    if (!this.printer.cloud_device_id) return this.legacyResumePrint();
-    const uuid = this.printer.cloud_device_id;
-    await this.fetchJson(`/_printer/prusa-connect/app/printers/${uuid}/commands/sync`, {
-      method: 'POST',
-      body: { command: 'RESUME_PRINT', kwargs: {} }
-    });
-  }
-
-  async cancelPrint(): Promise<void> {
-    if (!this.printer.cloud_device_id) return this.legacyCancelPrint();
-    const uuid = this.printer.cloud_device_id;
-    await this.fetchJson(`/_printer/prusa-connect/app/printers/${uuid}/commands/sync`, {
-      method: 'POST',
-      body: { command: 'STOP_PRINT', kwargs: {} }
-    });
-  }
+  pausePrint(beforeSend?: () => void): Promise<void> { return this.command('PAUSE_PRINT', beforeSend); }
+  resumePrint(beforeSend?: () => void): Promise<void> { return this.command('RESUME_PRINT', beforeSend); }
+  cancelPrint(beforeSend?: () => void): Promise<void> { return this.command('STOP_PRINT', beforeSend); }
 
   // ---------------------------------------------------------------------------
   // Backward-compatible legacy fallback for API-key mode
@@ -665,7 +577,7 @@ export class PrusaConnectApi implements PrinterApi {
   private async legacyVersion(signal?: AbortSignal): Promise<{ text: string; putUpload: boolean }> {
     let res: Response;
     try {
-      res = await fetch(httpUrl(this.printer, '/api/version'), { headers: authHeaders(this.printer), signal });
+      res = await gatewayFetch(httpUrl(this.printer, '/api/version'), { headers: authHeaders(this.printer), signal });
     } catch (e: any) {
       if (signal?.aborted) throw e;
       throw new Error(await describeFetchFailure(this.printer, undefined, e));
@@ -713,8 +625,9 @@ export class PrusaConnectApi implements PrinterApi {
     };
   }
 
-  private async legacyUpload({ filename, gcode, print, onProgress }: UploadOptions): Promise<void> {
+  private async legacyUpload({ filename, gcode, print, onProgress, beforeStart }: UploadOptions): Promise<void> {
     const { putUpload } = await this.legacyVersion();
+    beforeStart?.();
     const headers = authHeaders(this.printer);
     if (putUpload) {
       await sendWithProgress(
@@ -736,17 +649,5 @@ export class PrusaConnectApi implements PrinterApi {
     if (print) form.append('to_print', 'True');
     form.append('file', new Blob([gcode as BlobPart]), filename);
     await sendWithProgress('POST', httpUrl(this.printer, '/api/files/local'), headers, form, onProgress);
-  }
-
-  private async legacyPausePrint(): Promise<void> {
-    // Legacy stub
-  }
-
-  private async legacyResumePrint(): Promise<void> {
-    // Legacy stub
-  }
-
-  private async legacyCancelPrint(): Promise<void> {
-    // Legacy stub
   }
 }

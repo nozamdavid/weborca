@@ -1,14 +1,16 @@
-import { bambuCloudApiUrl, bambuCloudMqttUrl } from './gatewayUrl';
-import { deriveBambuState, mergeBambuReport } from './bambu';
+import { gatewayFetch } from './gatewayFetch';
+import { BAMBU_ACCOUNT_ONLY, bambuCloudApiUrl, bambuCloudMqttUrl, fetchGatewayStatus } from './gatewayUrl';
+import { bambuStatus, deriveBambuState, mergeBambuReport, watchSilence } from './bambu';
+import { translate } from '../i18n';
 import type { PhysicalPrinter, PrinterApi, PrinterState, ConnectOptions, UploadOptions } from './types';
-import { usePrinterConnectionStore } from './connectionStore';
+import { withSignIn } from './connectionStore';
 import { accountRequest } from './bambuAccount';
 
 export interface BambuCloudDevice { dev_id: string; name: string }
 
 export async function cloudJson(printer: PhysicalPrinter, path: string, init: RequestInit = {}): Promise<any> {
   const signal = init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
-  const response = await fetch(bambuCloudApiUrl(printer, path), { ...init, signal, cache: 'no-store', redirect: 'error' });
+  const response = await gatewayFetch(bambuCloudApiUrl(printer, path), { ...init, signal, cache: 'no-store', redirect: 'error' });
   const data = await response.json().catch(() => null);
   if (!response.ok) throw Object.assign(new Error(`Cloud API answered ${response.status}.`), { status: response.status });
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid cloud API response.');
@@ -23,53 +25,24 @@ export async function loginBambuCloud(printer: PhysicalPrinter, account: string,
   });
   if (login.loginType === 'verifyCode') throw new Error('Verification code required (check email).');
   if (typeof login.accessToken !== 'string' || !login.accessToken) throw new Error('No access token returned.');
-  return fetchBambuCloudSession({ ...printer, printhost_apikey: login.accessToken,
+  // This sign-in is new. Without an id it is not exchanged for the one saved for this printer.
+  return fetchBambuCloudSession({ ...printer, id: '', printhost_apikey: login.accessToken,
     cloud_refresh_token: typeof login.refreshToken === 'string' ? login.refreshToken : undefined }, signal);
 }
 
-const renewals = new Map<string, Promise<{ accessToken: string; refreshToken: string }>>();
-
-/** One renewal per credential pair; logout/replacement cannot be overwritten by a late response. */
-async function accountJson(printer: PhysicalPrinter, path: string, signal?: AbortSignal): Promise<any> {
+/** An account request. `printer` gets the new sign-in when it had to be renewed. */
+function accountJson(printer: PhysicalPrinter, path: string, signal?: AbortSignal): Promise<any> {
   if (printer.id === 'bambu-account') return accountRequest(path, signal);
-  const wasSaved = usePrinterConnectionStore.getState().printers.some(p => p.id === printer.id);
-  const read = async () => {
-    const data = await cloudJson(printer, path, { signal, headers: { authorization: `Bearer ${printer.printhost_apikey}` } });
-    signal?.throwIfAborted();
-    if (wasSaved && !usePrinterConnectionStore.getState().printers.some(p => p.id === printer.id &&
-      p.host_type === printer.host_type && p.print_host === printer.print_host && p.cloud_account === printer.cloud_account &&
-      p.printhost_apikey === printer.printhost_apikey && p.cloud_refresh_token === printer.cloud_refresh_token))
-      throw new DOMException('Session superseded', 'AbortError');
-    return data;
-  };
-  try { return await read(); } catch (error) {
-    if ((error as { status?: number }).status !== 401 || !printer.cloud_refresh_token) throw error;
-    const original = { ...printer };
-    const key = JSON.stringify([printer.printhost_apikey, printer.cloud_refresh_token]);
-    let renewal = renewals.get(key);
-    if (!renewal) {
-      renewal = cloudJson(printer, '/v1/user-service/user/refreshtoken', { method: 'POST',
-        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ refreshToken: printer.cloud_refresh_token })
-      }).then(data => {
-        if (typeof data.accessToken !== 'string' || !data.accessToken || typeof data.refreshToken !== 'string' || !data.refreshToken)
-          throw new Error('Cloud renewal unavailable. Sign in again.');
-        return { accessToken: data.accessToken, refreshToken: data.refreshToken };
-      }).finally(() => renewals.delete(key));
-      renewals.set(key, renewal);
-    }
-    const tokens = await renewal;
-    signal?.throwIfAborted();
-    const store = usePrinterConnectionStore.getState();
-    const saved = store.printers.find(p => p.id === original.id);
-    if (wasSaved && !saved) throw new DOMException('Session superseded', 'AbortError');
-    if (saved && saved.printhost_apikey === tokens.accessToken && saved.cloud_refresh_token === tokens.refreshToken) {
-      Object.assign(printer, { printhost_apikey: tokens.accessToken, cloud_refresh_token: tokens.refreshToken });
-    } else {
-      if (!store.updateCloudTokens(original, tokens.accessToken, tokens.refreshToken)) throw new DOMException('Session superseded', 'AbortError');
-      Object.assign(printer, { printhost_apikey: tokens.accessToken, cloud_refresh_token: tokens.refreshToken });
-    }
-    return read();
-  }
+  return withSignIn(printer,
+    () => cloudJson(printer, path, { signal, headers: { authorization: `Bearer ${printer.printhost_apikey}` } }),
+    async refreshToken => {
+      // The caller's signal does not stop a renewal: the old refresh token may already be used up.
+      const data = await cloudJson(printer, '/v1/user-service/user/refreshtoken', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ refreshToken }) });
+      if (typeof data.accessToken !== 'string' || !data.accessToken || typeof data.refreshToken !== 'string' || !data.refreshToken)
+        throw new Error('Cloud renewal unavailable. Sign in again.');
+      return { printhost_apikey: data.accessToken, cloud_refresh_token: data.refreshToken };
+    });
 }
 
 export async function fetchBambuCloudSession(printer: PhysicalPrinter, signal?: AbortSignal) {
@@ -111,12 +84,13 @@ export async function makerWorldFile(
   const url = await makerWorldDownload(printer, designId, signal);
   onProgress?.(undefined);
   const transferSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(65_000)]) : AbortSignal.timeout(65_000);
-  const response = await fetch(bambuCloudApiUrl(printer, '/v1/design-service/model-bytes'), {
+  // The app server gets the file from the CDN and sends no cookies there. It needs this site's own: a test site asks for the tester session.
+  const response = await gatewayFetch(bambuCloudApiUrl(printer, '/v1/design-service/model-bytes'), {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url }),
     signal: transferSignal,
-    cache: 'no-store', redirect: 'error', credentials: 'omit'
+    cache: 'no-store', redirect: 'error', credentials: 'same-origin'
   });
-  if (!response.ok || !response.body) throw new Error('Model transfer failed.');
+  if (!response.ok || !response.body) throw new Error(`Model transfer failed (${response.status}).`);
 
   const total = response.headers.has('content-encoding') ? 0 : Number(response.headers.get('content-length'));
   const limit = 100 * 1024 * 1024;
@@ -164,9 +138,18 @@ export class BambuCloudApi implements PrinterApi {
     let report: Record<string, any> = {};
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+    let live = false;
+    const silence = watchSilence(
+      () => ws?.send(JSON.stringify({ type: 'publish', payload: { pushing: { sequence_id: '0', command: 'pushall' } } })),
+      () => {
+        onError(new Error(translate('The printer is not responding. Controls are off until it answers.')));
+        ws?.close();
+      }
+    );
 
     const tryConnect = () => {
       if (closed) return;
+      live = false;
       try {
         const username = this.printer.printhost_user;
         const token = this.printer.printhost_apikey;
@@ -206,15 +189,16 @@ export class BambuCloudApi implements PrinterApi {
               // send get_version
               ws?.send(JSON.stringify({ type: 'publish', payload: { info: { sequence_id: '0', command: 'get_version' } } }));
               ws?.send(JSON.stringify({ type: 'publish', payload: { pushing: { sequence_id: '0', command: 'pushall' } } }));
-            } else if (msg.type === 'report' && msg.payload) {
-              const update = msg.payload.print;
-              if (!update || typeof update !== 'object' || Array.isArray(update) ||
-                  Object.keys(update).every(key => ['sequence_id', 'command', 'result', 'reason'].includes(key))) return;
+            } else if (msg.type === 'report') {
+              const update = bambuStatus(msg.payload);
+              if (!update) return;
               report = mergeBambuReport(report, update);
               const state = deriveBambuState(report);
-              // Version/control replies cannot complete initial telemetry recovery.
-              if (typeof report.gcode_state !== 'string' && state.heaters.length === 0) return;
+              // The first reading needs a run state or a temperature.
+              if (!live && typeof report.gcode_state !== 'string' && state.heaters.length === 0) return;
+              live = true;
               onState(state);
+              if (!closed) silence.heard();
             }
           } catch {
             // ignore malformed reports
@@ -224,6 +208,7 @@ export class BambuCloudApi implements PrinterApi {
         ws.onclose = () => {
           if (ws !== socket) return;
           clearTimeout(handshakeTimer);
+          silence.stop();
           if (!closed) {
             onError(new Error('Cloud MQTT disconnected. Reconnecting...'));
             clearTimeout(reconnectTimer);
@@ -239,12 +224,18 @@ export class BambuCloudApi implements PrinterApi {
       }
     };
 
-    tryConnect();
+    void fetchGatewayStatus().then(gateway => {
+      if (closed) return;
+      // The browser cannot tell a missing relay from a lost connection, so it would try the socket forever.
+      if (gateway?.bambuMonitoring === false) onError(Object.assign(new Error(translate(BAMBU_ACCOUNT_ONLY)), { retry: false }));
+      else tryConnect();
+    });
 
     return () => {
       closed = true;
       clearTimeout(reconnectTimer);
       clearTimeout(handshakeTimer);
+      silence.stop();
       ws?.close();
     };
   }
@@ -258,16 +249,12 @@ export class BambuCloudApi implements PrinterApi {
     }
 
     try {
-      const data = await cloudJson(this.printer, '/v1/iot-service/api/user/bind', {
-        headers: {
-          'Authorization': `Bearer ${token}`
-        }
-      });
+      const data = await accountJson(this.printer, '/v1/iot-service/api/user/bind');
       const device = Array.isArray(data.devices) ? data.devices.find((d: any) => d?.dev_id === serial) : undefined;
       if (!device) {
         throw new Error('Device not found or not bound to this account.');
       }
-      return `Bambu Cloud configured (read-only). Connected to ${device.name || device.dev_id}.`;
+      return `Signed in to Bambu Cloud (read-only). ${device.name || device.dev_id} belongs to this account.`;
     } catch (e) {
       throw new Error(`Cloud test failed: ${e instanceof Error ? e.message : String(e)}`);
     }

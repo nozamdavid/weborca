@@ -45,10 +45,17 @@ export interface PreviewStatistics {
   timeS: number;
   filamentMm: number;
   filamentG: number;
+  /** The purged part of the two totals, for Orca files that have any. */
+  flushedMm?: number;
+  flushedG?: number;
   travelDistance?: number;
   travelMoves?: number;
   features: SliceFeatureStat[];
+  /** Filament names and colours read from the G-code itself, by slot. */
+  fileFilaments?: { names: string[]; colors: string[] };
   error?: string;
+  /** Set with an error when the viewer had already dropped what it showed. */
+  replaced?: boolean;
 }
 
 export type PreviewViewType =

@@ -22,15 +22,20 @@ export const ViewTypeLegend: React.FC = () => {
   const toggleOption = usePreviewStore(s => s.toggleOptionAction);
   const selectedFilaments = useAppStore(s => s.selectedFilaments);
   const currentConfig = useAppStore(s => s.currentConfig);
+  // An opened G-code keeps its own filaments; the project's presets only describe what was sliced here.
+  const imported = useAppStore(s => /\.(gcode|gco|bgcode)$/i.test(s.modelFile?.name ?? ''));
+  const fileFilaments = usePreviewStore(s => s.stats?.fileFilaments);
   const [isFolded, setIsFolded] = useState(false);
-  const parsedColors = (currentConfig.filament_colour || '').split(';').map(c => c.trim()).filter(Boolean).map(normalizeHexColor);
+  const names = imported ? fileFilaments?.names ?? [] : selectedFilaments;
+  const parsedColors = imported ? fileFilaments?.colors ?? []
+    : (currentConfig.filament_colour || '').split(';').map(c => c.trim()).filter(Boolean).map(normalizeHexColor);
   let displayItems = legend.items || [];
   if (viewType === 'Tool' || viewType === 'ColorPrint' || viewType === 'Summary') {
     displayItems = displayItems.length ? displayItems.map(item => ({
       ...item,
-      name: selectedFilaments[item.id] ? `${t('Filament')} ${item.id + 1} (${selectedFilaments[item.id]})` : item.name,
+      name: names[item.id] ? `${t('Filament')} ${item.id + 1} (${names[item.id]})` : item.name,
       color: viewType === 'Tool' ? item.color : parsedColors[item.id] || item.color
-    })) : selectedFilaments.map((name, id) => ({ id, name: `${t('Filament')} ${id + 1} (${name})`, color: parsedColors[id] || 'var(--accent)', visible: true }));
+    })) : names.map((name, id) => ({ id, name: `${t('Filament')} ${id + 1} (${name})`, color: parsedColors[id] || 'var(--accent)', visible: true }));
   }
   const schemes: Array<[PreviewViewType, string]> = [
     ['FeatureType', 'Line type'], ['Speed', 'Speed'], ['ActualSpeed', 'Actual speed'],

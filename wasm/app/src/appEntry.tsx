@@ -22,8 +22,8 @@ export async function start() {
     root.render(<OctoEverywhereCallback callbackUrl={callbackUrl} />);
     return () => root.unmount();
   }
-  const { default: App } = await import('./App');
-  root.render(<React.StrictMode><App /></React.StrictMode>);
+  const [{ default: App }, { AppBoundary }] = await Promise.all([import('./App'), import('./AppBoundary')]);
+  root.render(<React.StrictMode><AppBoundary><App /></AppBoundary></React.StrictMode>);
   // The cloud session is optional. Render first, then check in the background
   // with a bounded, cancellable request so a stalled gateway cannot hold the UI.
   const cloudStartup = new AbortController();
@@ -31,23 +31,32 @@ export async function start() {
   return async () => {
     cloudStartup.abort();
     const { useAppStore } = await import('./store/appStore');
-    const { useHistoryStore } = await import('./history');
+    const { isInStep, useHistoryStore } = await import('./history');
     const state = useAppStore.getState();
     if (state.isSlicing) state.cancelSlice();
     if (state.isModelLoading || state.isSelectingPreset ||
       state.isSlicing || Object.keys(state.pendingOptions).length || useHistoryStore.getState().isRestoring ||
       state.sessionRecovery === 'restoring') throw new Error('A project operation is still running');
-    if (state.isEngineReady) {
-      const { writeAutosave, readAutosave } = await import('./shell/autosave');
-      // Forced recovery ignores the user's periodic-autosave preference.
-      // An unanswered recovery offer already owns the durable project. A second
-      // gate closure must not replace it with the fresh engine's empty plate.
-      const offeredRecovery = document.getElementById('recovery-dialog') && await readAutosave();
-      if (!offeredRecovery) await writeAutosave();
+    const { describeLastBackup, endAutosaveSession, writeAutosave } = await import('./shell/autosave');
+    const { useEngineStatus } = await import('./engine/orcaEngine');
+    const { cancelOpenEdit, settleOpenEdit, useChanges } = await import('./store/changes');
+    let notice: string | undefined;
+    // A stopped engine has lost the project, so its last backup has to do.
+    if (state.isEngineReady && useEngineStatus.getState().stopped) notice = describeLastBackup();
+    else if (state.isEngineReady) {
+      await settleOpenEdit();
+      if (useChanges.getState().pending) throw new Error('A project operation is still running');
+      // Forced recovery ignores the user's periodic-autosave preference. Backups that are still on offer stay.
+      if (isInStep()) await writeAutosave();
+      else notice = describeLastBackup();
     }
+    // The stores outlive the engine, so an open text panel would point into the next one.
+    await cancelOpenEdit();
     const { stopAppStartup } = await import('./store/appStore');
     stopAppStartup();
     root.unmount();
     useAppStore.setState({ isEngineReady: false });
+    await endAutosaveSession();
+    return notice;
   };
 }

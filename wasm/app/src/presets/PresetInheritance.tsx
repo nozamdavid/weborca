@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from '../i18n';
-import { useAppStore } from '../store/appStore';
+import { changeParent, useAppStore } from '../store/appStore';
 import { systemProfiles } from './systemProfiles';
-import { saveUserPreset } from './presetStorage';
 import type { PresetKind } from './types';
 import { presetDescendsFrom } from './effectivePreset';
 import './PresetInheritance.css';
@@ -37,15 +36,7 @@ export const PresetInheritance: React.FC<{ kind: PresetKind; name: string }> = (
     if (!selected || !inherits) return;
     setBusy(true); setError('');
     try {
-      const userPresets = await saveUserPreset({ ...selected, inherits });
-      useAppStore.setState({ userPresets });
-      if (kind === 'filament') {
-        for (const [index, preset] of app.selectedFilaments.entries()) {
-          if (presetDescendsFrom(kind, preset, name, users)) await app.selectUserPreset(kind, preset, index);
-        }
-      } else if (app.activeUserPreset[kind] && presetDescendsFrom(kind, app.activeUserPreset[kind]!, name, users)) {
-        await app.selectUserPreset(kind, app.activeUserPreset[kind]!);
-      }
+      await changeParent(selected, inherits);
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
     finally { setBusy(false); }
   };

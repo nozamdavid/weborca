@@ -17,7 +17,6 @@ export const ManagePresetsDialog: React.FC = () => {
     processes,
     filaments,
     printers,
-    activeUserPreset,
     selectedProcess,
     selectedFilament,
     selectedPrinter,
@@ -28,6 +27,8 @@ export const ManagePresetsDialog: React.FC = () => {
     importPresetBundleAction,
     exportDesktopArchiveAction
   } = useAppStore();
+
+  const selectedName = (kind: PresetKind) => kind === 'process' ? selectedProcess : kind === 'filament' ? selectedFilament : selectedPrinter;
 
   const [activeKind, setActiveKind] = useState<PresetKind>('process');
   const [selectedPreset, setSelectedPreset] = useState<string>('');
@@ -50,12 +51,7 @@ export const ManagePresetsDialog: React.FC = () => {
       setRenameName('');
       setBundleJsonText('');
 
-      const activeName =
-        managePresetsDialogTarget.targetPresetName ||
-        activeUserPreset[kind] ||
-        (kind === 'process' ? selectedProcess : kind === 'filament' ? selectedFilament : selectedPrinter);
-
-      setSelectedPreset(activeName || '');
+      setSelectedPreset(managePresetsDialogTarget.targetPresetName || selectedName(kind));
     }
   }, [managePresetsDialogTarget]);
 
@@ -72,10 +68,7 @@ export const ManagePresetsDialog: React.FC = () => {
     setSuccessMsg(null);
     setDuplicateName('');
     setRenameName('');
-    const activeName =
-      activeUserPreset[kind] ||
-      (kind === 'process' ? selectedProcess : kind === 'filament' ? selectedFilament : selectedPrinter);
-    setSelectedPreset(activeName || '');
+    setSelectedPreset(selectedName(kind));
   };
 
   const handleDuplicate = async (e?: React.FormEvent) => {
@@ -338,7 +331,7 @@ export const ManagePresetsDialog: React.FC = () => {
                 <optgroup label={t("User Presets (Editable)")}>
                   {currentUserPresets.map((u) => (
                     <option key={u.name} value={u.name}>
-                      {u.name} {activeUserPreset[activeKind] === u.name ? '★ [Active]' : ''}
+                      {u.name} {u.name === selectedName(activeKind) ? '★ [Active]' : ''}
                     </option>
                   ))}
                 </optgroup>

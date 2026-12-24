@@ -1,29 +1,94 @@
 /**
  * Autosave and crash recovery: model or settings changes are written to
- * IndexedDB on the configured interval. On the next start the app offers recovery.
+ * IndexedDB after a few seconds of calm, and at least once per configured interval.
+ * Every tab has its own backup. The next start offers the backups of closed tabs.
  * Saving the project explicitly clears its backup.
  */
-import { getEngine, getConfig, setOptions } from '../engine/orcaEngine';
+import { getEngine, useEngineStatus } from '../engine/orcaEngine';
 import { usePrefsStore } from '../prefs/prefsStore';
 import { usePlateStore } from '../plate/plateStore';
-import { useAppStore } from '../store/appStore';
-import { useHistoryStore, capturePlateState, restorePlatesOnEmptyCanvas } from '../history';
+import { dropOtherDevice, findPresets, followPresets, loadPrinter, persistLastSetup, presetChoice, projectPrinter, select, selectedPresets, selectPresetsUnder, useAppStore } from '../store/appStore';
+import type { AppState, PresetChoice, PresetChoices } from '../store/appStore';
+import { isInStep, useHistoryStore, capturePlateState, restorePlatesOnEmptyCanvas } from '../history';
 import type { HistoryPlateState } from '../history';
 import { usePlatesStore } from '../plates/platesStore';
 import { isDefaultPlateName } from '../plates/plateName';
+import { modifiedSettings } from '../settings/modifiedSettings';
+import { listItems } from '../orcaCloud/codec';
+import type { PresetKind } from '../presets/types';
+import { currentProject, inTurn, useChanges } from '../store/changes';
 import { useAutosaveStatus } from './AutosaveStatus';
-import { usePreviewStore } from '../preview/previewStore';
 
 const DB_NAME = 'orca_autosave_db';
 const STORE = 'autosave';
-const KEY = 'latest';
-export const AUTOSAVE_INTERVAL_MS = 60_000;
+const OPEN_TIMEOUT_MS = 10_000;
+const MAX_SESSIONS = 5;
+const CALM_MS = 3000;
 const VFS_PATH = '/out/autosave.3mf';
+/** The nozzles and the bed, which G-code is made for. */
+const MACHINE_KEYS = ['nozzle_diameter', 'printable_area', 'printable_height'];
 let backupGeneration = 0;
-const clearListeners = new Set<() => void>();
 let pendingWrite: Promise<boolean> | undefined;
 let startupBaseline: string | undefined;
-let ownsSessionBackup = false;
+/** Counts project changes; everything up to savedRevision is backed up or saved. */
+let revision = 0;
+let savedRevision = 0;
+/** The revisions this tab's backup holds and the running writer stores. */
+let storedRevision = -1;
+let writingRevision = -1;
+
+/** The sessions this tab has, each with the function that lets go of its Web Lock. */
+const claimedSessions = new Map<string, () => void>();
+/** The key of the backup this start of the engine writes. */
+let sessionKey = openSession();
+/** The backup restored here. It is dropped in the write that stores this tab's own. */
+let restored: SeenBackup | undefined;
+/** Whether a change, such as a text being typed, was still on its way when the engine stopped. */
+let lostChange = false;
+/** A new session for this tab. A Web Lock of that name tells other tabs that it is open. */
+function openSession(): string {
+  const key = `session-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const isOver = new Promise<void>(resolve => { claimedSessions.set(key, resolve); });
+  navigator.locks?.request(key, () => isOver).catch(err => console.warn('[autosave] no session lock:', err));
+  return key;
+}
+
+/** Takes over a closed session. False when another tab has it open. */
+function claimSession(key: string): Promise<boolean> {
+  if (claimedSessions.has(key) || !navigator.locks) return Promise.resolve(true);
+  return new Promise((resolve, reject) => {
+    navigator.locks.request(key, { ifAvailable: true }, lock => {
+      resolve(!!lock);
+      return lock ? new Promise<void>(isOver => { claimedSessions.set(key, isOver); }) : undefined;
+    }).catch(reject);
+  });
+}
+
+/** After a sign-out. The backups of this tab are now like those of a closed one, and the next start writes its own. */
+export async function endAutosaveSession(): Promise<void> {
+  await pendingWrite?.catch(() => {});
+  for (const isOver of claimedSessions.values()) isOver();
+  claimedSessions.clear();
+  sessionKey = openSession();
+  restored = undefined;
+  storedRevision = -1;
+  useAutosaveStatus.setState({ savedAt: null, startedAt: 0, failed: false });
+}
+
+/** Whether no other tab has the session open. A page being reloaded can hold its lock a moment longer. */
+async function isSessionClosed(key: string): Promise<boolean> {
+  if (claimedSessions.has(key) || !navigator.locks) return true;
+  const wait = new AbortController();
+  const timer = setTimeout(() => wait.abort(), 500);
+  try {
+    await navigator.locks.request(key, { signal: wait.signal }, () => {});
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Capture hydrated preferences before readiness exposes project editing. */
 export async function initializeAutosaveSession(): Promise<void> {
@@ -31,73 +96,190 @@ export async function initializeAutosaveSession(): Promise<void> {
   // geometry/plates with this engine's scene before defining its empty baseline.
   await usePlateStore.getState().refreshObjects();
   startupBaseline = captureAutosaveBaseline();
-  ownsSessionBackup = false;
+  storedRevision = -1;
+  trackChanges();
+  savedRevision = revision;
 }
 
 export interface AutosaveRecord {
   savedAt: number;
+  /** Rises with every write, also while the clock is set back. Earlier releases did not store it. */
+  order?: number;
+  name?: string;
   objects: number;
-  bytes?: Uint8Array;
+  /** A Blob, so that listing the backups does not load them. Earlier releases stored the bytes themselves. */
+  bytes?: Blob | Uint8Array;
   plateState?: HistoryPlateState;
   setup?: {
     vendor: string; printer: string; process: string; filaments: string[]; options: Record<string, string>;
     presetConfig?: Record<string, string>;
     overrides?: { process: Record<string, string>; filament: Record<string, string>; printer: Record<string, string> };
+    /** The selected presets with what the user's held. Earlier releases stored only the names above. */
+    presets?: PresetChoices;
+    calibrationChanges?: AppState['calibrationChanges'];
   };
+  /** The calibration of the objects on the plate, which a project file does not hold. */
+  calibration?: unknown;
 }
+
+/** A stored backup without its geometry, which can be very large. */
+export type AutosaveSession = Omit<AutosaveRecord, 'bytes'> & { key: string };
+
+const orderOf = (record: Pick<AutosaveRecord, 'savedAt' | 'order'>) => record.order ?? record.savedAt;
+
+/** Which backup was listed or restored. Another tab may write a later one under the same key. */
+type SeenBackup = Pick<AutosaveSession, 'key' | 'savedAt' | 'order'>;
+const isBackup = (cursor: IDBCursorWithValue, seen?: SeenBackup) =>
+  !!seen && cursor.key === seen.key && cursor.value.savedAt === seen.savedAt && cursor.value.order === seen.order;
 
 function hasPlateChanges(state: HistoryPlateState): boolean {
   return state.plates.length !== 1 || state.plates.some(plate =>
     plate.locked || !isDefaultPlateName(plate.name, plate.index) || Object.keys(plate.config).length > 0);
 }
 
-function openDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(DB_NAME, 1);
-      req.onupgradeneeded = () => req.result.createObjectStore(STORE);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
+function openDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, 1);
+    let failed = false;
+    const fail = (error: unknown) => { failed = true; clearTimeout(timer); reject(error); };
+    // Browsers can leave an open request unanswered, for example while the site data is being cleared.
+    const timer = setTimeout(() => fail(new Error('Browser storage does not respond')), OPEN_TIMEOUT_MS);
+    request.onupgradeneeded = () => request.result.createObjectStore(STORE);
+    request.onblocked = () => fail(new Error('Browser storage is blocked by another tab'));
+    request.onerror = () => fail(request.error);
+    request.onsuccess = () => {
+      clearTimeout(timer);
+      if (failed) request.result.close();
+      else resolve(request.result);
+    };
   });
 }
 
-async function withStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
+/**
+ * Visits every backup and then runs `finish`, all in one transaction. It rejects, and nothing is changed, when
+ * a step throws or the browser refuses it, for example because the disk is full.
+ */
+async function withBackups(mode: IDBTransactionMode, visit: (cursor: IDBCursorWithValue) => void,
+  finish?: (store: IDBObjectStore) => void): Promise<void> {
   const db = await openDb();
-  if (!db) return undefined;
-  return new Promise((resolve) => {
-    const tx = db.transaction(STORE, mode);
-    const req = run(tx.objectStore(STORE));
-    let result: T | undefined;
-    req.onsuccess = () => { result = req.result; };
-    tx.oncomplete = () => { db.close(); resolve(result); };
-    tx.onerror = tx.onabort = () => { db.close(); resolve(undefined); };
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE, mode);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error ?? new Error('Browser storage failed'));
+      const store = tx.objectStore(STORE);
+      const request = store.openCursor();
+      request.onsuccess = () => {
+        try {
+          const cursor = request.result;
+          if (!cursor) return finish?.(store);
+          visit(cursor);
+          cursor.continue();
+        } catch (err) {
+          reject(err);
+          tx.abort();
+        }
+      };
+    });
+  } finally {
+    db.close();
+  }
 }
 
-export const readAutosave = () => withStore<AutosaveRecord | undefined>('readonly', (s) => s.get(KEY)).then((r) => {
-  if (r) useAutosaveStatus.setState({ savedAt: r.savedAt });
-  return r ?? undefined;
-});
-export const clearAutosave = () => {
+async function readSession(key: string): Promise<AutosaveRecord | undefined> {
+  let record: AutosaveRecord | undefined;
+  await withBackups('readonly', cursor => { if (cursor.key === key) record = cursor.value; });
+  return record;
+}
+
+function sessionOf(cursor: IDBCursorWithValue): AutosaveSession {
+  const { bytes: _, ...session } = cursor.value as AutosaveRecord;
+  return { ...session, key: String(cursor.key) };
+}
+
+/** The backups of this tab and of closed tabs, newest first. */
+export async function listAutosaves(): Promise<AutosaveSession[]> {
+  const sessions: AutosaveSession[] = [];
+  await withBackups('readonly', cursor => { sessions.push(sessionOf(cursor)); });
+  const closed = await Promise.all(sessions.map(session => isSessionClosed(session.key)));
+  return sessions.filter((_, index) => closed[index]).sort((a, b) => orderOf(b) - orderOf(a));
+}
+
+/** The newest backup this tab could be restored from. */
+export async function readAutosave(): Promise<AutosaveRecord | undefined> {
+  const [newest] = await listAutosaves();
+  return newest && readSession(newest.key);
+}
+
+/**
+ * Deletes the backup of a closed session, unless another tab has opened the session since.
+ * A backup that was written after the given one was listed stays and is returned.
+ */
+export async function discardAutosave(session: AutosaveSession): Promise<AutosaveSession | undefined> {
+  if (session.key === sessionKey || !await claimSession(session.key)) return undefined;
+  let newer: AutosaveSession | undefined;
+  await withBackups('readwrite', cursor => {
+    if (isBackup(cursor, session)) cursor.delete();
+    else if (cursor.key === session.key) newer = sessionOf(cursor);
+  });
+  return newer;
+}
+
+/** The backups to offer at startup. Drops the oldest ones, so forgotten sessions do not fill the disk. */
+export async function recoverableSessions(): Promise<AutosaveSession[]> {
+  // A slice or an import can have backed up the open project before the offer was read.
+  const sessions = (await listAutosaves()).filter(session => session.key !== sessionKey);
+  // Without Web Locks an old backup may still belong to an open tab, so all are kept and shown.
+  if (!navigator.locks) return sessions;
+  for (const session of sessions.slice(MAX_SESSIONS)) await discardAutosave(session);
+  return sessions.slice(0, MAX_SESSIONS);
+}
+
+/**
+ * Drops this tab's backup after New Project or an explicit save. Changes made
+ * since `upTo`, the revision the save holds, still count as unsaved.
+ */
+export async function clearAutosave(upTo = revision): Promise<void> {
+  savedRevision = Math.max(savedRevision, upTo);
+  // A backup of later changes, or of a project opened since, is still needed.
+  if (Math.max(storedRevision, writingRevision) > upTo) return;
   // Invalidate an older writer before awaiting IndexedDB so it cannot recreate
   // a discarded project after New Project or an explicit save.
   backupGeneration++;
+  storedRevision = -1;
   useAutosaveStatus.setState({ savedAt: null, startedAt: 0 });
-  for (const onClear of clearListeners) onClear();
-  return withStore('readwrite', (s) => s.delete(KEY)).then(() => undefined);
-};
+  const source = restored;
+  restored = undefined;
+  // A backup that stays behind is offered once more. That must not fail the caller's save or new project.
+  await withBackups('readwrite', cursor => { if (cursor.key === sessionKey || isBackup(cursor, source)) cursor.delete(); })
+    .catch(err => console.warn('[autosave] could not remove the backup:', err));
+}
 
-/** Serialize exports; background writers recheck idle state when their turn arrives. */
+export const autosaveRevision = () => revision;
+
+/**
+ * Called after an explicit save, with the revision and the project it holds. The browser does not say when a download was
+ * canceled, so the backup is dropped only when Recent Files has a copy. Otherwise it stays, and gets the changes it lacks.
+ */
+export async function projectSaved(upTo: number, project: number, copied: boolean): Promise<void> {
+  // Another project has been opened or restored since, with a backup of its own.
+  if (project !== currentProject()) return;
+  if (copied) await clearAutosave(upTo);
+  // Without autosave nothing would ever count as saved.
+  else if (!usePrefsStore.getState().general.autosave) savedRevision = Math.max(savedRevision, upTo);
+}
+
+/**
+ * Backs up the project, unless this revision is already saved or backed up. Returns whether this tab's backup holds it.
+ * Exports take turns. Background writers check again that the app is idle when their turn comes.
+ */
 export function writeAutosave(requireIdle = false): Promise<boolean> {
   const previous = pendingWrite;
   const generation = backupGeneration;
   const write = (async () => {
     if (previous) { try { await previous; } catch { /* Retry with the current project. */ } }
     if (generation !== backupGeneration) return false;
+    if (revision === savedRevision) return storedRevision === revision;
     if (requireIdle && !canFlushAutosave()) return false;
     return writeAutosaveRecord();
   })();
@@ -105,17 +287,41 @@ export function writeAutosave(requireIdle = false): Promise<boolean> {
   return write.finally(() => { if (pendingWrite === write) pendingWrite = undefined; });
 }
 
+/** What a sign-out leaves behind when the engine has no project to back up any more. The sign-in pages are in English only. */
+export function describeLastBackup(): string {
+  const { savedAt } = useAutosaveStatus.getState();
+  const problem = useEngineStatus.getState().stopped ? 'The slicing engine had stopped' : 'The last change had failed halfway';
+  if (!lostChange && (revision === savedRevision || isAtStartupBaseline())) return `${problem}. Your changes were saved before that.`;
+  return savedAt
+    ? `${problem}. The backup from ${new Date(savedAt).toLocaleString()} is kept. Changes made after it are lost.`
+    : `${problem} before a backup was made. Changes you had not saved are lost.`;
+}
+
+/** Backs up again after a failure. The warning stays when the app is too busy for it. */
+export async function retryAutosave(): Promise<void> {
+  if (await writeAutosave() || revision !== savedRevision) return;
+  // With nothing to back up, it is enough that the storage answers.
+  await listAutosaves();
+  useAutosaveStatus.setState({ failed: false });
+}
+
 async function writeAutosaveRecord(): Promise<boolean> {
   const generation = backupGeneration;
+  const pending = revision;
+  // Another project can be restored, or a new session begin, before this one is stored.
+  const key = sessionKey;
+  const source = restored;
   const objects = usePlateStore.getState().objects.length;
   const app = useAppStore.getState();
-  if (!app.isEngineReady || app.isSelectingPreset) return false;
+  // Out of step, the engine may hold another project than the one on screen, so the last backup stays.
+  if (!app.isEngineReady || useEngineStatus.getState().stopped || app.isSelectingPreset || useChanges.getState().pending || !isInStep()) return false;
   // Restored device/user presets are already durable preferences. Forced auth
   // cleanup uses this same writer, even when periodic autosave is disabled.
   if (objects === 0 && captureAutosaveBaseline() === startupBaseline) {
     // A return to the initial empty project must retire this session's geometry,
     // but an untouched engine must never delete an unanswered older recovery.
-    if (ownsSessionBackup) await clearAutosave();
+    if (storedRevision >= 0 || restored) await clearAutosave();
+    savedRevision = Math.max(savedRevision, pending);
     return false;
   }
   const plateState = capturePlateState();
@@ -124,8 +330,8 @@ async function writeAutosaveRecord(): Promise<boolean> {
     ...app.processOverrides, ...app.filamentOverrides, ...app.printerOverrides,
     ...changedOptions
   };
-  const hasUserPreset = Object.values(app.activeUserPreset).some(name => name !== null) ||
-    app.selectedFilaments.some(name => app.userPresets.some(preset => preset.kind === 'filament' && preset.name === name));
+  const { printer: userPrinter, process: userProcess, filaments: userFilaments } = app.selectedUserPresets;
+  const hasUserPreset = [userPrinter, userProcess, ...userFilaments].some(Boolean);
   if (startupBaseline === undefined && objects === 0 && Object.keys(changedOptions).length === 0 && !hasUserPreset && !hasPlateChanges(plateState)) {
     await clearAutosave();
     return false;
@@ -134,89 +340,176 @@ async function writeAutosaveRecord(): Promise<boolean> {
     vendor: app.selectedVendor, printer: app.selectedPrinter, process: app.selectedProcess,
     filaments: [...app.selectedFilaments], options,
     presetConfig: { ...app.presetConfig },
-    overrides: { process: { ...app.processOverrides }, filament: { ...app.filamentOverrides }, printer: { ...app.printerOverrides } }
+    overrides: { process: { ...app.processOverrides }, filament: { ...app.filamentOverrides }, printer: { ...app.printerOverrides } },
+    presets: selectedPresets(app), calibrationChanges: app.calibrationChanges
   };
   useAutosaveStatus.setState({ saving: true, startedAt: Date.now() });
+  writingRevision = pending;
   try {
-    let bytes: Uint8Array | undefined;
+    let bytes: Blob | undefined;
+    let calibration: unknown;
     if (objects > 0) {
       const engine = await getEngine();
-      // Recovery backups favor quick saves over the smallest downloadable archive.
-      await engine.call('saveProject', { path: VFS_PATH, compressionLevel: 2 });
-      bytes = await engine.readFile(VFS_PATH);
+      // A text may show up in the model while it is being typed.
+      if (useChanges.getState().pending) return false;
+      // Both calls are queued at once, so that no change gets in between. A failed read must not look like no calibration.
+      [, calibration] = await Promise.all([
+        // Recovery backups favor quick saves over the smallest downloadable archive.
+        engine.call('saveProject', { path: VFS_PATH, compressionLevel: 2 }),
+        engine.call('getCalibration', {}).catch(err => {
+          // Engine builds from before 2026-12-23 do not know this call.
+          if (!/unknown operation/i.test(String(err))) throw err;
+        })
+      ]);
+      bytes = new Blob([await engine.readFile(VFS_PATH) as BlobPart]);
     }
     if (generation !== backupGeneration) return false;
-    const result = await withStore('readwrite', (s) => generation === backupGeneration
-      ? s.put({ savedAt: Date.now(), objects, bytes, setup, plateState } satisfies AutosaveRecord, KEY)
-      : s.get(KEY));
+    const name = app.modelFile?.name;
+    let highest = 0;
+    await withBackups('readwrite', cursor => {
+      highest = Math.max(highest, orderOf(cursor.value));
+      if (isBackup(cursor, source)) cursor.delete();
+    }, store => {
+      if (generation !== backupGeneration) return;
+      const savedAt = Date.now();
+      const order = Math.max(savedAt, highest + 1);
+      store.put({ savedAt, order, name, objects, bytes, setup, plateState, calibration } satisfies AutosaveRecord, key);
+    });
     if (generation !== backupGeneration) return false;
-    if (result === undefined) throw new Error('Could not store the recovery backup');
-    ownsSessionBackup = true;
-    useAutosaveStatus.setState({ savedAt: Date.now() });
+    if (restored === source) restored = undefined;
+    storedRevision = pending;
+    savedRevision = Math.max(savedRevision, pending);
+    useAutosaveStatus.setState({ savedAt: Date.now(), failed: false });
     return true;
+  } catch (err) {
+    console.warn('[autosave] failed:', err);
+    useAutosaveStatus.setState({ failed: true });
+    throw err;
   } finally {
+    writingRevision = -1;
     useAutosaveStatus.setState({ saving: false });
   }
 }
 
-export async function restoreAutosave(record: AutosaveRecord): Promise<void> {
-  const app = useAppStore.getState();
-  if (record.bytes) {
-    await app.openProjectFile(new File([record.bytes as BlobPart], 'Recovered project.3mf'));
+const systemName = ({ name, user }: PresetChoice) => user?.system ?? name;
+
+/** The presets of a backup by the names they have now. A user preset that is gone, or stands for something else now, gives way to the system preset under it. */
+function savedPresets({ presets, printer, process, filaments, presetConfig = {} }: NonNullable<AutosaveRecord['setup']>): PresetChoices {
+  if (presets) {
+    const now = followPresets(presets, useAppStore.getState().userPresets);
+    const { name, user } = now.printer, today = presetChoice('printer', name).user;
+    const sameMachine = today?.system === user?.system && MACHINE_KEYS.every(key => today?.values[key] === user?.values[key]);
+    return sameMachine ? now : { ...now, printer: { name: systemName(now.printer) } };
   }
-  if (record.setup) {
-    const setup = record.setup;
-    if (!record.bytes && setup.vendor) await app.chooseVendor(setup.vendor);
-    const select = async (kind: 'printer' | 'process' | 'filament', name: string, slot = 0) => {
-      const state = useAppStore.getState();
-      if (state.userPresets.some((p) => p.kind === kind && p.name === name)) await state.selectUserPreset(kind, name, slot);
-      else if (kind === 'printer') await state.choosePrinter(name);
-      else if (kind === 'process') await state.chooseProcess(name);
-      else await state.chooseFilament(name, slot);
-    };
-    if (!record.bytes) {
-      if (setup.printer) await select('printer', setup.printer);
-      if (setup.process) await select('process', setup.process);
-      for (const [slot, name] of setup.filaments.entries()) await select('filament', name, slot);
-    }
-    // Older web exports omitted the desktop override-key metadata. The
-    // explicit backup settings also recover those otherwise valid projects.
-    await setOptions(setup.options);
-    const state = useAppStore.getState();
-    const userName = (kind: 'printer' | 'process' | 'filament', name: string) =>
-      state.userPresets.some(preset => preset.kind === kind && preset.name === name) ? name : null;
-    // A desktop 3MF records native parent preset IDs. Keep the web user preset labels
-    // from the backup without reselecting presets and replacing its recovered settings.
-    const filaments = record.bytes && setup.filaments.length === state.selectedFilaments.length &&
-      setup.filaments.every(name => userName('filament', name) || state.filaments.some(preset => preset.name === name))
-      ? setup.filaments : state.selectedFilaments;
-    const printer = record.bytes && userName('printer', setup.printer) ? setup.printer : state.selectedPrinter;
-    const process = record.bytes && userName('process', setup.process) ? setup.process : state.selectedProcess;
-    useAppStore.setState({
-      currentConfig: await getConfig(), selectedPrinter: printer, selectedProcess: process,
-      ...(setup.presetConfig ? { presetConfig: { ...setup.presetConfig } } : {}),
-      selectedFilaments: [...filaments], selectedFilament: filaments[0] || state.selectedFilament,
-      activeUserPreset: { printer: userName('printer', printer), process: userName('process', process), filament: userName('filament', filaments[0]) },
-      ...(setup.overrides ? {
-        processOverrides: { ...setup.overrides.process }, filamentOverrides: { ...setup.overrides.filament }, printerOverrides: { ...setup.overrides.printer }
-      } : {})
-    });
-  }
-  if (record.plateState) {
-    if (!record.bytes) await restorePlatesOnEmptyCanvas(await getEngine(), record.plateState);
-    else usePlatesStore.getState().setActivePlate(record.plateState.activePlateIndex);
-  }
-  const error = useAppStore.getState().engineError;
-  if (error) throw new Error(error);
-  ownsSessionBackup = true;
+  // Earlier releases stored the names, and among the settings the system presets under them.
+  const own = (kind: PresetKind, name: string, system?: string) => {
+    const today = presetChoice(kind, name);
+    return !system || systemName(today) === system ? today : { name: system };
+  };
+  const materials = listItems(presetConfig.filament_settings_id ?? '');
+  return { printer: own('printer', printer, presetConfig.printer_settings_id), process: own('process', process, presetConfig.print_settings_id),
+    filaments: filaments.map((name, slot) => own('filament', name, materials[slot])) };
 }
 
-function normalizedPlates(state: HistoryPlateState): HistoryPlateState {
-  return { plates: state.plates.map(plate => ({ ...plate, filamentMaps: plate.filamentMaps ?? [] })), activePlateIndex: state.activePlateIndex };
+/** Refuses a backup whose printer the engine does not know, or whose project file is for another one. The open project stays as it is. */
+async function checkPrinter(setup: NonNullable<AutosaveRecord['setup']>, bytes: AutosaveRecord['bytes']): Promise<void> {
+  const printer = systemName(savedPresets(setup).printer);
+  const known = async (name: string) => (await loadPrinter({ vendor: setup.vendor, printer: name })).printer;
+  if (!bytes) { await known(printer); return; }
+  const own = projectPrinter(new Uint8Array(await new Blob([bytes as BlobPart]).arrayBuffer()));
+  // The file can bring a printer that the engine only knows once it is open.
+  if (!own || own === printer) return;
+  const [inFile, inSettings] = [await known(own).catch(() => ''), await known(printer).catch(() => '')];
+  if (inFile && inSettings && inFile !== inSettings) throw new Error('The backup could not be opened');
+}
+
+/** Puts the presets, the edits and the calibration of a backup on what was opened from it. In one turn, so that the user presets are the ones of now. */
+async function restoreSettings(setup: NonNullable<AutosaveRecord['setup']>, { bytes, calibration }: AutosaveRecord): Promise<void> {
+  const engine = await getEngine();
+  const { currentConfig, layout } = useAppStore.getState();
+  const { wipe_tower_x, wipe_tower_y } = currentConfig;
+  // As for an undo step, the file knows the place of the prime tower.
+  const config: Record<string, string> = { ...(bytes && currentConfig), ...setup.presetConfig, ...setup.options, ...(bytes && { wipe_tower_x, wipe_tower_y }) };
+  const saved = savedPresets(setup);
+  // A project file names the system presets. Without one they come from the backup, or from the printer when they are gone.
+  const now = bytes ? selectedPresets() : { printer: saved.printer,
+    ...await findPresets(saved.printer, { process: saved.process.name, filaments: saved.filaments.map(({ name }) => name) }) };
+  /** The user's preset, unless the system preset under it is gone. Then its values stay as edits. */
+  const usersOwn = async (kind: PresetKind, preset?: PresetChoice) => preset?.user &&
+    engine.call('resolvePreset', { kind, name: preset.user.system }).then(() => preset, () => undefined);
+  const [printer, process, filaments] = await Promise.all([usersOwn('printer', saved.printer), usersOwn('process', saved.process),
+    Promise.all(now.filaments.map((_, slot) => usersOwn('filament', saved.filaments[slot])))]);
+  /** `replaced` are the kinds of presets that have changed since the backup. The system presets under them are selected. */
+  const apply = (replaced: string[]) => {
+    const own = (kind: string, preset: PresetChoice | undefined, current: PresetChoice) =>
+      replaced.includes(kind) ? { name: systemName(current) } : preset ?? current;
+    return selectPresetsUnder(config, {
+      printer: own('printer', printer, now.printer), process: own('print', process, now.process),
+      filaments: now.filaments.map((current, slot) => own('filament', filaments[slot], current))
+    }, { calibrationChanges: setup.calibrationChanges ?? {} });
+  };
+  await apply([]);
+  if (!setup.presets) {
+    // Earlier releases saved only names, and another preset can have the name by now. Save must not write into that one.
+    const replaced = modifiedSettings(layout, useAppStore.getState().presetConfig, setup.presetConfig ?? {}).map(({ tab }) => tab);
+    if (replaced.length) await apply(replaced);
+  }
+  // G-code for another bed or nozzle can damage a printer.
+  const { currentConfig: restored } = useAppStore.getState();
+  if (MACHINE_KEYS.some(key => key in config && restored[key] !== config[key])) throw new Error('The backup could not be opened');
+  if (calibration) await engine.call('setCalibration', { calibration });
+}
+
+/**
+ * Opens the backup of a closed session in place of the open project, which the user has agreed to lose.
+ * False when another tab has opened or discarded it since.
+ */
+export async function restoreAutosave(key: string): Promise<boolean> {
+  // A write that is still running belongs to the open project, and none that waits behind it is needed any more.
+  await pendingWrite?.catch(() => {});
+  backupGeneration++;
+  const record = await claimSession(key) && await readSession(key);
+  if (!record) return false;
+  const { setup } = record;
+  // What can fail comes first: a backup that does not open leaves the open project as it is.
+  if (setup) await inTurn(() => checkPrinter(setup, record.bytes));
+  if (record.bytes) {
+    useAppStore.setState({ sessionRecovery: 'restoring' });
+    if (!await useAppStore.getState().openProjectFile(new File([record.bytes as BlobPart], 'Recovered project.3mf'))) {
+      throw new Error(useAppStore.getState().engineError ?? 'The backup could not be opened');
+    }
+  } else {
+    if (!await (await import('./projectActions')).closeProject()) throw new Error('The open project could not be closed');
+    useAppStore.setState({ sessionRecovery: 'restoring' });
+    // The plates come before the settings, as in an undo step: the prime tower has a place on each of them.
+    if (record.plateState) await restorePlatesOnEmptyCanvas(await getEngine(), record.plateState);
+  }
+  if (setup) await select(() => restoreSettings(setup, record));
+  if (!record.bytes) {
+    // Without a project, the selection is also the one the next start begins with.
+    dropOtherDevice();
+    persistLastSetup();
+  } else if (record.plateState) usePlatesStore.getState().setActivePlate(record.plateState.activePlateIndex);
+  const error = useAppStore.getState().engineError;
+  if (error) throw new Error(error);
+  // The first undo step holds what was recovered, also its calibration and plates.
+  const { clearHistory, commitTransaction } = useHistoryStore.getState();
+  await clearHistory();
+  await commitTransaction('Recover project').catch(() => {});
+  // The project that was open before is gone, and so is its backup.
+  await clearAutosave();
+  restored = { key, savedAt: record.savedAt, order: record.order };
+  useAutosaveStatus.setState({ savedAt: record.savedAt });
+  return true;
+}
+
+/** The plates for a comparison. Their numbers change from start to start. */
+function normalizedPlates(state: HistoryPlateState) {
+  return { plates: state.plates.map(plate => ({ ...plate, id: undefined, filamentMaps: plate.filamentMaps ?? [] })), activePlateIndex: state.activePlateIndex };
 }
 
 /** Retire only legacy empty backups whose recovered state is already hydrated. */
-export function isRedundantAutosave(record: AutosaveRecord): boolean {
+export function isRedundantAutosave(record: AutosaveSession): boolean {
   return isRedundantAutosaveRecord(record, startupBaseline);
 }
 
@@ -252,81 +545,34 @@ export function captureAutosaveBaseline(): string {
 
 function canFlushAutosave(): boolean {
   const app = useAppStore.getState();
-  return usePrefsStore.getState().general.autosave && app.isEngineReady &&
+  return usePrefsStore.getState().general.autosave && app.isEngineReady && !useEngineStatus.getState().stopped &&
     !app.isSlicing && !app.isModelLoading && !app.isSelectingPreset &&
-    !Object.keys(app.pendingOptions).length && !useHistoryStore.getState().isRestoring;
+    !Object.keys(app.pendingOptions).length && !useHistoryStore.getState().isRestoring && !useChanges.getState().pending && isInStep();
 }
 
-/** Periodic edits plus prompt recovery checkpoints for imports and filament changes. */
-export function startAutosave(intervalMs?: number, baseline = captureAutosaveBaseline()): () => void {
-  let revision = 0;
-  let savedRevision = 0;
-  let saving = false;
-  let urgentSave = false;
-  let stopped = false;
-  let checkpointRevision = 0;
-  let guardingUnload = false;
+/** Whether leaving now would lose changes, including those still on their way to the engine. */
+function hasUnsavedChanges(): boolean {
+  if (!useAppStore.getState().isEngineReady || useEngineStatus.getState().stopped) return false;
+  return useChanges.getState().pending > 0 || (revision !== savedRevision && !isAtStartupBaseline());
+}
+
+let tracking = false;
+/** Set while autosave runs. A checkpoint is saved as soon as the app is idle, without waiting for calm. */
+let scheduleSave: ((checkpoint: boolean) => void) | undefined;
+
+/** Counts project changes and asks before unsaved ones are left, from the first moment the project can be edited. */
+function trackChanges(): void {
+  if (tracking) return;
+  tracking = true;
   let completedFilaments = [...useAppStore.getState().selectedFilaments];
-  let saveTimer: ReturnType<typeof setTimeout> | undefined;
-  const onBeforeUnload = (event: BeforeUnloadEvent) => {
-    void flush();
-    event.preventDefault();
-    event.returnValue = '';
-  };
-  const syncUnloadGuard = () => {
-    const needed = !stopped && usePrefsStore.getState().general.autosave &&
-      checkpointRevision > savedRevision && !useHistoryStore.getState().isRestoring;
-    if (needed === guardingUnload) return;
-    guardingUnload = needed;
-    if (needed) window.addEventListener('beforeunload', onBeforeUnload);
-    else window.removeEventListener('beforeunload', onBeforeUnload);
-  };
-  const flush = async () => {
-    if (stopped || saving || revision === savedRevision || !canFlushAutosave()) return;
-    const pending = revision;
-    saving = true;
-    urgentSave = false;
-    try {
-      const written = await writeAutosave(true);
-      // A queued writer may have become busy or disabled before its turn.
-      if (!written && !canFlushAutosave()) { urgentSave = true; return; }
-      savedRevision = Math.max(savedRevision, pending);
-    } catch (err) {
-      console.warn('[autosave] failed:', err);
-    } finally {
-      saving = false;
-      syncUnloadGuard();
-      if (urgentSave) void flush();
-    }
-  };
-  const markDirty = (checkpoint = false) => {
-    revision++;
-    if (checkpoint && usePrefsStore.getState().general.autosave && !useHistoryStore.getState().isRestoring) {
-      checkpointRevision = revision;
-      urgentSave = true;
-      syncUnloadGuard();
-    }
-    if (savedRevision === 0 || checkpointRevision === revision) {
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => void flush(), urgentSave ? 0 : 500);
-    }
-  };
-  const onClear = () => {
-    savedRevision = revision;
-    urgentSave = false;
-    clearTimeout(saveTimer);
-    syncUnloadGuard();
-  };
-  clearListeners.add(onClear);
-  const unsubscribePlate = usePlateStore.subscribe((state, previous) => {
-    if (state.objects !== previous.objects) markDirty(state.objects.length > previous.objects.length);
-    // Replace the geometry backup with the remaining settings immediately.
-    if (state.objects.length === 0 && previous.objects.length > 0) {
-      urgentSave = true;
-      void flush();
-    }
+  const markDirty = (checkpoint = false) => { revision++; scheduleSave?.(checkpoint); };
+  usePlateStore.subscribe((state, previous) => {
+    if (state.objects === previous.objects) return;
+    // Emptying the plate replaces the geometry backup with the remaining settings immediately.
+    const emptied = state.objects.length === 0 && previous.objects.length > 0;
+    markDirty(emptied || state.objects.length > previous.objects.length);
   });
-  const unsubscribeApp = useAppStore.subscribe((state, previous) => {
+  useAppStore.subscribe((state, previous) => {
     const configChanged = state.currentConfig !== previous.currentConfig;
     let filamentChanged = false;
     if (configChanged) {
@@ -338,47 +584,81 @@ export function startAutosave(intervalMs?: number, baseline = captureAutosaveBas
     }
     const imported = previous.isModelLoading && !state.isModelLoading && usePlateStore.getState().objects.length > 0;
     if (configChanged || imported) markDirty(filamentChanged || imported);
-    if (urgentSave) void flush();
   });
-  const unsubscribePlates = usePlatesStore.subscribe((state, previous) => {
+  usePlatesStore.subscribe((state, previous) => {
     if (state.plates !== previous.plates || state.activePlateIndex !== previous.activePlateIndex) markDirty();
   });
-  const unsubscribeHistory = useHistoryStore.subscribe((state, previous) => {
+  useHistoryStore.subscribe((state, previous) => {
     if (state.currentSnapshot !== previous.currentSnapshot) markDirty();
-    syncUnloadGuard();
-    if (urgentSave) void flush();
   });
-  const unsubscribePreview = usePreviewStore.subscribe((state, previous) => {
-    if (state.viewType === previous.viewType || revision === savedRevision) return;
-    // previewStore persists the choice synchronously; flush only pending project edits.
-    urgentSave = true;
-    void flush();
+  useEngineStatus.subscribe((state, previous) => {
+    if (state.stopped !== previous.stopped) lostChange = state.stopped && useChanges.getState().pending > 0;
   });
-  // Changes may arrive between engine readiness and the asynchronous recovery lookup finishing.
-  if (captureAutosaveBaseline() !== baseline) markDirty();
+  window.addEventListener('beforeunload', event => {
+    if (!hasUnsavedChanges()) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
+}
+
+/** Saves after a few seconds of calm, and at once after imports and filament changes. */
+export function startAutosave(intervalMs?: number): () => void {
+  let saving = false;
+  let urgentSave = false;
+  let stopped = false;
+  let saveMs = 0;
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
   const period = () => intervalMs ?? Math.max(5, Math.min(3600, usePrefsStore.getState().general.autosaveIntervalSeconds || 60)) * 1000;
+  const flush = async () => {
+    if (stopped || revision === savedRevision) { urgentSave = false; return; }
+    if (saving || !canFlushAutosave()) { urgentSave = true; return; }
+    saving = true;
+    urgentSave = false;
+    const startedAt = performance.now();
+    try {
+      // A queued writer may have become busy, disabled or outdated before its turn.
+      if (await writeAutosave(true)) saveMs = performance.now() - startedAt;
+      else urgentSave = true;
+    } catch { /* The writer reported it. The next change or interval tries again. */ }
+    finally {
+      saving = false;
+      if (urgentSave) void flush();
+    }
+  };
+  scheduleSave = checkpoint => {
+    if (checkpoint && !useHistoryStore.getState().isRestoring) urgentSave = true;
+    // The engine cannot edit while it saves, so a slow save of a large project waits for a longer calm.
+    const calm = Math.min(period(), Math.max(CALM_MS, 10 * saveMs));
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => void flush(), urgentSave ? 0 : calm);
+  };
+  // What blocked an urgent save shows in these stores when it ends.
+  const retry = () => { if (urgentSave) void flush(); };
+  const unsubscribe = [useAppStore.subscribe(retry), useHistoryStore.subscribe(retry), useChanges.subscribe(retry)];
+  // Changes may arrive between engine readiness and the asynchronous recovery lookup finishing.
+  if (revision !== savedRevision) scheduleSave(false);
   let timer = setInterval(() => void flush(), period());
-  const unsubscribePrefs = usePrefsStore.subscribe((state, previous) => {
-    syncUnloadGuard();
+  unsubscribe.push(usePrefsStore.subscribe((state, previous) => {
     if (state.general.autosaveIntervalSeconds !== previous.general.autosaveIntervalSeconds) {
       clearInterval(timer);
       timer = setInterval(() => void flush(), period());
     }
-    if (state.general.autosave && !previous.general.autosave) { markDirty(); void flush(); }
-  });
+    if (state.general.autosave && !previous.general.autosave) void flush();
+  }));
   const onHidden = () => { if (document.visibilityState === 'hidden') void flush(); };
-  const onPageHide = () => void flush();
+  const onLeave = () => void flush();
   document.addEventListener('visibilitychange', onHidden);
-  window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('pagehide', onLeave);
+  window.addEventListener('beforeunload', onLeave);
   return () => {
     stopped = true;
-    syncUnloadGuard();
-    clearListeners.delete(onClear);
+    scheduleSave = undefined;
     clearInterval(timer);
     clearTimeout(saveTimer);
-    unsubscribePlate(); unsubscribeApp(); unsubscribePlates(); unsubscribeHistory(); unsubscribePreview(); unsubscribePrefs();
+    for (const stop of unsubscribe) stop();
     document.removeEventListener('visibilitychange', onHidden);
-    window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('pagehide', onLeave);
+    window.removeEventListener('beforeunload', onLeave);
   };
 }
 

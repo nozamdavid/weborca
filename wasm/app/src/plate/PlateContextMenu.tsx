@@ -1,6 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { renameObject } from '../engine/orcaEngine';
 import { useEditOpsStore } from '../editops';
 import { usePrefsStore } from '../prefs/prefsStore';
 import { showToast } from '../shell/toastStore';
@@ -15,7 +14,7 @@ import { rovingKeyDown, useRovingFocus } from '../components/rovingFocus';
 import { bindMenuTouchAway } from '../components/menuTouchAway';
 import { useMenuOpeningIntent } from '../components/menuOpeningIntent';
 import { confirmDialog } from '../components/ModalBackdrop';
-import { usePlatesStore } from '../plates/platesStore';
+import { importTarget, usePlatesStore } from '../plates/platesStore';
 import { useHistoryStore } from '../history';
 
 const Item: React.FC<{ id?: string; label: string; disabled?: boolean; active?: boolean; submenu?: boolean; onEnter?: () => void; onClick?: () => void; intent?: ReturnType<typeof useMenuOpeningIntent>; children?: React.ReactNode }> = ({ id, label, disabled, active, submenu, onEnter, onClick, intent, children }) => (
@@ -118,17 +117,13 @@ export const PlateContextMenu: React.FC<{ x: number; y: number; plateIndex: numb
   const importFile = (make: () => File | File[] | Promise<File | File[]>, name: string, context?: { source: 'builtin-handy' }) => {
     onClose();
     activate();
+    const target = importTarget();
     void (async () => {
       try {
-        const known = new Set(usePlateStore.getState().objects.map((o) => o.id));
         const res = await make();
-        const files = Array.isArray(res) ? res : [res];
-        for (const f of files) await useAppStore.getState().importModelFile(f, undefined, false, context);
-        const created = usePlateStore.getState().objects.find((o) => !known.has(o.id));
-        if (created) {
-          await renameObject(created.id, name);
-          await usePlateStore.getState().refreshObjects();
-        }
+        const [first, ...others] = Array.isArray(res) ? res : [res];
+        await useAppStore.getState().importModelFile(first, undefined, false, { ...context, target, name });
+        for (const f of others) await useAppStore.getState().importModelFile(f, undefined, false, { ...context, target });
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), 'error');
       }
@@ -190,7 +185,13 @@ export const PlateContextMenu: React.FC<{ x: number; y: number; plateIndex: numb
         hidden
         accept=".stl,.obj,.3mf,.amf,.step,.stp,.svg"
         onChange={(e) => {
-          for (const file of Array.from(e.target.files ?? [])) useAppStore.getState().requestImportFile(file);
+          const files = Array.from(e.target.files ?? []);
+          activate();
+          const target = importTarget();
+          // One at a time: a STEP file waits for its own dialog.
+          void (async () => {
+            for (const file of files) await useAppStore.getState().requestImportFile(file, target);
+          })();
           onClose();
         }}
       />

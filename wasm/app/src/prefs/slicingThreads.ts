@@ -14,5 +14,8 @@ export function resolveSlicingThreads(
     ? hardwareConcurrency
     : 4;
   const requested = sanitizeSlicingThreads(preference);
-  return Math.max(1, Math.min(hardware, requested === 'auto' ? 8 : requested, 16));
+  // Phones have at most 10 cores. More threads there would cost heat and memory.
+  // PTHREAD_POOL_SIZE in wasm/engine/CMakeLists.txt follows the same rule.
+  const auto = hardware < 12 ? 8 : 12;
+  return Math.max(1, Math.min(hardware, requested === 'auto' ? auto : requested, 16));
 }

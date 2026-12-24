@@ -4,7 +4,6 @@
  */
 
 import { create } from 'zustand';
-import { getConfig } from '../engine/orcaEngine';
 import { clearPaint, getPaintData } from './paintToolsApi';
 import { useHistoryStore } from '../history';
 import { useAppStore } from '../store/appStore';
@@ -54,7 +53,6 @@ export interface PaintToolsState {
   setTriangleSplitting: (splitting: boolean) => void;
   setActiveFilament: (slot: number) => void;
   setFilamentColors: (colors: string[]) => void;
-  loadFilamentColors: () => Promise<void>;
   startPainting: (objectId: number, volumeId?: number | null, instanceId?: number | null) => Promise<void>;
   stopPainting: () => void;
   clearCurrentPaint: () => Promise<void>;
@@ -62,6 +60,9 @@ export interface PaintToolsState {
 }
 
 let startRevision = 0;
+
+/** One colour for each filament slot. */
+const slotColors = (config: Record<string, string>) => (config.filament_colour || '').split(';').map(color => color.trim());
 
 export const usePaintToolsStore = create<PaintToolsState>((set, get) => ({
   isActive: false,
@@ -73,7 +74,7 @@ export const usePaintToolsStore = create<PaintToolsState>((set, get) => ({
   overhangOnly: false,
   triangleSplitting: true,
   activeFilament: 1,
-  filamentColors: ['#16417C', '#F5D130'],
+  filamentColors: slotColors(useAppStore.getState().currentConfig),
   selectedObjectId: null,
   selectedInstanceId: null,
   selectedVolumeId: null,
@@ -122,33 +123,9 @@ export const usePaintToolsStore = create<PaintToolsState>((set, get) => ({
     set({ activeFilament: clamped });
   },
 
-  setFilamentColors: (colors: string[]) => set({ filamentColors: colors }),
-
-  loadFilamentColors: async () => {
-    try {
-      let rawColors: string | undefined;
-      try {
-        const { useAppStore } = await import('../store/appStore');
-        rawColors = useAppStore.getState().currentConfig['filament_colour'];
-      } catch (_) {}
-
-      if (!rawColors) {
-        const config = await getConfig();
-        rawColors = config['filament_colour'];
-      }
-      if (typeof rawColors === 'string' && rawColors.trim().length > 0) {
-        const parsed = rawColors
-          .split(';')
-          .map((c) => c.trim())
-          .filter((c) => c.length > 0);
-        if (parsed.length > 0) {
-          set({ filamentColors: parsed });
-          return;
-        }
-      }
-    } catch (_) {
-      // Keep defaults
-    }
+  setFilamentColors: (colors: string[]) => {
+    set({ filamentColors: colors });
+    get().setActiveFilament(get().activeFilament);
   },
 
   startPainting: async (objectId: number, volumeId?: number | null, instanceId?: number | null) => {
@@ -171,7 +148,6 @@ export const usePaintToolsStore = create<PaintToolsState>((set, get) => ({
       selectedVolumeId: resolvedVolume,
       error: resolvedVolume === null ? 'This object has no paintable mesh volume.' : null
     });
-    await get().loadFilamentColors();
   },
 
   stopPainting: () => {
@@ -193,18 +169,16 @@ export const usePaintToolsStore = create<PaintToolsState>((set, get) => ({
 
     try {
       set({ isLoading: true, error: null });
-      const before = await getPaintData({ objectId: selectedObjectId, volumeId: selectedVolumeId, layer });
-      await clearPaint({
-        objectId: selectedObjectId,
-        volumeId: selectedVolumeId,
-        layer
-      });
-      const after = await getPaintData({ objectId: selectedObjectId, volumeId: selectedVolumeId, layer });
-      if (revision === startRevision) set((state) => ({ isLoading: false, overlayStats: null, overlayRevision: state.overlayRevision + 1 }));
-      if (before.data !== after.data) {
+      const target = { objectId: selectedObjectId, volumeId: selectedVolumeId, layer };
+      await useHistoryStore.getState().edit(`Clear ${layer} painting`, async () => {
+        const before = await getPaintData(target);
+        await clearPaint(target);
+        const after = await getPaintData(target);
+        if (revision === startRevision) set((state) => ({ isLoading: false, overlayStats: null, overlayRevision: state.overlayRevision + 1 }));
+        if (before.data === after.data) return false;
         useAppStore.getState().invalidateSlicePreview();
-        await useHistoryStore.getState().commitTransaction(`Clear ${layer} painting`);
-      }
+        return true;
+      }, { keepSlice: true });
     } catch (err: any) {
       if (revision === startRevision) set({ isLoading: false, error: err.message || 'Failed to clear painting' });
     }
@@ -215,6 +189,13 @@ export const usePaintToolsStore = create<PaintToolsState>((set, get) => ({
     set({ selectedVolumeId: volumeId, isLoading: false, error: null });
   }
 }));
+
+// Filaments can be added, removed and recoloured while the tool is open.
+useAppStore.subscribe(({ currentConfig }, previous) => {
+  if (currentConfig.filament_colour !== previous.currentConfig.filament_colour) {
+    usePaintToolsStore.getState().setFilamentColors(slotColors(currentConfig));
+  }
+});
 
 if (typeof window !== 'undefined') {
   (window as any).__paintToolsStore = usePaintToolsStore;

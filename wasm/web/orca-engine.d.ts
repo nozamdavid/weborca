@@ -2,6 +2,12 @@
  * Type declarations for OrcaSlicer WebAssembly page API.
  */
 
+/** Whether this browser needs the wasm32 builds of the engine and the G-code preview. */
+export function needsWasm32Runtime(options?: {
+  navigatorLike?: { userAgent?: string; maxTouchPoints?: number };
+  memory64Supported?: boolean;
+}): boolean;
+
 export interface CreateEngineOptions {
   signal?: AbortSignal;
   onProgress?: (progress: { phase: 'checking' | 'cached' | 'downloading' | 'initializing'; loaded?: number; total?: number }) => void;
@@ -9,6 +15,8 @@ export interface CreateEngineOptions {
   moduleUrl?: string;
   profilesUrl?: string;
   threads?: number;
+  /** Called when the worker of a created engine dies. The engine cannot be used again. */
+  onStopped?: () => void;
 }
 
 export interface VendorSummary {
@@ -24,7 +32,10 @@ export interface LoadVendorsResult {
 
 export interface PresetItem {
   name: string;
+  /** The brand's display name, empty without a brand. */
   vendor: string;
+  /** The brand's id, empty without a brand. */
+  bundle: string;
   isSystem: boolean;
   isCompatible: boolean;
   inherits: string;
@@ -91,6 +102,8 @@ export interface SliceResult {
   filamentMm: number;
   filamentG: number;
   warnings: string[];
+  /** A printing path leaves the bed. Desktop shows this as an error. Set by a slice; imported G-code has none. */
+  toolpathOutside?: boolean;
 }
 
 export interface ConfigOptionDef {
@@ -502,6 +515,30 @@ export interface RepairObjectResult {
 }
 
 
+/** The active calibration. Keep it as it is: `setCalibration` takes it back. */
+export interface CalibrationState {
+  mode: number;
+  start: number;
+  end: number;
+  step: number;
+  print_numbers: boolean;
+  extruder_id: number;
+  nozzle_based_resize: boolean;
+  vfa_layer_height: number;
+  speeds: number[];
+  accelerations: number[];
+  test_model: number;
+  freqStartX: number;
+  freqEndX: number;
+  freqStartY: number;
+  freqEndY: number;
+  shaper_type: string;
+  /** Positions in the object list of the objects the calibration made. */
+  objects: number[];
+  /** The project's PA pattern layer events; `setCalibration` leaves the project's own in place. */
+  events: Array<{ printZ: number; gcode: string }>;
+}
+
 export interface LayerRange {
   bottom: number;
   top: number;
@@ -545,6 +582,8 @@ export interface TextResult {
   name: string;
   triangleCount: number;
   boundingBox: [number, number, number, number, number, number];
+  /** Characters the font has no glyph for; they are left out of the mesh. */
+  missingGlyphs: string[];
 }
 
 export interface TextInfo {
@@ -634,6 +673,11 @@ export class OrcaEngine {
     printer: string;
     printerName?: string;
     printerOverrides?: Record<string, string>;
+    /** System process that filaments must fit besides the printer. */
+    process?: string;
+    /** The user process based on `process`. */
+    processName?: string;
+    processOverrides?: Record<string, string>;
     userPresets?: Array<{
       name: string;
       kind: 'process' | 'filament';
@@ -723,7 +767,25 @@ export class OrcaEngine {
     keys?: string[];
   }): Promise<Record<string, never>>;
 
+  /**
+   * Replaces the object's height ranges; an empty list clears them. Every range gets the object's layer height and
+   * the default filament unless `config` says otherwise. If `errors` is not empty, nothing changed.
+   */
+  setLayerRanges(params: {
+    objectId: number;
+    ranges: Array<{ minZ: number; maxZ: number; config?: Record<string, string> }>;
+  }): Promise<{ errors: Array<{ range: number; key: string; error: string }> }>;
+
   setVolumeExtruder(objectId: number, volumeId: number, extruder: number): Promise<Record<string, never>>;
+
+  /** The calibration that the next slice applies, or null. */
+  getCalibration(): Promise<CalibrationState | null>;
+
+  /**
+   * Restores a `getCalibration` result after `openProject`, which ends the calibration (as undo needs).
+   * The project file carries the layer events, so none are added or removed here.
+   */
+  setCalibration(params: { calibration: CalibrationState | null }): Promise<Record<string, never>>;
 
   listPlates(): Promise<Array<PlateInfo>>;
 

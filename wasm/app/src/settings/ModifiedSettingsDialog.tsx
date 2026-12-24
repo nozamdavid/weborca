@@ -15,6 +15,8 @@ export const ModifiedSettingsDialog: React.FC<{ onClose: () => void }> = ({ onCl
   const presetConfig = useAppStore((s) => s.presetConfig);
   const resetOption = useAppStore((s) => s.resetOption);
   const changes = modifiedSettings(layout, currentConfig, presetConfig);
+  // A row shows the values of every filament slot, so it resets them all.
+  const reset = (c: (typeof changes)[number]) => resetOption(c.key, c.tab, undefined, c.tab === 'filament');
   useEffect(() => {
     if (changes.length === 0) onClose();
   }, [changes.length, onClose]);
@@ -34,14 +36,14 @@ export const ModifiedSettingsDialog: React.FC<{ onClose: () => void }> = ({ onCl
                   <td>{c.label}<div className="modified-settings-page">{c.page}</div></td>
                   <td title={c.from}>{short(c.from)}</td>
                   <td className="modified-settings-value" title={c.to}>{short(c.to)}</td>
-                  <td><button className="ds-btn" onClick={() => void resetOption(c.key, c.tab)}>{t("Reset")}</button></td>
+                  <td><button className="ds-btn" onClick={() => void reset(c)}>{t("Reset")}</button></td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
         <div className="ds-dialog__foot">
-          <button className="ds-btn" id="modified-reset-all" onClick={async () => { for (const c of changes) await resetOption(c.key, c.tab); }}>{t("Reset all")}</button>
+          <button className="ds-btn" id="modified-reset-all" onClick={async () => { for (const c of changes) await reset(c); }}>{t("Reset all")}</button>
           <button className="ds-btn ds-btn--primary" id="modified-close" onClick={onClose}>{t("Close")}</button>
         </div>
       </div>

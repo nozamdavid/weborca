@@ -1,10 +1,13 @@
 import { authHeaders, describeFetchFailure, httpUrl, parseHost, sendWithProgress, wsUrl } from './gatewayUrl';
-import type { PrinterFilament, Fan, Heater, PhysicalPrinter, PrinterApi, PrinterFile, PrinterRunState, PrinterState, UploadOptions, Webcam } from './types';
+import type { PrinterFilament, Fan, Heater, PhysicalPrinter, PrinterApi, PrinterFile, PrinterRunState, PrinterState, PrintOutcome, UploadOptions, Webcam } from './types';
+import { translate } from '../i18n';
 
 type Status = Record<string, Record<string, any>>;
 
 const RPC_TIMEOUT_MS = 10_000;
 const RECONNECT_MS = [1000, 3000, 8000, 15000];
+/** How often Klipper is asked for its state, so that a connection gone silent is noticed. */
+const HEARTBEAT_MS = 10_000;
 
 /** Objects worth subscribing to: everything that feeds the dashboard. */
 const SUBSCRIBED = /^(mmu|filament_detect|print_task_config|filament_feed .+|webhooks|print_stats|virtual_sdcard|display_status|toolhead|gcode_move|idle_timeout|toolchanger|fan|heater_bed|extruder\d*|heater_generic .+|temperature_sensor .*chamber.*|temperature_fan .+|fan_generic .+|heater_fan .+|controller_fan .+)$/i;
@@ -167,6 +170,7 @@ export class MoonrakerApi implements PrinterApi {
     let ws: WebSocket | undefined;
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let heartbeat: ReturnType<typeof setTimeout> | undefined;
 
     const open = () => {
       const status: Status = {};
@@ -174,6 +178,7 @@ export class MoonrakerApi implements PrinterApi {
       const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
       let nextId = 1;
       const socket = (ws = new WebSocket(wsUrl(this.printer, '/websocket')));
+      let closed = false;
 
       const call = (method: string, params?: object) =>
         new Promise<any>((resolve, reject) => {
@@ -214,6 +219,24 @@ export class MoonrakerApi implements PrinterApi {
           const subscribed = await call('printer.objects.subscribe', { objects });
           mergeStatus(status, subscribed.status);
           publish();
+
+          const query = () => call('printer.objects.query', { objects });
+          const check = async () => {
+            try {
+              // Klipper answers late while it homes or probes the bed, and not at all while this computer sleeps.
+              const answer = await query().catch(error => { if (stopped || closed) throw error; return query(); });
+              mergeStatus(status, answer.status);
+            } catch {
+              if (stopped || closed) return;
+              onError(new Error(translate('The printer is not responding. Controls are off until it answers.')));
+              socket.close();
+              return;
+            }
+            if (stopped || closed) return;
+            publish();
+            heartbeat = setTimeout(check, HEARTBEAT_MS);
+          };
+          heartbeat = setTimeout(check, HEARTBEAT_MS);
 
           const [webcams, files, info, serverInfo] = await Promise.allSettled([
             call('server.webcams.list'),
@@ -265,6 +288,8 @@ export class MoonrakerApi implements PrinterApi {
       };
 
       socket.onclose = () => {
+        closed = true;
+        clearTimeout(heartbeat);
         for (const { reject, timer } of pending.values()) {
           clearTimeout(timer);
           reject(new Error('Connection closed'));
@@ -279,16 +304,22 @@ export class MoonrakerApi implements PrinterApi {
     return () => {
       stopped = true;
       clearTimeout(timer);
+      clearTimeout(heartbeat);
       ws?.close();
     };
   }
 
-  async upload({ filename, gcode, print, onProgress }: UploadOptions): Promise<void> {
+  async upload({ filename, gcode, print, onProgress }: UploadOptions): Promise<PrintOutcome | void> {
     const form = new FormData();
     form.append('root', 'gcodes');
     if (print) form.append('print', 'true');
     form.append('file', new Blob([gcode as BlobPart]), filename);
-    await sendWithProgress('POST', httpUrl(this.printer, '/server/files/upload'), authHeaders(this.printer), form, onProgress);
+    const answer = await sendWithProgress('POST', httpUrl(this.printer, '/server/files/upload'), authHeaders(this.printer), form, onProgress);
+    if (!print) return;
+    // Moonraker accepts the file also when it cannot start it, or puts the print in its queue.
+    let result: { print_started?: boolean; print_queued?: boolean } | undefined;
+    try { result = JSON.parse(answer); } catch { /* Not Moonraker's own answer. */ }
+    if (!result?.print_started) return result?.print_queued ? 'queued' : result?.print_started === false ? 'stored' : 'unknown';
   }
 
   private async postMoonraker(path: string, body?: any): Promise<any> {

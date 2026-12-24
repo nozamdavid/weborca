@@ -72,6 +72,10 @@ export interface PhysicalPrinter {
   use_gateway: boolean;
 }
 
+/** A cloud connection that only shows the printer. It takes no files, except through OctoEverywhere. */
+export const isMonitorOnly = (printer?: PhysicalPrinter) => !!printer && printer.octoeverywhere?.mode !== 'remote' &&
+  ['bambu-cloud', 'creality-cloud', 'snapmaker-cloud'].includes(printer.host_type);
+
 export type PrinterRunState = 'offline' | 'ready' | 'printing' | 'paused' | 'complete' | 'error' | 'unknown';
 
 export interface Heater {
@@ -96,6 +100,8 @@ export interface Webcam {
   /** Absolute or gateway URL of an MJPEG stream or snapshot, ready for an <img>. */
   url: string;
   snapshot?: boolean;
+  /** Authorization header for the image. An <img> cannot send one, so each frame is fetched. */
+  authorization?: string;
 }
 
 export interface PrinterFile {
@@ -129,6 +135,8 @@ export interface PrinterState {
   /** 0 to 1 */
   progress?: number;
   file?: string;
+  /** The job this state was read from, where the printer tells its jobs apart: two jobs can print the same file. */
+  jobId?: number | string;
   elapsed?: number;
   remaining?: number;
   layer?: { current: number; total?: number };
@@ -152,7 +160,12 @@ export interface UploadOptions {
   gcode: Uint8Array;
   print: boolean;
   onProgress?: (fraction: number) => void;
+  /** Called right before the request that starts or queues the file. When it throws, that request is not sent. */
+  beforeStart?: () => void;
 }
+
+/** What became of a requested print that did not simply start, where the printer says so. `stored`: only the file arrived. */
+export type PrintOutcome = 'queued' | 'stored' | 'unknown';
 
 export interface ConnectOptions {
   /** Polling drivers slow down while this returns false (the Device tab is not showing). */
@@ -168,7 +181,9 @@ export interface PrinterApi {
   connect(onState: (state: PrinterState) => void, onError: (error: Error) => void, options?: ConnectOptions): () => void;
   /** One-off check used by the dialog's Test button; resolves with a short description of the printer. */
   test(): Promise<string>;
-  upload(options: UploadOptions): Promise<void>;
+  upload(options: UploadOptions): Promise<PrintOutcome | void>;
+  /** Called before each control: resolves once the last reported state is recent, asking the printer for it if it is not. */
+  refreshState?(): Promise<void>;
 
   home?(axes?: Array<'x' | 'y' | 'z'>): Promise<void>;
   jog?(axis: 'x' | 'y' | 'z', distance: number, speed?: number): Promise<void>;
@@ -176,7 +191,8 @@ export interface PrinterApi {
   setTemperature?(heater: 'extruder' | 'bed' | 'chamber', target: number, tool?: number): Promise<void>;
   setFanSpeed?(speed: number, fanIndex?: number): Promise<void>;
   setPrintSpeed?(speedPercentOrLevel: number): Promise<void>;
-  pausePrint?(): Promise<void>;
-  resumePrint?(): Promise<void>;
-  cancelPrint?(): Promise<void>;
+  // `beforeSend` is called right before each request that a driver sends more than once. When it throws, nothing is sent.
+  pausePrint?(beforeSend?: () => void): Promise<void>;
+  resumePrint?(beforeSend?: () => void): Promise<void>;
+  cancelPrint?(beforeSend?: () => void): Promise<void>;
 }

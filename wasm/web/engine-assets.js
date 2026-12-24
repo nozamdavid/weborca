@@ -60,7 +60,14 @@ export async function prepareEngineAssets(moduleUrl, onProgress, { fetch: reques
       }));
       const result = new Response(body, { status: response.status, statusText: response.statusText, headers });
       if (!cached && cache) {
-        saved = cache.put(binary.href, result.clone()).catch(() => {});
+        // Older releases of this file only take up space. Other variants have their own path and stay.
+        // They are listed before the write, so what another tab stores meanwhile stays too.
+        const copy = result.clone();
+        const isOld = ({ url }) => url !== binary.href && new URL(url).pathname === binary.pathname;
+        saved = cache.keys().then(async keys => {
+          await cache.put(binary.href, copy);
+          await Promise.all(keys.filter(isOld).map(key => cache.delete(key)));
+        }).catch(() => {});
       }
       return result;
     },

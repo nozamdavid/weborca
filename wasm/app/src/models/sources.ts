@@ -32,7 +32,7 @@ function resolveCatalogEndpointSync(): string | undefined {
   const hostname = loc?.hostname;
   const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
   if (import.meta.env?.DEV && isLoopback) return '/catalog-api';
-  if (typeof loc?.origin === 'string' && loc.origin !== 'null' && loc.origin !== 'https://weborca.noz.am' && !isLoopback) {
+  if (typeof loc?.origin === 'string' && loc.origin !== 'null') {
     return appConfigResolved ? (appConfigEndpoint || CATALOG_ENDPOINT) : undefined;
   }
   return CATALOG_ENDPOINT;
@@ -161,19 +161,26 @@ function subscribeShared<T>(entry: SharedFlight<T>, signal?: AbortSignal): Promi
   });
 }
 
+/** Loaded pages and filter choices are read again after this long. */
+export const CATALOG_TTL_MS = 5 * 60_000;
+
 // Share in-flight requests when a prefetched page becomes the foreground page.
 export function createCatalogPageLoader() {
-  const cached = new Map<string, CatalogPage>();
+  const cached = new Map<string, { page: CatalogPage; at: number }>();
   const pending = new Map<string, SharedFlight<CatalogPage>>();
   const keyFor = (query: CatalogQuery) => JSON.stringify(Object.entries(query).filter(([, value]) => value !== undefined).sort(([a], [b]) => a.localeCompare(b)));
+  const fresh = (key: string) => {
+    const hit = cached.get(key);
+    return hit && Date.now() - hit.at < CATALOG_TTL_MS ? hit : undefined;
+  };
   const load = (query: CatalogQuery, signal?: AbortSignal): Promise<CatalogPage> => {
     if (signal?.aborted) return Promise.reject(abortError(signal));
     const key = keyFor(query);
-    const hit = cached.get(key);
+    const hit = fresh(key);
     if (hit) {
       cached.delete(key);
       cached.set(key, hit);
-      return Promise.resolve(hit);
+      return Promise.resolve(hit.page);
     }
     let entry = pending.get(key);
     if (!entry) {
@@ -189,7 +196,7 @@ export function createCatalogPageLoader() {
       flight.promise = fetchModels(query, controller.signal).then(page => {
         if (pending.get(key) === flight) {
           cached.delete(key);
-          cached.set(key, page);
+          cached.set(key, { page, at: Date.now() });
           if (cached.size > 8) cached.delete(cached.keys().next().value!);
         }
         return page;
@@ -205,7 +212,7 @@ export function createCatalogPageLoader() {
   return Object.assign(load, {
     hasRequest(query: CatalogQuery) {
       const key = keyFor(query);
-      return cached.has(key) || pending.has(key);
+      return !!fresh(key) || pending.has(key);
     },
     clear() {
       cached.clear();
@@ -290,7 +297,7 @@ function trustedUrl(value: unknown, thumbnail = false): string | undefined {
   try {
     const url = new URL(value);
     const trusted = thumbnail
-      ? ['makerworld.bblmw.com', 'makerworld.bambulab.com', 'media.printables.com'].includes(url.hostname)
+      ? ['makerworld.bblmw.com', 'media.printables.com'].includes(url.hostname)
       : ['makerworld.com', 'www.printables.com', 'printables.com'].includes(url.hostname);
     if (url.protocol === 'https:' && trusted && !url.username && !url.password && !url.port) return url.href;
   } catch { /* Untrusted metadata is never used as a link. */ }
@@ -366,7 +373,14 @@ async function request(path: string, signal?: AbortSignal, params?: CatalogQuery
       }
     }
   }
-  const response = await fetch(url.href, { credentials: relative ? 'same-origin' : 'omit', signal });
+  let response: Response;
+  try {
+    response = await fetch(url.href, { credentials: relative ? 'same-origin' : 'omit', signal });
+  } catch (error) {
+    // A TypeError from another site means no readable answer: it is down, or it refuses this address (CORS).
+    if (relative || !(error instanceof TypeError) || globalThis.navigator?.onLine === false) throw error;
+    throw new CatalogError(0, 'The model catalog did not answer');
+  }
   if (!response.ok) {
     let message = `Catalog request failed (${response.status})`;
     let retryAfterSeconds: number | undefined;
@@ -479,7 +493,7 @@ export function statsForSource(stats: CatalogStats | undefined, source?: Catalog
   return merged;
 }
 
-let statsCache: CatalogStats | undefined;
+let statsCache: { stats: CatalogStats; at: number } | undefined;
 let statsPending: SharedFlight<CatalogStats> | undefined;
 let statsGeneration = 0;
 
@@ -494,7 +508,7 @@ export function clearStatsCache(): void {
 
 export function fetchStats(signal?: AbortSignal, options?: { force?: boolean }): Promise<CatalogStats> {
   if (signal?.aborted) return Promise.reject(abortError(signal));
-  if (!options?.force && statsCache) return Promise.resolve(statsCache);
+  if (!options?.force && statsCache && Date.now() - statsCache.at < CATALOG_TTL_MS) return Promise.resolve(statsCache.stats);
   if (!options?.force && statsPending) return subscribeShared(statsPending, signal);
 
   const generation = statsGeneration;
@@ -516,7 +530,7 @@ export function fetchStats(signal?: AbortSignal, options?: { force?: boolean }):
         stats.printables = parseFacetGroup(printables.catalog as RecordValue);
       }
     }
-    if (statsGeneration === generation) statsCache = stats;
+    if (statsGeneration === generation) statsCache = { stats, at: Date.now() };
     return stats;
   }).finally(() => {
     if (statsPending === flight) statsPending = undefined;

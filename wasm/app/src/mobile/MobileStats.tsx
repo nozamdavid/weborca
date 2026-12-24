@@ -21,7 +21,7 @@ export function MobileStats() {
   const openSend = usePrinterConnectionStore(s => s.openSendDialog);
   if (!stats) return <p>{t('No slicing statistics available')}</p>;
   const raw = /\.(gcode|gco|bgcode)$/i.test(model?.name ?? '');
-  const used = raw ? [] : parseFilamentStats(result?.gcode, filaments, config);
+  const used = parseFilamentStats(result?.gcode, filaments, config, raw ? stats.fileFilaments : undefined);
   const tail = result?.gcode ? new TextDecoder().decode(result.gcode.subarray(Math.max(0, result.gcode.length - 65536))) : '';
   const hasCost = /;\s*total filament cost\s*=\s*[0-9.]+/.test(tail);
   const canSend = !!result?.gcode?.length && !slicing && (result.plateIndex ?? plate) === plate;
@@ -34,6 +34,7 @@ export function MobileStats() {
         ['Filament Cost', hasCost ? parseFilamentCost(result?.gcode).toFixed(2) : '—'],
       ].map(([label, value]) => <div key={label}><dt>{t(String(label))}</dt><dd>{value}</dd></div>)}
     </dl>
+    {stats.flushedG !== undefined && <p>{t('Flushed')} {formatFilamentLength(stats.flushedMm ?? 0)} ({stats.flushedG.toFixed(2)} g)</p>}
     {used.length > 0 && <section><h2>{t('Used filaments')}</h2>{used.map(item => <div key={item.slot}>
       <p><span className="mp-swatch" style={{ background: item.color }} aria-hidden="true" /> #{item.slot} {item.name}</p>
       <small>{formatFilamentLength(item.mm)} ({item.g.toFixed(2)} g)</small>

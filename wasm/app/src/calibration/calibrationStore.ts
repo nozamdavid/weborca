@@ -6,14 +6,27 @@
 import { create } from 'zustand';
 import { useAppStore } from '../store/appStore';
 import { usePlateStore } from '../plate/plateStore';
+import { useObjectListStore } from '../objectlist/objectListStore';
 import { useHistoryStore } from '../history';
+import { slotSetting } from '../store/filamentSlots';
 import {
   calculateNewFlowRatio,
   isValidFlowRatio,
   isValidModifier,
+  parseFlowModifier,
   runFlowRateCalibration
 } from './flowRateCalibration';
 import type { CalibrationState, FlowRatePass, InfillPattern } from './types';
+
+/** The flow ratio of a filament slot. */
+const flowRatio = (slot: number) => slotSetting(useAppStore.getState().currentConfig, 'filament_flow_ratio', slot) || 1;
+
+/** The slot that the flow test on the plate prints with, undefined without a test. */
+function testedSlot(): number | undefined {
+  const onPlate = new Set(usePlateStore.getState().objects.map(object => object.id));
+  const chip = useObjectListStore.getState().objects.find(({ id, name }) => onPlate.has(id) && parseFlowModifier(name) !== null);
+  return chip && (Number(chip.config.extruder) || chip.volumes[0]?.extruder || 1) - 1;
+}
 
 export const useCalibrationStore = create<CalibrationState>((set, get) => ({
   isOpen: false,
@@ -25,16 +38,17 @@ export const useCalibrationStore = create<CalibrationState>((set, get) => ({
   statusMessage: null,
   errorMessage: null,
 
+  calculatorSlot: 0,
+  isSlotTested: false,
   calculatorModifier: '',
   customOldFlow: '',
   calculatedNewFlow: null,
   calculatorMessage: null,
 
   openDialog: () => {
-    // Refresh current flow ratio from app store
-    const currentConfig = useAppStore.getState().currentConfig;
-    const currentFlowStr = currentConfig['filament_flow_ratio'] || '1.0';
-    const currentFlow = parseFloat(currentFlowStr) || 1.0;
+    const tested = testedSlot();
+    const calculatorSlot = tested ?? useAppStore.getState().activeFilamentSlot;
+    const currentFlow = flowRatio(calculatorSlot);
 
     set({
       isOpen: true,
@@ -43,6 +57,8 @@ export const useCalibrationStore = create<CalibrationState>((set, get) => ({
       statusMessage: null,
       errorMessage: null,
       calculatorMessage: null,
+      calculatorSlot,
+      isSlotTested: tested !== undefined,
       customOldFlow: isValidFlowRatio(currentFlow) ? currentFlow : 1.0,
       calculatedNewFlow: null,
       calculatorModifier: ''
@@ -65,16 +81,23 @@ export const useCalibrationStore = create<CalibrationState>((set, get) => ({
 
   setSelectedPattern: (pattern: InfillPattern) => set({ selectedPattern: pattern }),
 
+  chooseSlot: (slot: number) => {
+    useAppStore.setState({ activeFilamentSlot: slot });
+    // The result of a test belongs to the filament it was printed with.
+    if (get().isSlotTested) return;
+    set({ calculatorSlot: slot, calculatorMessage: null });
+    get().setCustomOldFlow(flowRatio(slot));
+  },
+
   setCalculatorModifier: (val: number | '') => {
     set({ calculatorModifier: val });
     // Automatically re-calculate if valid finite positive inputs
     if (typeof val === 'number') {
-      const { customOldFlow } = get();
-      const currentConfig = useAppStore.getState().currentConfig;
+      const { customOldFlow, calculatorSlot } = get();
       const baseFlow =
         typeof customOldFlow === 'number'
           ? customOldFlow
-          : parseFloat(currentConfig['filament_flow_ratio'] || '1.0') || 1.0;
+          : flowRatio(calculatorSlot);
 
       if (isValidFlowRatio(baseFlow) && isValidModifier(val)) {
         const newFlow = calculateNewFlowRatio(baseFlow, val);
@@ -109,12 +132,11 @@ export const useCalibrationStore = create<CalibrationState>((set, get) => ({
   },
 
   calculate: () => {
-    const { calculatorModifier, customOldFlow } = get();
-    const currentConfig = useAppStore.getState().currentConfig;
+    const { calculatorModifier, customOldFlow, calculatorSlot } = get();
     const baseFlow =
       typeof customOldFlow === 'number'
         ? customOldFlow
-        : parseFloat(currentConfig['filament_flow_ratio'] || '1.0') || 1.0;
+        : flowRatio(calculatorSlot);
 
     if (!isValidFlowRatio(baseFlow)) {
       set({ calculatedNewFlow: null, errorMessage: 'Flow ratio must be a finite positive number.' });
@@ -138,31 +160,33 @@ export const useCalibrationStore = create<CalibrationState>((set, get) => ({
   },
 
   applyCalculatedFlow: async () => {
-    const { calculatedNewFlow } = get();
+    const { calculatedNewFlow, calculatorSlot: slot } = get();
     if (calculatedNewFlow === null || !isValidFlowRatio(calculatedNewFlow)) {
       set({ errorMessage: 'Cannot apply invalid flow ratio. Please enter valid parameters.' });
       return;
     }
 
-    const appStore = useAppStore.getState();
     const newFlowStr = calculatedNewFlow.toFixed(4);
 
     try {
       // 1. Apply to active session filament config
-      await appStore.applyOptionChange('filament_flow_ratio', newFlowStr, 'filament');
+      await useAppStore.getState().applyOptionChange('filament_flow_ratio', newFlowStr, 'filament', undefined, slot);
+      const { engineError, selectedFilaments, selectedUserPresets, saveCurrentUserPreset } = useAppStore.getState();
+      if (engineError) throw new Error(engineError);
 
-      const activeUserPresetName = appStore.activeUserPreset.filament;
-      if (activeUserPresetName) {
-        // User preset: update it safely
-        await appStore.saveCurrentUserPreset('filament', activeUserPresetName);
+      const presetName = selectedFilaments[slot];
+      if (selectedUserPresets.filaments[slot]) {
+        // User preset: update it. The active slot is the one that is saved.
+        useAppStore.setState({ activeFilamentSlot: slot });
+        await saveCurrentUserPreset('filament', presetName);
         set({
-          calculatorMessage: `Applied flow ratio ${newFlowStr} to user preset "${activeUserPresetName}".`,
+          calculatorMessage: `Applied flow ratio ${newFlowStr} to user preset "${presetName}".`,
           errorMessage: null
         });
       } else {
         // System preset: NEVER mutate system presets
         set({
-          calculatorMessage: `Applied flow ratio ${newFlowStr} to active session. System preset "${appStore.selectedFilament}" is protected and remains unaltered.`,
+          calculatorMessage: `Applied flow ratio ${newFlowStr} to active session. System preset "${presetName}" is protected and remains unaltered.`,
           errorMessage: null
         });
       }

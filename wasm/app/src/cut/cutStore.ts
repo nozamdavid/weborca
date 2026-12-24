@@ -439,10 +439,8 @@ export const useCutStore = create<CutStoreState>((set, get) => ({
 
   performCut: async () => {
     // 1. History restore safety guard & serialize/block conflicting destructive actions
-    try {
-      const { useHistoryStore } = await import('../history/historyStore');
-      if (useHistoryStore.getState().isRestoring) return null;
-    } catch (_) {}
+    const { useHistoryStore } = await import('../history/historyStore');
+    if (useHistoryStore.getState().isRestoring) return null;
 
     if (get().isCutting) return null;
     try {
@@ -510,16 +508,7 @@ export const useCutStore = create<CutStoreState>((set, get) => ({
         const plateStore = usePlateStore.getState();
         const obj = plateStore.objects.find((o) => o.id === targetObjId);
         const inst = obj?.instances.find((i) => plateStore.selectedObjectId === targetObjId && i.id === plateStore.selectedInstanceId) ?? obj?.instances[0];
-        if (inst) {
-          instanceId = inst.id;
-          const { getEngine } = await import('../engine/orcaEngine');
-          const eng = await getEngine();
-          if (typeof (eng as any).setInstanceTransform === 'function') {
-            await (eng as any).setInstanceTransform({ objectId: targetObjId, instanceId: inst.id });
-          } else {
-            await eng.call('setInstanceTransform', { objectId: targetObjId, instanceId: inst.id });
-          }
-        }
+        instanceId = inst?.id;
       } catch (_) {}
 
       let plane: CutPlane | undefined;
@@ -592,81 +581,56 @@ export const useCutStore = create<CutStoreState>((set, get) => ({
         pos: [c.pos[0], c.pos[1], state.z] as [number, number, number]
       }));
 
-      let result: CutResult;
-      if (hasConnectors) {
-        result = await cutObjectWithConnectors({
-          ...baseParams,
-          connectors: connectorsOnPlane
-        });
-      } else {
-        result = await cutObject(baseParams);
-      }
+      let result!: CutResult;
+      await useHistoryStore.getState().edit(hasConnectors ? 'Cut object with connectors' : 'Cut object', async () => {
+        result = hasConnectors
+          ? await cutObjectWithConnectors({ ...baseParams, connectors: connectorsOnPlane })
+          : await cutObject(baseParams);
+        // Atomic failure: model and scene remain completely untouched
+        if (!result.success) return false;
+
+        // Success mutation: Original targetObjId was replaced upstream by new objects
+        // 1. Invalidate meshCache in plate store for deleted object
+        try {
+          const { usePlateStore } = await import('../plate/plateStore');
+          const plateStore = usePlateStore.getState();
+          plateStore.meshCache.delete(targetObjId);
+          usePlateStore.setState({ meshCache: new Map(plateStore.meshCache) });
+
+          const newObjects = await plateStore.refreshObjects();
+
+          // Check selection: reconcile without stealing
+          const currentSelected = plateStore.selectedObjectId;
+          const isTargetStillSelected = currentSelected === targetObjId || currentSelected === null;
+          const firstCreated = result.createdObjects?.[0];
+
+          if (isTargetStillSelected) {
+            if (firstCreated) {
+              const matchingObj = newObjects.find((o) => o.id === firstCreated.id);
+              const firstInstId = matchingObj?.instances[0]?.id ?? null;
+              plateStore.selectObject(firstCreated.id, firstInstId);
+
+              const { useObjectListStore } = await import('../objectlist/objectListStore');
+              useObjectListStore.getState().selectItem(firstCreated.id, null);
+            } else {
+              plateStore.selectObject(null, null);
+            }
+          }
+          // If currentSelected !== targetObjId && currentSelected !== null:
+          // User switched target during cut RPC. Keep currentSelected, do not steal selection!
+        } catch (_) {}
+
+        // 2. Refresh object tree in object list store
+        try {
+          const { useObjectListStore } = await import('../objectlist/objectListStore');
+          await useObjectListStore.getState().refreshTree();
+        } catch (_) {}
+        return true;
+      });
 
       if (!result.success) {
-        // Atomic failure: model and scene remain completely untouched
-        set({
-          isCutting: false,
-          error: result.error ?? 'Cut failed',
-          lastResult: result
-        });
-        return result;
-      }
-
-      // Success mutation: Original targetObjId was replaced upstream by new objects
-      // 1. Invalidate meshCache in plate store for deleted object
-      let newObjects: any[] = [];
-      try {
-        const { usePlateStore } = await import('../plate/plateStore');
-        const plateStore = usePlateStore.getState();
-        plateStore.meshCache.delete(targetObjId);
-        usePlateStore.setState({ meshCache: new Map(plateStore.meshCache) });
-
-        newObjects = await plateStore.refreshObjects();
-
-        // Check selection: reconcile without stealing
-        const currentSelected = plateStore.selectedObjectId;
-        const isTargetStillSelected = currentSelected === targetObjId || currentSelected === null;
-        const firstCreated = result.createdObjects?.[0];
-
-        if (isTargetStillSelected) {
-          if (firstCreated) {
-            const matchingObj = newObjects.find((o) => o.id === firstCreated.id);
-            const firstInstId = matchingObj?.instances[0]?.id ?? null;
-            plateStore.selectObject(firstCreated.id, firstInstId);
-
-            const { useObjectListStore } = await import('../objectlist/objectListStore');
-            useObjectListStore.getState().selectItem(firstCreated.id, null);
-          } else {
-            plateStore.selectObject(null, null);
-          }
-        }
-        // If currentSelected !== targetObjId && currentSelected !== null:
-        // User switched target during cut RPC. Keep currentSelected, do not steal selection!
-      } catch (_) {}
-
-      // 2. Refresh object tree in object list store
-      try {
-        const { useObjectListStore } = await import('../objectlist/objectListStore');
-        await useObjectListStore.getState().refreshTree();
-      } catch (_) {}
-
-      // 3. Commit transaction to history store if not restoring and created objects exist in engine
-      try {
-        const { useHistoryStore } = await import('../history/historyStore');
-        const isRestoring = useHistoryStore.getState().isRestoring;
-        if (!isRestoring) {
-          const createdStillPresent = result.createdObjects?.every((co) =>
-            newObjects.some((no) => no.id === co.id)
-          );
-          if (createdStillPresent) {
-            await useHistoryStore.getState().commitTransaction(
-              hasConnectors ? 'Cut object with connectors' : 'Cut object'
-            );
-          }
-        }
-      } catch (_) {}
-
-      if (opId === operationSeq && get().isCutActive) {
+        set({ isCutting: false, error: result.error ?? 'Cut failed', lastResult: result });
+      } else if (opId === operationSeq && get().isCutActive) {
         set({
           isCutting: false,
           lastResult: result,

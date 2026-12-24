@@ -5,6 +5,7 @@
 
 import { showToast } from './toastStore';
 import { usePrefsStore } from '../prefs/prefsStore';
+import { isCurrentProject } from '../store/changes';
 
 export interface RecentFileItem {
   name: string;
@@ -49,12 +50,13 @@ export function getRecentFiles(): RecentFileItem[] {
   }
 }
 
+/** Returns whether a copy of the file is stored now, from which it can be opened again. */
 export async function storeRecentFile(
   name: string,
   bytes: Uint8Array | ArrayBuffer,
   type: 'project' | 'model' | 'gcode'
-): Promise<void> {
-  if (!usePrefsStore.getState().general.rememberRecentFiles) return;
+): Promise<boolean> {
+  if (!usePrefsStore.getState().general.rememberRecentFiles) return false;
 
   const current = getRecentFiles();
   const filtered = current.filter((item) => item.name !== name);
@@ -64,32 +66,41 @@ export async function storeRecentFile(
 
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-  } catch (_) {}
+  } catch (_) {
+    // Without its place in the list the file cannot be found again.
+    return false;
+  }
 
   // Store bytes in IndexedDB
   try {
     const db = await openDb();
-    if (db) {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      const dataBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-      store.put({ name, bytes: dataBytes, date: Date.now() });
+    if (!db) return false;
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const stored = new Promise<boolean>((resolve) => {
+      tx.oncomplete = () => resolve(true);
+      // For example because the disk is full.
+      tx.onabort = () => resolve(false);
+    });
+    const store = tx.objectStore(STORE_NAME);
+    const dataBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    store.put({ name, bytes: dataBytes, date: Date.now() });
 
-      // Clean up records not in updated list
-      const activeNames = new Set(updated.map((u) => u.name));
-      const cursorReq = store.openCursor();
-      cursorReq.onsuccess = () => {
-        const cursor = cursorReq.result;
-        if (cursor) {
-          if (!activeNames.has(cursor.key as string)) {
-            cursor.delete();
-          }
-          cursor.continue();
+    // Clean up records not in updated list
+    const activeNames = new Set(updated.map((u) => u.name));
+    const cursorReq = store.openCursor();
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (cursor) {
+        if (!activeNames.has(cursor.key as string)) {
+          cursor.delete();
         }
-      };
-    }
+        cursor.continue();
+      }
+    };
+    return await stored;
   } catch (_) {
     // Non-fatal if IndexedDB storage fails
+    return false;
   }
 }
 
@@ -115,11 +126,17 @@ export async function getRecentFileBytes(name: string): Promise<Uint8Array | nul
   }
 }
 
+let lastRequest = 0;
+
 export async function openRecentFile(
   item: RecentFileItem,
   fallbackPicker?: (type: RecentFileItem['type']) => void
 ): Promise<void> {
+  const request = ++lastRequest;
+  const target = (await import('../plates/platesStore')).importTarget();
   const bytes = await getRecentFileBytes(item.name);
+  // Another file has been opened or chosen since.
+  if (request !== lastRequest || !isCurrentProject(target.project)) return;
   if (!bytes) {
     showToast(`Cached data not found for ${item.name}. Please select the file to open.`, 'info');
     if (fallbackPicker) {
@@ -137,6 +154,6 @@ export async function openRecentFile(
   } else if (item.type === 'gcode') {
     await useAppStore.getState().openGcodeFile(file);
   } else {
-    await useAppStore.getState().importModelFile(file);
+    await useAppStore.getState().importModelFile(file, undefined, false, { target });
   }
 }

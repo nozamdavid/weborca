@@ -72,7 +72,6 @@ function PACalibrationDialog({ onClose, initialMode }: { onClose: () => void, in
 
       const options: any = {
         mode: backendMode,
-        extruder_id: 0,
         start, end, step,
         print_numbers: printNumbers
       };
@@ -152,7 +151,6 @@ function TempTowerDialog({ onClose }: { onClose: () => void }) {
       await runOtherCalibration('Temperature Tower', {
         mode: 6, // Calib_Temp_Tower
         start, end, step,
-        extruder_id: 0,
         nozzle_based_resize: true
       }, {
         'temperature_tower.drc': tempTowerDrc
@@ -203,7 +201,6 @@ function VFADialog({ onClose }: { onClose: () => void }) {
       await runOtherCalibration('VFA', {
         mode: 8, // Calib_VFA_Tower
         start, end, step,
-        extruder_id: 0,
         nozzle_based_resize: true,
         vfa_layer_height: 0
       }, {
@@ -253,8 +250,7 @@ function GenericCalibrationDialog({
     try {
       await runOtherCalibration(title, {
         mode,
-        start, end, step,
-        extruder_id: 0
+        start, end, step
       }, {
         [drcFile]: drcUrl
       });

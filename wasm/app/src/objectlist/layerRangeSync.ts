@@ -1,83 +1,9 @@
 /**
  * @file layerRangeSync.ts
- * Serializes and syncs layer height ranges (layer_config_ranges) to/from the WASM engine.
- *
- * Slic3r stores layer height ranges on ModelObject::layer_config_ranges and persists
- * them to 3MF archives under Metadata/layer_config_ranges.xml.
+ * Checks the bounds of an object's height ranges.
  */
 
-import { zipSync, unzipSync, strToU8 } from 'fflate';
-import { getEngine } from '../engine/orcaEngine';
-import { usePlateStore } from '../plate/plateStore';
-import { useAppStore } from '../store/appStore';
-import type { ObjectTreeNode, LayerRangeTreeNode } from './types';
-
-export function buildLayerConfigRangesXml(objects: ObjectTreeNode[]): string {
-  let hasAny = false;
-  const objectXmlParts: string[] = [];
-
-  objects.forEach((obj, idx) => {
-    if (!obj.layerRanges || obj.layerRanges.length === 0) return;
-    hasAny = true;
-    const rangesXml = obj.layerRanges
-      .map((r) => {
-        const config = { ...r.config };
-        if (!config.layer_height) {
-          config.layer_height = '0.2';
-        }
-        const optsXml = Object.entries(config)
-          .map(([k, v]) => `   <option opt_key="${k}">${v}</option>`)
-          .join('\n');
-        return `  <range min_z="${r.minZ}" max_z="${r.maxZ}">\n${optsXml}\n  </range>`;
-      })
-      .join('\n');
-    objectXmlParts.push(` <object id="${idx + 1}">\n${rangesXml}\n </object>`);
-  });
-
-  if (!hasAny) return '';
-
-  return `<?xml version="1.0" encoding="utf-8"?>\n<objects>\n${objectXmlParts.join('\n')}\n</objects>\n`;
-}
-
-export async function syncLayerRangesToEngine(objects: ObjectTreeNode[]): Promise<void> {
-  const engine = await getEngine();
-  const tempPath = '/tmp/layer_ranges_sync.3mf';
-
-  // 1. Export current project state to a temporary fast-compressed 3MF archive
-  await engine.call('saveProject', { path: tempPath, compressionLevel: 1 });
-  const zipBytes = await engine.readFile(tempPath);
-  const unzipped = unzipSync(zipBytes);
-
-  // 2. Generate and inject Metadata/layer_config_ranges.xml
-  const xml = buildLayerConfigRangesXml(objects);
-  const xmlKey = 'Metadata/layer_config_ranges.xml';
-
-  if (xml) {
-    unzipped[xmlKey] = strToU8(xml);
-  } else {
-    delete unzipped[xmlKey];
-    delete unzipped['Metadata/Prusa_Slicer_layer_config_ranges.xml'];
-  }
-
-  // 3. Repack the archive and write back to VFS
-  const newZip = zipSync(unzipped);
-  await engine.writeFile(tempPath, newZip);
-
-  // 4. Open the project back into the engine so ModelObject::layer_config_ranges is populated
-  await engine.call('openProject', { path: tempPath });
-
-  try {
-    const currentConfig = useAppStore.getState().currentConfig;
-    if (currentConfig && Object.keys(currentConfig).length > 0) {
-      await engine.call('setOptions', { options: currentConfig });
-    }
-  } catch (_) {}
-
-  // 5. Invalidate slice preview so UI knows slice state is stale
-  try {
-    useAppStore.getState().invalidateSlicePreview();
-  } catch (_) {}
-}
+import type { LayerRangeTreeNode } from './types';
 
 export function validateRangeBounds(
   minZ: number,

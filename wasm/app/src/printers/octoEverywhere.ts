@@ -1,8 +1,9 @@
 import type { ConnectOptions, PhysicalPrinter, PrinterApi, PrinterState, UploadOptions } from './types';
+import { fileWritten } from './connectionStore';
 import { isOctoEverywhereConnection, normalizeOctoEverywhereCameras, normalizeOctoEverywhereStatus, octoEverywhereCapabilities } from './octoEverywhereMapping';
 import type { OctoEverywhereCameraList, OctoEverywhereConfig, OctoEverywhereConnection, OctoEverywhereFile, OctoEverywhereFileDetails,
   OctoEverywhereGadget, OctoEverywhereInfo, OctoEverywhereLiveLink, OctoEverywhereLiveOptions,
-  OctoEverywherePauseOptions, OctoEverywhereRecovery, OctoEverywhereStartOptions,
+  OctoEverywhereRecovery, OctoEverywhereStartOptions,
   OctoEverywhereStatus, OctoEverywhereWebhook } from './octoEverywhereTypes';
 export * from './octoEverywhereTypes';
 export * from './octoEverywhereMapping';
@@ -16,6 +17,8 @@ const CONNECTION_ID_HEADER = 'X-OctoEverywhere-Connection-Id';
 const MAX_BYTES_HEADER = 'X-OctoEverywhere-Max-Bytes';
 const STREAM_SECONDS_HEADER = 'X-OctoEverywhere-Stream-Seconds';
 const MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024;
+/** Longer than the gateway's own limits (15 s for the address, 30 s for the answer), so that its answer comes first. */
+const REQUEST_TIMEOUT_MS = 50_000;
 const abortError = () => new DOMException('OctoEverywhere operation cancelled.', 'AbortError');
 const recoveryFor = (code: number): OctoEverywhereRecovery =>
   [401, 410, 603, 604, 606].includes(code) ? 'reconnect' : code === 605 ? 'supporter' : [610, 754].includes(code) ? 'update-plugin' :
@@ -48,10 +51,13 @@ function encodeBasicAuth(username: string, password: string): string {
   return `Basic ${btoa(binary)}`;
 }
 
-/** Never surface upstream errors, which may echo URLs, request bodies or credentials. */
+/** Never surface upstream errors, which may echo URLs, request bodies or credentials. Uploads and camera streams have no time limit. */
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
+  const signals = init.signal ? [init.signal] : [];
+  if (init.method !== 'PUT' && !path.startsWith('/plugin/webcam/stream')) signals.push(AbortSignal.timeout(REQUEST_TIMEOUT_MS));
   try {
-    const response = await fetch(`${ROOT}${path}`, { ...init, credentials: 'same-origin', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
+    const response = await fetch(`${ROOT}${path}`, { ...init, signal: AbortSignal.any(signals),
+      credentials: 'same-origin', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       const upstreamRedirect = response.status === 502 && body?.reason === 'upstream_redirect';
@@ -132,6 +138,8 @@ export class OctoEverywhereApi implements PrinterApi {
   private infoReadAt = 0;
   private latest?: PrinterState;
   private printKey = '';
+  /** While monitoring. Commands name no job, and the last reading can be 15 s old, so the status is read again before one. */
+  refreshState?: () => Promise<void>;
   private unsupportedFiles = false;
 
   constructor(private readonly printer: PhysicalPrinter) {
@@ -220,8 +228,8 @@ export class OctoEverywhereApi implements PrinterApi {
       throw error;
     }
     this.checkAlive();
-    this.printKey = result.OctoEverywhereStatus?.MostRecentPrintIdStr ?? `${result.OctoEverywhereStatus?.PrintStartTimeSec ?? ''}:${result.JobStatus?.CurrentPrint?.FileName ?? ''}`;
-    this.latest = normalizeOctoEverywhereStatus(result, this.printer.host_type, this.info);
+    this.printKey = result.OctoEverywhereStatus?.MostRecentPrintIdStr || `${result.OctoEverywhereStatus?.PrintStartTimeSec ?? ''}:${result.JobStatus?.CurrentPrint?.FileName ?? ''}`;
+    this.latest = { ...normalizeOctoEverywhereStatus(result, this.printer.host_type, this.info), jobId: this.printKey };
     if (this.unsupportedFiles) this.latest.octoeverywhere!.capabilities = this.capabilities;
     return this.latest;
   }
@@ -262,7 +270,11 @@ export class OctoEverywhereApi implements PrinterApi {
       if (!stopped && !this.controller.signal.aborted) this.pollTimer = setTimeout(() => void poll(), options.pollIntervalMs ?? (options.isActive?.() === false ? 15000 : 3000));
     };
     void poll();
-    return () => { stopped = true; this.monitoring = false; clearTimeout(this.pollTimer); };
+    this.refreshState = async () => {
+      const state = await this.readStatus();
+      if (!stopped) onState(state);
+    };
+    return () => { stopped = true; this.monitoring = false; this.refreshState = undefined; clearTimeout(this.pollTimer); };
   }
 
   dispose(): void {
@@ -302,9 +314,9 @@ export class OctoEverywhereApi implements PrinterApi {
     await this.plugin('set-light', { Name: name, On: on }, 'POST');
   }
 
-  async pausePrint(options: OctoEverywherePauseOptions = {}): Promise<void> {
+  async pausePrint(): Promise<void> {
     if (this.latest?.state !== 'printing') throw new OctoEverywhereError(786);
-    await this.plugin('pause', { SuppressNotification: false, ...options }, 'POST');
+    await this.plugin('pause', { SuppressNotification: false }, 'POST');
   }
 
   async resumePrint(): Promise<void> {
@@ -386,6 +398,7 @@ export class OctoEverywhereApi implements PrinterApi {
     if (typeof limit === 'number' && limit >= 0 && bytes.byteLength > limit) throw new OctoEverywhereError(608);
     const headers: Record<string, string> = { 'Content-Type': 'application/octet-stream' };
     if (typeof limit === 'number' && Number.isFinite(limit) && limit >= 0) headers[MAX_BYTES_HEADER] = String(limit);
+    let written = path;
     try {
       const command = `files/upload?path=${encoded}`;
       const useProgress = onProgress && typeof window !== 'undefined' && typeof XMLHttpRequest !== 'undefined';
@@ -393,10 +406,13 @@ export class OctoEverywhereApi implements PrinterApi {
         ? await this.uploadWithProgress(command, headers, bytes, onProgress, uploadSignal)
         : await this.printerCall(command, { method: 'PUT', headers, body: bytes as BodyInit, signal: uploadSignal });
       const result = await this.parse<{ VirtualPath: string; PlatformPath: string; SizeBytes?: number }>(response, true);
+      written = result.VirtualPath;
       if (uploadSignal.aborted) throw abortError();
       if (!useProgress) onProgress?.(1);
       return result;
     } catch (error) { if (error instanceof OctoEverywhereError && error.code === 788) this.unsupportedFiles = true; throw error; }
+    // Also after a failure: the printer can have the file, or a part of it.
+    finally { fileWritten(this.printer, written); }
   }
 
   async upload(options: UploadOptions): Promise<void> {
@@ -405,7 +421,9 @@ export class OctoEverywhereApi implements PrinterApi {
     if (options.print && !this.capabilities.rawGcodeStart) throw new OctoEverywhereError(788);
     if (options.filename.includes('/') || options.filename.includes('\\') || !/\.(gcode|gco|g)$/i.test(options.filename)) throw new OctoEverywhereError(400);
     const result = await this.uploadFile(`gcode/${options.filename}`, options.gcode, options.onProgress);
-    if (options.print) await this.startFile(result.VirtualPath);
+    if (!options.print) return;
+    options.beforeStart?.();
+    await this.startFile(result.VirtualPath);
   }
 
   async deleteFile(path: string): Promise<void> {

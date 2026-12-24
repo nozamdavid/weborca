@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import { cloudJson } from './bambuCloud';
+import { acrossTabs } from './connectionStore';
+import { gatewayFetch } from './gatewayFetch';
 import { bambuCloudApiUrl } from './gatewayUrl';
 import type { PhysicalPrinter } from './types';
 
@@ -15,11 +17,23 @@ function restored(): Account | null {
   } catch { return null; }
 }
 export const useBambuAccount = create<{ account: Account | null; status: string }>(() => ({ account: restored(), status: '' }));
+/** The access token in storage when this tab last read or wrote it. */
+let known = useBambuAccount.getState().account?.accessToken;
 let generation = 0;
 let pending: Promise<void> | undefined;
 class InvalidSession extends Error {}
+/** Takes over what another tab saved or removed. False when there was nothing new. */
+function pull(): boolean {
+  const account = restored();
+  if (account?.accessToken === known) return false;
+  known = account?.accessToken;
+  useBambuAccount.setState({ account });
+  return true;
+}
 function save(account: Account | null) {
-  if (account) localStorage.setItem(key, JSON.stringify(account)); else localStorage.removeItem(key);
+  // When storage is full or blocked, the change lasts until this page closes.
+  try { if (account) localStorage.setItem(key, JSON.stringify(account)); else localStorage.removeItem(key); } catch { /* still changed in this tab */ }
+  known = restored()?.accessToken;
   useBambuAccount.setState({ account });
 }
 export function signOutBambu() { generation++; pending = undefined; save(null); useBambuAccount.setState({ status: '' }); }
@@ -46,16 +60,26 @@ async function renew() {
   const old = useBambuAccount.getState().account;
   const version = generation;
   if (!old?.refreshToken || (old.refreshExpiresAt !== undefined && old.refreshExpiresAt <= Date.now())) throw new Error('Sign in again');
-  const job = (async () => {
+  // The refresh token works once, so tabs take turns.
+  const job = acrossTabs('orca-renew:bambu-account', async () => {
+    // Another tab may have renewed or signed out while this one waited or, without `navigator.locks`, while its request ran.
+    const replaced = () => {
+      pull();
+      const { account } = useBambuAccount.getState();
+      if (!account) throw new Error('Sign in again');
+      return account.accessToken !== old.accessToken;
+    };
+    if (replaced()) return;
     // Inspect the refusal body here: cloudJson exposes only the HTTP status,
     // which cannot distinguish a gateway error envelope from upstream auth.
-    const response = await fetch(bambuCloudApiUrl(accountPrinter, '/v1/user-service/user/refreshtoken'), {
+    const response = await gatewayFetch(bambuCloudApiUrl(accountPrinter, '/v1/user-service/user/refreshtoken'), {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ refreshToken: old.refreshToken }),
       signal: AbortSignal.timeout(15_000), cache: 'no-store', redirect: 'error'
     });
     const data = await response.json().catch(() => null);
-    if (version !== generation || useBambuAccount.getState().account !== old) throw new DOMException('Session superseded', 'AbortError');
+    if (version !== generation) throw new DOMException('Session superseded', 'AbortError');
+    if (replaced()) return;
     if (!response.ok) {
       if (response.status === 401 && data && typeof data === 'object' && !Array.isArray(data) &&
         typeof data.error !== 'string') throw new InvalidSession('Sign in again');
@@ -63,7 +87,7 @@ async function renew() {
     }
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid cloud renewal response.');
     save(tokens(data));
-  })();
+  });
   pending = job;
   try { await job; } finally { if (pending === job) pending = undefined; }
 }
@@ -114,7 +138,13 @@ export function watchBambuAccount() {
   };
   const stop = useBambuAccount.subscribe(schedule);
   const resume = () => { if (document.visibilityState === 'visible') validate(); };
-  const storage = (event: StorageEvent) => { if (event.key === key) { generation++; pending = undefined; useBambuAccount.setState({ account: restored() }); validate(); } };
+  // `localStorage.clear()` reports no key.
+  const storage = (event: StorageEvent) => {
+    if ((event.key !== key && event.key !== null) || !pull()) return;
+    generation++;
+    pending = undefined;
+    validate();
+  };
   window.addEventListener('focus', resume); document.addEventListener('visibilitychange', resume); window.addEventListener('storage', storage);
   schedule(); validate();
   return () => { stop(); clearTimeout(timer); window.removeEventListener('focus', resume); document.removeEventListener('visibilitychange', resume); window.removeEventListener('storage', storage); };

@@ -1,7 +1,8 @@
 import { finiteNumber as parseNumber } from './numberValue';
 export { finiteNumber as parseNumber } from './numberValue';
 
-import { describeFetchFailure, httpUrl, sendWithProgress, parseHost } from './gatewayUrl';
+import { gatewayFetch } from './gatewayFetch';
+import { describeFetchFailure, httpUrl, sendWithProgress } from './gatewayUrl';
 import type {
   PhysicalPrinter,
   PrinterApi,
@@ -171,24 +172,17 @@ function validateFlashforgeResponse(parsed: any): void {
   const code = typeof parsed.code !== 'undefined' ? Number(parsed.code) : (typeof parsed.err !== 'undefined' ? Number(parsed.err) : 0);
   if (code !== 0) {
     const msg = parsed.message || parsed.msg || 'Flashforge request rejected';
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { refused: true });
   }
 }
 
 export class FlashforgeApi implements PrinterApi {
   constructor(private printer: PhysicalPrinter) {}
 
-  private apiUrl(path: string): string {
-    const { scheme, hostPort, basePath } = parseHost(this.printer.print_host);
-    const address = new URL(`${scheme}://${hostPort}${basePath}`);
-    if (!address.port) address.port = '8898';
-    const tempPrinter = { ...this.printer, use_gateway: true, print_host: address.toString() };
-    return httpUrl(tempPrinter, path);
-  }
+  private apiUrl(path: string): string { return httpUrl(this.printer, path); }
 
   connect(onState: (state: PrinterState) => void, onError: (error: Error) => void, options?: ConnectOptions): () => void {
     let stopped = false;
-    let errors = 0;
     const controller = new AbortController();
     let timerId: ReturnType<typeof setTimeout>;
 
@@ -200,7 +194,7 @@ export class FlashforgeApi implements PrinterApi {
           checkCode: this.printer.printhost_apikey ?? ''
         });
 
-        const res = await fetch(this.apiUrl('detail'), {
+        const res = await gatewayFetch(this.apiUrl('detail'), {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -214,11 +208,8 @@ export class FlashforgeApi implements PrinterApi {
         const state = parseFlashforgeDetail(parsed);
         if (stopped) return;
         onState(state);
-        errors = 0;
       } catch (err) {
-        if (stopped) return;
-        errors++;
-        if (errors > 2) onError(err as Error);
+        if (!stopped) onError(err as Error);
       } finally {
         if (!stopped) {
           const delay = options?.pollIntervalMs ?? (options?.isActive?.() === false ? 15000 : 3000);
@@ -240,7 +231,7 @@ export class FlashforgeApi implements PrinterApi {
       checkCode: this.printer.printhost_apikey
     });
 
-    const res = await fetch(this.apiUrl('detail'), {
+    const res = await gatewayFetch(this.apiUrl('detail'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body
