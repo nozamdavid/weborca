@@ -407,6 +407,8 @@ async function main() {
         process: c.process,
         filaments: c.filaments
       });
+      // The desktop command line starts on the Cool Plate, its window and the web on the printer's own plate.
+      await core.call('setOptions', { options: { curr_bed_type: 'Cool Plate' } });
 
       const modelBytes = fs.readFileSync(modelFullPath);
       await core.loadModel(path.basename(c.model), modelBytes);

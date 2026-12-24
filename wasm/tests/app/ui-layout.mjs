@@ -292,8 +292,6 @@ try {
   console.log('PASS shared Dialog focus/cancel for Manage Presets; pinned Flow generator, confirmation and calculator footers, Spanish at 1280/390 and 150%');
   await page.evaluate(() => window.__appStore.getState().startSlice());
   await page.waitForSelector('#canvas[data-preview-ready=true]', { timeout: 60000 });
-  // The cubes of this project overlap.
-  await page.getByRole('dialog', { name: 'Slicing warnings' }).getByRole('button', { name: 'Close' }).last().click();
   for (const [width, height] of matrix) {
     await page.setViewportSize({ width, height });
     await page.evaluate(width => window.__prefsStore.getState().setDisplayPref('theme', width > 800 ? 'dark' : 'light'), width);

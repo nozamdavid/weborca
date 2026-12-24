@@ -271,6 +271,8 @@ describe('Orca WASM Engine Node Test Suite', () => {
       process: '0.20mm Standard @Voron',
       filaments: ['Generic PLA @System']
     });
+    // The desktop command line starts on the Cool Plate, its window and the web on the printer's own plate.
+    await core.call('setOptions', { options: { curr_bed_type: 'Cool Plate' } });
 
     const cubePath = path.join(repoRoot, 'tests', 'data', '20mm_cube.obj');
     const cubeBytes = fs.readFileSync(cubePath);
@@ -294,6 +296,8 @@ describe('Orca WASM Engine Node Test Suite', () => {
       process: '0.20mm Standard @Voron',
       filaments: ['Generic PLA @System']
     });
+    // The desktop command line starts on the Cool Plate, its window and the web on the printer's own plate.
+    await core.call('setOptions', { options: { curr_bed_type: 'Cool Plate' } });
 
     const benchyPath = path.join(repoRoot, 'wasm', 'build', 'models', '3DBenchy.stl');
     const benchyBytes = fs.readFileSync(benchyPath);

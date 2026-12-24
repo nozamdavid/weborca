@@ -17,14 +17,6 @@
 
 namespace OrcaEngine {
 
-Slic3r::BedType starting_bed_type(Slic3r::PresetBundle& bundle)
-{
-    Slic3r::Preset& printer = bundle.printers.get_edited_preset();
-    if (printer.config.opt_bool("support_multi_bed_types") || !printer.config.opt_string("default_bed_type").empty())
-        return printer.get_default_bed_type(&bundle);
-    return Slic3r::btPC;
-}
-
 // Desktop edits a preset, the web a filament slot. The loader keeps one edited copy per preset, so of
 // the slots that share one, only one gets its values from the file. The others' own values become web
 // edits.
@@ -169,7 +161,7 @@ nlohmann::json op_openProject(
 
         // The bed type stored in the project wins; the printer default only fills a gap.
         if (!has_bed_type && bundle->printers.get_edited_preset().printer_technology() == Slic3r::ptFFF)
-            bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(starting_bed_type(*bundle)));
+            bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(bundle->printers.get_edited_preset().get_default_bed_type(bundle.get())));
     }
     options_override.clear();
     if (bundle) keep_slot_values(*bundle, file_config, options_override);

@@ -118,6 +118,13 @@ describe('printers with their own presets', () => {
     });
   }
 
+  test('a printer without a choice of plates starts on the High Temp Plate, as on the desktop', async () => {
+    await select('Voron 2.4 300 0.4 nozzle', 1, 'Generic PLA @System');
+    assert.equal((await call('getConfig')).curr_bed_type, 'High Temp Plate');
+    await cube();
+    assert.match(await slice(), /START_PRINT\b[^\n]*BED(_TEMP)?=55\b|\nM190 S55\b/);
+  });
+
   test('relative extruder addressing gets a reset only where the printer has no layer change code', async () => {
     await select('Voron 2.4 300 0.4 nozzle');
     await set({ before_layer_change_gcode: '', layer_change_gcode: '', use_relative_e_distances: '1' });

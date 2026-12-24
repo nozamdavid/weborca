@@ -65,7 +65,6 @@ async function runSuite(browserType, name) {
     await page.waitForFunction(() => !document.querySelector('#slice-plate-btn').disabled);
     await page.click('#slice-plate-btn');
     await page.waitForFunction(() => window.__appStore.getState().sliceResult?.gcode?.length > 1000, null, { timeout: 180000 });
-    if (await page.locator('#slicing-warnings-close').isVisible()) await page.click('#slicing-warnings-close');
     await page.click('#tab-prepare');
 
     await page.selectOption('#printer-select', '__add_printer__');

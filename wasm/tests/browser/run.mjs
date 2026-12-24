@@ -198,6 +198,7 @@ async function runBrowserTests(browserType, browserName) {
             process: '0.20mm Standard @Voron',
             filaments: ['Generic PLA @System']
           });
+          await engine.setOptions({ curr_bed_type: 'Cool Plate' }); // as the desktop command line
 
           const resp = await fetch('/tests/data/20mm_cube.obj');
           const buf = await resp.arrayBuffer();
@@ -294,6 +295,7 @@ async function runBrowserTests(browserType, browserName) {
             process: '0.20mm Standard @Voron',
             filaments: ['Generic PLA @System']
           });
+          await engine.setOptions({ curr_bed_type: 'Cool Plate' }); // as the desktop command line
 
           const benchyResp = await fetch('/wasm/build/models/3DBenchy.stl');
           const benchyBuf = await benchyResp.arrayBuffer();
@@ -405,6 +407,8 @@ async function runBrowserTests(browserType, browserName) {
         await page.waitForTimeout(500);
         await page.selectOption('#process-select', '0.20mm Standard @Voron');
         await page.selectOption('#filament-select', 'Generic PLA @System');
+        await page.fill('#options-text', 'curr_bed_type = Cool Plate'); // as the desktop command line
+        await page.$eval('#options-text', el => el.blur());
         await page.waitForFunction(() => {
           const proc = document.getElementById('process-select');
           return proc && proc.value === '0.20mm Standard @Voron';

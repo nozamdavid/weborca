@@ -1126,7 +1126,7 @@ json Engine::Impl::op_loadVendors(const json& args) {
 
         if (!m_selected_printer.empty()) {
             if (m_bundle->printers.get_edited_preset().printer_technology() == Slic3r::ptFFF)
-                m_bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(OrcaEngine::starting_bed_type(*m_bundle)));
+                m_bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(m_bundle->printers.get_edited_preset().get_default_bed_type(m_bundle.get())));
             m_bundle->update_multi_material_filament_presets();
             m_bundle->update_compatible(Slic3r::PresetSelectCompatibleType::Never);
         }
@@ -1381,7 +1381,7 @@ json Engine::Impl::op_selectPresets(const json& args) {
     m_selected_printer = m_bundle->printers.get_edited_preset().name;
 
     if (m_bundle->printers.get_edited_preset().printer_technology() == Slic3r::ptFFF)
-        m_bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(OrcaEngine::starting_bed_type(*m_bundle)));
+        m_bundle->project_config.set_key_value("curr_bed_type", new Slic3r::ConfigOptionEnum<Slic3r::BedType>(m_bundle->printers.get_edited_preset().get_default_bed_type(m_bundle.get())));
 
     m_bundle->prints.select_preset_by_name(process_name, true);
     m_selected_process = m_bundle->prints.get_edited_preset().name;

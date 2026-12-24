@@ -106,6 +106,9 @@ async function runBrowserSuite(browserType, browserName) {
 
     await page.selectOption('#process-select', '0.20mm Standard @Voron');
     await page.selectOption('#filament-select', 'Generic PLA @System');
+    // The reference comes from the desktop command line, which starts on the Cool Plate.
+    await page.waitForFunction(() => { const s = window.__appStore.getState(); return s.isEngineReady && !s.isSelectingPreset; }, null, { timeout: 15000 });
+    await page.evaluate(() => window.__appStore.getState().applyOptionChange('curr_bed_type', 'Cool Plate', 'print'));
 
     // Import 20mm_cube.obj
     await page.setInputFiles('#model-file', CUBE_MODEL_PATH);

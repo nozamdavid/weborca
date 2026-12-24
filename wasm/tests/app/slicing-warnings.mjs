@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { chromium, firefox } from './lib/browser.mjs';
 import { startServer, stopServer } from './lib/dist.mjs';
 
+process.env.APP_TEST_KEEP_WARNINGS = '1'; // The window under test, see lib/browser.mjs.
 const port = Number(process.env.PORT || 5268);
 async function suite(browserType) {
   const browser = await browserType.launch({
